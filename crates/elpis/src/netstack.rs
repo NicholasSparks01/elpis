@@ -527,7 +527,7 @@ fn open_flow(
         // HTTPS to a host the box's kit injects a credential for: the proxy takes the flow
         let intercept = proxy
             .filter(|_| dst.port() == 443)
-            .and_then(|p| stats.name_of(&dst).filter(|name| p.rule_for(name).is_some()).map(|name| (p.clone(), name)));
+            .and_then(|p| stats.name_of(&dst).filter(|name| p.intercepts(name)).map(|name| (p.clone(), name)));
         match intercept {
             Some((p, name)) => {
                 log.line("proxy", Color::Cyan, &format!("TCP {host} through the credential proxy"));

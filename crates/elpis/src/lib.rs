@@ -13,6 +13,7 @@
 pub mod boxfile;
 pub mod console;
 pub mod credproxy;
+pub mod oauth;
 pub mod events;
 pub mod exec;
 pub mod hostports;

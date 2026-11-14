@@ -106,7 +106,7 @@ elpis-run.exe run opencode C:\code\myproject
 3. Makes the box `opencode-myproject`, with the folder shared at `/c/code/myproject` and the kit's domains as allow rules.
 4. Boots it, runs the kit's setup (files and install steps on the first boot, startup steps on every boot), and opens the agent in a terminal session.
 
-Running the same command again reuses the box. `elpis-run kits` lists the kits (73 as of 2026-10-30, 27 of them agents), and `--with neovim` adds an add-on kit. API keys go through the [credential proxy](#api-keys-the-credential-proxy). **Not carried over from sbx:** subscription sign-in through the proxy (OAuth; sign in inside the agent instead), sized volumes, and the MCP gateway.
+Running the same command again reuses the box. `elpis-run kits` lists the kits (73 as of 2026-10-30, 27 of them agents), and `--with neovim` adds an add-on kit. API keys and subscription sign-ins go through the [credential proxy](#api-keys-the-credential-proxy). **Not carried over from sbx:** sized volumes and the MCP gateway.
 
 ## API keys: the credential proxy
 
@@ -127,7 +127,9 @@ To make that work:
 - **Scope:** only the kit's listed domains are intercepted, and only for services with a stored secret. Everything else passes through untouched.
 - **Network:** this needs `--net` (the TUI and `run` always use it).
 
-A secret applies to boxes started after it's set. `secret rm SERVICE` removes it. Subscription sign-in (OAuth tokens swapped by the proxy) isn't done yet.
+A secret applies to boxes started after it's set. `secret rm SERVICE` removes it.
+
+**Subscription sign-in** (a Claude or ChatGPT plan): sign in once inside a box the way the agent normally does. The proxy keeps the real tokens on the host, gives the agent placeholders, swaps them on each request and handles refreshes. Boxes made later start signed in. `secret logout SERVICE` forgets it. See [docs/credentials.md](docs/credentials.md).
 
 ## Docker inside the box
 

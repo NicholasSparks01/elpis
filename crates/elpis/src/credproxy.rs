@@ -14,14 +14,15 @@
 //! HTTP/1.1 is offered to the box, so every request head can be read and rewritten; responses pass through
 //! as they are.
 
-use crate::kits::Kit;
+use crate::kits::{Kit, OAuthSpec};
+use crate::oauth::{self, TokenRequest, TokenStore};
 use crate::log::{Color, Log};
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -46,8 +47,21 @@ pub struct Rule {
     pub service: String,
 }
 
+/// A kit credential's subscription sign-in: where its tokens are used and swapped.
+#[derive(Clone, Debug)]
+pub struct OAuthRule {
+    pub service: String,
+    pub spec: OAuthSpec,
+    /// Where a request header carrying the access sentinel gets the real token (lowercase)
+    hosts: Vec<String>,
+}
+
 pub struct CredProxy {
     rules: Vec<Rule>,
+    oauth: Vec<OAuthRule>,
+    /// Services with an API key stored: those are in API-key mode, so their sign-in file isn't written
+    api_services: HashSet<String>,
+    store: Arc<dyn TokenStore>,
     /// `NAME=proxy-managed` for the kit's proxy-managed key variables that have a secret
     env: Vec<String>,
     ca: Ca,
@@ -67,18 +81,28 @@ impl CredProxy {
         let Some(kit) = crate::boxfile::BoxFile::load(work).and_then(|b| b.kit).and_then(|k: String| crate::kits::cached(k.as_str())) else {
             return Ok(None);
         };
-        Self::for_kit(&kit, crate::secrets::get)
+        Self::for_kit(&kit, crate::secrets::get, Arc::new(oauth::CredentialStore))
     }
 
-    /// The rules of `kit` for which `secret` has a value.
-    pub fn for_kit(kit: &Kit, secret: impl Fn(&str) -> Option<String>) -> Result<Option<Arc<CredProxy>>> {
-        let (mut rules, mut env) = (Vec::new(), Vec::new());
+    /// The rules of `kit` for which `secret` has a value, and its sign-in blocks (always: a sign-in made in the
+    /// box is captured even when nothing is stored yet).
+    pub fn for_kit(kit: &Kit, secret: impl Fn(&str) -> Option<String>, store: Arc<dyn TokenStore>) -> Result<Option<Arc<CredProxy>>> {
+        let (mut rules, mut env, mut oauth_rules, mut api_services) = (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
         for c in &kit.credentials {
+            if let Some(spec) = c.oauth.as_ref().filter(|s| oauth::check(s).is_ok()) {
+                let mut hosts: Vec<String> = spec.resource_hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+                hosts.extend(c.api_key.iter().flat_map(|k| k.inject.iter()).map(|i| i.domain.to_ascii_lowercase()));
+                hosts.retain(|h| !h.is_empty());
+                hosts.sort();
+                hosts.dedup();
+                oauth_rules.push(OAuthRule { service: c.service.clone(), spec: spec.clone(), hosts });
+            }
             let Some(key) = &c.api_key else { continue };
             if key.inject.is_empty() {
                 continue;
             }
             let Some(value) = secret(&c.service) else { continue };
+            api_services.insert(c.service.clone());
             for i in &key.inject {
                 if i.domain.is_empty() || i.header.is_empty() {
                     continue;
@@ -95,8 +119,19 @@ impl CredProxy {
                 env.push(format!("{}={SENTINEL}", key.name));
             }
         }
-        if rules.is_empty() {
+        if rules.is_empty() && oauth_rules.is_empty() {
             return Ok(None);
+        }
+        // Each credential's mode, for kits whose setup branches on it: apikey wins, then a kept sign-in
+        for c in &kit.credentials {
+            let mode = if api_services.contains(&c.service) {
+                "apikey"
+            } else if c.oauth.is_some() && store.load(&c.service).is_some() {
+                "oauth"
+            } else {
+                "none"
+            };
+            env.push(format!("{}={mode}", mode_var(&c.service)));
         }
         let ca = Ca::load_or_create(&crate::session::debug_root().join("proxy"))?;
         let mut roots = RootCertStore::empty();
@@ -111,7 +146,7 @@ impl CredProxy {
         let mut server = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_cert_resolver(resolver);
         // HTTP/1.1 only, so every request head is ours to read
         server.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Some(Arc::new(CredProxy { rules, env, ca, client: Arc::new(client), server: Arc::new(server) })))
+        Ok(Some(Arc::new(CredProxy { rules, oauth: oauth_rules, api_services, store, env, ca, client: Arc::new(client), server: Arc::new(server) })))
     }
 
     /// The rule for a host the box connects to (exact name match, case-insensitive).
@@ -120,10 +155,31 @@ impl CredProxy {
         self.rules.iter().find(|r| r.domain == host)
     }
 
+    /// Whether the proxy takes HTTPS flows to `host`: an API key goes there, or a sign-in is used or made there.
+    pub fn intercepts(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.rule_for(&host).is_some() || self.oauth.iter().any(|o| o.spec.token_endpoint.host.eq_ignore_ascii_case(&host) || o.hosts.contains(&host))
+    }
+
     pub fn services(&self) -> Vec<String> {
         let mut s: Vec<String> = self.rules.iter().map(|r| r.service.clone()).collect();
         s.dedup();
+        s.extend(self.oauth.iter().map(|o| format!("{} sign-in", o.service)));
         s
+    }
+
+    /// The kits' credential files to write into the box at start, for services signed in on the host and
+    /// without an API key: (service, path, content). Paths may start with `~/` (the box user's home).
+    pub fn sign_in_files(&self) -> Vec<(String, String, String)> {
+        self.oauth
+            .iter()
+            .filter(|o| !self.api_services.contains(&o.service))
+            .filter_map(|o| {
+                let tokens = self.store.load(&o.service)?;
+                let (path, content) = oauth::credential_file(&o.spec, &tokens)?;
+                Some((o.service.clone(), path, content))
+            })
+            .collect()
     }
 
     /// `NAME=proxy-managed` for each proxy-managed key variable, for the box's environment.
@@ -153,14 +209,19 @@ impl CredProxy {
     }
 
     fn run(&self, real: SocketAddr, host: &str, from_guest: Receiver<Vec<u8>>, to_guest: &Sender<Vec<u8>>, log: &Log) -> Result<()> {
-        let rule = self.rule_for(host).context("no rule for this host")?.clone();
+        let rule = self.rule_for(host).cloned();
+        let swaps: Vec<OAuthRule> =
+            self.oauth.iter().filter(|o| o.hosts.iter().any(|h| h == host) || o.spec.token_endpoint.host.eq_ignore_ascii_case(host)).cloned().collect();
+        let token = self.oauth.iter().find(|o| o.spec.token_endpoint.host.eq_ignore_ascii_case(host)).cloned();
         let mut upstream = TcpStream::connect_timeout(&real, Duration::from_secs(10)).context("connecting")?;
         upstream.set_read_timeout(Some(Duration::from_millis(15)))?;
         let _ = upstream.set_nodelay(true);
         let name = ServerName::try_from(host.to_owned()).context("bad host name")?;
         let mut client = ClientConnection::new(self.client.clone(), name)?;
         let mut server = ServerConnection::new(self.server.clone())?;
-        let mut requests = RequestRewriter::new(&rule);
+        let mut requests = RequestRewriter::new(rule.as_ref(), swaps, token, self.store.clone());
+        let mut response = Vec::new();
+        let mut closing = false;
         let mut buf = vec![0u8; 32 * 1024];
         let (mut guest_eof, mut upstream_eof) = (false, false);
         let mut injected_logged = false;
@@ -196,11 +257,22 @@ impl CredProxy {
                     }
                     Ok(n) => {
                         let out = requests.feed(&buf[..n]);
-                        if requests.injected > 0 && !injected_logged {
+                        if let Some(rule) = rule.as_ref().filter(|_| requests.injected > 0 && !injected_logged) {
                             log.line("proxy", Color::Cyan, &format!("{host}: {} added for {}", rule.header, rule.service));
                             injected_logged = true;
                         }
+                        for service in requests.swapped.drain() {
+                            log.line("proxy", Color::Cyan, &format!("{host}: sign-in token added for {service}"));
+                        }
                         client.writer().write_all(&out)?;
+                        if let Some(answer) = requests.answer.take() {
+                            // A refresh answered from the stored sign-in: nothing more on this connection
+                            log.line("proxy", Color::Cyan, &format!("{host}: token refresh answered from the stored sign-in"));
+                            server.writer().write_all(&answer)?;
+                            server.send_close_notify();
+                            closing = true;
+                            break;
+                        }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
@@ -226,22 +298,47 @@ impl CredProxy {
                 match client.reader().read(&mut buf) {
                     Ok(0) => {
                         upstream_eof = true;
-                        server.send_close_notify();
+                        // A held token answer still has to go out; it closes the connection itself
+                        if requests.capture.is_none() {
+                            server.send_close_notify();
+                        }
                         break;
                     }
+                    Ok(n) if requests.capture.is_some() => response.extend_from_slice(&buf[..n]),
                     Ok(n) => server.writer().write_all(&buf[..n])?,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     // The server closed without close_notify: treat as the end
                     Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                         upstream_eof = true;
-                        server.send_close_notify();
+                        // A held token answer still has to go out; it closes the connection itself
+                        if requests.capture.is_none() {
+                            server.send_close_notify();
+                        }
                         break;
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
+            // A token-endpoint answer, held until complete: store the tokens, give the box the sentinels
+            if let Some(o) = requests.capture.clone().filter(|_| upstream_eof || oauth::response_complete(&response)) {
+                let (out, what) = oauth::token_response(&o.spec, &o.service, self.store.as_ref(), &response);
+                match what {
+                    oauth::Captured::Stored => log.line("proxy", Color::Cyan, &format!("{host}: signed in to {} (tokens kept on the host)", o.service)),
+                    oauth::Captured::Passed(why) => {
+                        log.line("proxy", Color::Yellow, &format!("{host}: token response for {} passed on unchanged ({why})", o.service))
+                    }
+                }
+                server.writer().write_all(&out)?;
+                server.send_close_notify();
+                requests.capture = None;
+                response.clear();
+                closing = true;
+            }
             if !flush_server(&mut server, to_guest) {
                 return Ok(()); // the flow was reaped
+            }
+            if closing && !server.wants_write() {
+                return Ok(());
             }
 
             if upstream_eof && !server.wants_write() {
@@ -403,21 +500,73 @@ enum State {
     Trailers(Vec<u8>),
     /// After an Upgrade (WebSocket): bytes pass through untouched
     Raw,
+    /// A token-endpoint request body, collected so the refresh sentinel can be swapped; `head` lacks its end
+    TokenBody { head: String, need: usize, body: Vec<u8> },
 }
 
-/// Follows the box's request stream and rewrites each request head; bodies pass through unchanged.
+/// Follows the box's request stream and rewrites each request head: the API key's header, and sign-in
+/// sentinels swapped for real tokens. Bodies pass through unchanged, except at a token endpoint.
 struct RequestRewriter {
-    header: String,
-    value: String,
+    /// The API key's header and value, if this host gets one
+    set: Option<(String, String)>,
+    /// Sign-ins whose access sentinel is swapped in headers here
+    swaps: Vec<OAuthRule>,
+    /// The sign-in whose token endpoint this host is
+    token: Option<OAuthRule>,
+    store: Arc<dyn TokenStore>,
     state: State,
     injected: u64,
+    /// Services whose token went into a request since the last look (for the log)
+    swapped: HashSet<String>,
+    /// A token request went upstream: its response is held for [`oauth::token_response`]
+    capture: Option<OAuthRule>,
+    /// A response to give the box instead of sending the request on
+    answer: Option<Vec<u8>>,
 }
 
 const MAX_HEAD: usize = 256 * 1024;
 
 impl RequestRewriter {
-    fn new(rule: &Rule) -> Self {
-        Self { header: rule.header.clone(), value: rule.value.clone(), state: State::Head(Vec::new()), injected: 0 }
+    fn new(rule: Option<&Rule>, swaps: Vec<OAuthRule>, token: Option<OAuthRule>, store: Arc<dyn TokenStore>) -> Self {
+        Self {
+            set: rule.map(|r| (r.header.clone(), r.value.clone())),
+            swaps,
+            token,
+            store,
+            state: State::Head(Vec::new()),
+            injected: 0,
+            swapped: HashSet::new(),
+            capture: None,
+            answer: None,
+        }
+    }
+
+    /// A header value with a sign-in's access sentinel replaced by the stored token, if it carries one.
+    fn swap(&mut self, value: &str) -> Option<String> {
+        for o in &self.swaps {
+            let sentinel = &o.spec.sentinels.access_token;
+            if value.contains(sentinel.as_str()) {
+                let real = self.store.load(&o.service)?;
+                self.swapped.insert(o.service.clone());
+                return Some(value.replace(sentinel.as_str(), &real.access));
+            }
+        }
+        None
+    }
+
+    /// A complete token request: sent on (with the real refresh token) and its answer captured, or answered here.
+    fn finish_token(&mut self, mut head: String, body: Vec<u8>, out: &mut Vec<u8>) {
+        let Some(t) = self.token.clone() else { return };
+        let stored = self.store.load(&t.service);
+        match oauth::token_request(&t.spec, stored.as_ref(), &body) {
+            TokenRequest::Answer(answer) => self.answer = Some(answer),
+            TokenRequest::Forward(body) => {
+                head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                out.extend_from_slice(head.as_bytes());
+                out.extend_from_slice(&body);
+                self.capture = Some(t);
+            }
+        }
     }
 
     fn idle(&self) -> bool {
@@ -479,6 +628,18 @@ impl RequestRewriter {
                         self.state = State::ChunkSize(Vec::new());
                     }
                 }
+                State::TokenBody { need, body, .. } => {
+                    let take = (*need - body.len()).min(input.len());
+                    body.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if body.len() == *need {
+                        let State::TokenBody { head, body, .. } = std::mem::replace(&mut self.state, State::Head(Vec::new())) else { unreachable!() };
+                        self.finish_token(head, body, &mut out);
+                        if self.answer.is_some() {
+                            return out; // the box gets a local answer; the connection ends with it
+                        }
+                    }
+                }
                 State::Trailers(line) => {
                     let b = input[0];
                     input = &input[1..];
@@ -497,30 +658,62 @@ impl RequestRewriter {
         out
     }
 
-    /// The head with our header set (replacing any the box sent), and how the body that follows is framed.
+    /// The head with our header set (replacing any the box sent) and sentinels swapped, and how the body that
+    /// follows is framed.
     fn rewrite(&mut self, head: &[u8]) -> (Vec<u8>, State) {
-        let text = String::from_utf8_lossy(head);
+        let text = String::from_utf8_lossy(head).into_owned();
         let mut lines = text.split("\r\n").filter(|l| !l.is_empty());
         let request_line = lines.next().unwrap_or_default();
-        let (mut length, mut chunked, mut upgrade) = (0u64, false, false);
+        let mut parts = request_line.split(' ');
+        let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let path = target.split('?').next().unwrap_or("");
+        let token = self.token.clone().filter(|t| method.eq_ignore_ascii_case("POST") && path == t.spec.token_endpoint.path);
+        let chunked = text.to_ascii_lowercase().contains("transfer-encoding: chunked");
+        let (mut length, mut upgrade) = (0u64, false);
         let mut out = format!("{request_line}\r\n");
         for line in lines {
             let (name, value) = line.split_once(':').map(|(n, v)| (n.trim(), v.trim())).unwrap_or((line, ""));
-            if name.eq_ignore_ascii_case(&self.header) {
+            if self.set.as_ref().is_some_and(|(h, _)| name.eq_ignore_ascii_case(h)) {
                 continue;
             }
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.parse().unwrap_or(0);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") && value.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
+                if token.is_some() && !chunked {
+                    continue; // set again once the body is final
+                }
             } else if name.eq_ignore_ascii_case("upgrade") {
                 upgrade = true;
             }
-            out.push_str(line);
+            // The token answer must come back uncompressed and be the connection's last
+            if token.is_some() && (name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("connection")) {
+                continue;
+            }
+            match self.swap(value) {
+                Some(real) => out.push_str(&format!("{name}: {real}")),
+                None => out.push_str(line),
+            }
             out.push_str("\r\n");
         }
-        out.push_str(&format!("{}: {}\r\n\r\n", self.header, self.value));
-        self.injected += 1;
+        if let Some((header, value)) = &self.set {
+            out.push_str(&format!("{header}: {value}\r\n"));
+            self.injected += 1;
+        }
+        if let Some(t) = token {
+            out.push_str("Accept-Encoding: identity\r\nConnection: close\r\n");
+            if chunked {
+                // A chunked body can't have its refresh token swapped here; the answer is still captured
+                out.push_str("\r\n");
+                self.capture = Some(t);
+                return (out.into_bytes(), State::ChunkSize(Vec::new()));
+            }
+            if length == 0 {
+                let mut bytes = Vec::new();
+                self.finish_token(out, Vec::new(), &mut bytes);
+                return (bytes, State::Head(Vec::new()));
+            }
+            return (Vec::new(), State::TokenBody { head: out, need: length as usize, body: Vec::new() });
+        }
+        out.push_str("\r\n");
         let next = if upgrade {
             State::Raw
         } else if chunked {
@@ -566,8 +759,16 @@ pub fn managed_env_keys(kit: Option<&Kit>) -> Vec<String> {
     let mut keys = vec!["NODE_EXTRA_CA_CERTS".to_owned(), "REQUESTS_CA_BUNDLE".to_owned()];
     if let Some(kit) = kit {
         keys.extend(kit.credentials.iter().filter_map(|c| c.api_key.as_ref()).filter(|k| k.proxy_managed && !k.name.is_empty()).map(|k| k.name.clone()));
+        keys.extend(kit.credentials.iter().map(|c| mode_var(&c.service)));
     }
     keys
+}
+
+/// The variable kits read a credential's mode from (`apikey`, `oauth` or `none`): `SBX_CRED_<SERVICE>_MODE`,
+/// the name the published kits use.
+pub fn mode_var(service: &str) -> String {
+    let name: String = service.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("SBX_CRED_{name}_MODE")
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -612,6 +813,95 @@ pub fn ca_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oauth::Tokens;
+
+    #[derive(Default)]
+    struct MapStore(Mutex<HashMap<String, Tokens>>);
+    impl TokenStore for MapStore {
+        fn load(&self, service: &str) -> Option<Tokens> {
+            self.0.lock().unwrap().get(service).cloned()
+        }
+        fn save(&self, service: &str, tokens: &Tokens) -> Result<()> {
+            self.0.lock().unwrap().insert(service.into(), tokens.clone());
+            Ok(())
+        }
+    }
+
+    fn sign_in() -> OAuthRule {
+        let spec: OAuthSpec = serde_yaml::from_str(
+            "tokenEndpoint: {host: auth.example.com, path: /oauth/token}\nsentinels: {accessToken: AT-SENTINEL, refreshToken: RT-SENTINEL}\n",
+        )
+        .unwrap();
+        OAuthRule { service: "svc".into(), spec, hosts: vec!["api.example.com".into()] }
+    }
+
+    fn store_with(expires_in_ms: u64) -> Arc<MapStore> {
+        let store = MapStore::default();
+        let t = Tokens { access: "real-at".into(), refresh: "real-rt".into(), expires_at: oauth::now_ms() + expires_in_ms, scopes: vec![] };
+        store.save("svc", &t).unwrap();
+        Arc::new(store)
+    }
+
+    #[test]
+    fn swaps_the_access_sentinel_in_headers() {
+        let mut r = RequestRewriter::new(None, vec![sign_in()], None, store_with(3_600_000));
+        let text = String::from_utf8(r.feed(b"GET /v1 HTTP/1.1\r\nAuthorization: Bearer AT-SENTINEL\r\nX-Other: AT-SENTINELx\r\n\r\n")).unwrap();
+        assert!(text.contains("Authorization: Bearer real-at\r\n") && !text.contains("AT-SENTINEL\r\nX") , "{text}");
+        assert!(r.swapped.contains("svc"));
+        // Nothing stored: the request passes as it is
+        let mut r = RequestRewriter::new(None, vec![sign_in()], None, Arc::new(MapStore::default()));
+        let text = String::from_utf8(r.feed(b"GET / HTTP/1.1\r\nAuthorization: Bearer AT-SENTINEL\r\n\r\n")).unwrap();
+        assert!(text.contains("Bearer AT-SENTINEL"));
+    }
+
+    #[test]
+    fn token_requests_are_rewritten_or_answered() {
+        let body = br#"{"grant_type":"refresh_token","refresh_token":"RT-SENTINEL"}"#;
+        let request = [format!("POST /oauth/token HTTP/1.1\r\nHost: auth.example.com\r\nAccept-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes(), body].concat();
+        // Expiring soon: forwarded with the real refresh token, uncompressed, and the answer captured
+        let mut r = RequestRewriter::new(None, vec![sign_in()], Some(sign_in()), store_with(60_000));
+        let mut out = Vec::new();
+        for piece in request.chunks(9) {
+            out.extend(r.feed(piece));
+        }
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\"refresh_token\":\"real-rt\"") && !text.contains("RT-SENTINEL"), "{text}");
+        assert!(text.contains("Accept-Encoding: identity") && !text.contains("gzip") && text.contains("Connection: close"), "{text}");
+        let len = text.split("\r\n\r\n").nth(1).unwrap().len();
+        assert!(text.contains(&format!("Content-Length: {len}\r\n")), "{text}");
+        assert!(r.capture.is_some() && r.answer.is_none());
+        // Still fresh: nothing goes upstream, the box gets an answer
+        let mut r = RequestRewriter::new(None, vec![sign_in()], Some(sign_in()), store_with(3_600_000));
+        assert!(r.feed(&request).is_empty());
+        assert!(r.answer.is_some() && r.capture.is_none());
+        // Another path on the token host: passed through
+        let mut r = RequestRewriter::new(None, vec![sign_in()], Some(sign_in()), store_with(60_000));
+        let text = String::from_utf8(r.feed(b"GET /.well-known/x HTTP/1.1\r\n\r\n")).unwrap();
+        assert_eq!(text, "GET /.well-known/x HTTP/1.1\r\n\r\n");
+        assert!(r.capture.is_none());
+    }
+
+    #[test]
+    fn sign_in_files_need_tokens_and_no_api_key() {
+        let kit: Kit = serde_yaml::from_str(
+            "credentials:\n- service: svc\n  apiKey:\n    name: SVC_KEY\n    inject:\n    - {domain: api.example.com, header: x-api-key, format: \"%s\"}\n  oauth:\n    tokenEndpoint: {host: auth.example.com, path: /oauth/token}\n    sentinels: {accessToken: AT-SENTINEL, refreshToken: RT-SENTINEL}\n    credentialFile: {path: ~/.svc.json, template: '{\"a\":\"{{.AccessToken}}\"}'}\n",
+        )
+        .unwrap();
+        let proxy = CredProxy::for_kit(&kit, |_| None, store_with(3_600_000)).unwrap().unwrap();
+        assert!(proxy.intercepts("auth.example.com") && proxy.intercepts("API.example.com") && !proxy.intercepts("example.com"));
+        assert_eq!(proxy.sign_in_files(), vec![("svc".into(), "~/.svc.json".into(), r#"{"a":"AT-SENTINEL"}"#.into())]);
+        // An API key wins: no file
+        let proxy = CredProxy::for_kit(&kit, |_| Some("key".into()), store_with(3_600_000)).unwrap().unwrap();
+        assert!(proxy.sign_in_files().is_empty());
+        // Not signed in: no file, but the token endpoint is still watched for a sign-in
+        let proxy = CredProxy::for_kit(&kit, |_| None, Arc::new(MapStore::default())).unwrap().unwrap();
+        assert!(proxy.sign_in_files().is_empty() && proxy.intercepts("auth.example.com"));
+        assert!(proxy.env().contains(&"SBX_CRED_SVC_MODE=none".to_owned()));
+        let signed_in = CredProxy::for_kit(&kit, |_| None, store_with(1)).unwrap().unwrap();
+        assert!(signed_in.env().contains(&"SBX_CRED_SVC_MODE=oauth".to_owned()));
+        let keyed = CredProxy::for_kit(&kit, |_| Some("k".into()), store_with(1)).unwrap().unwrap();
+        assert!(keyed.env().contains(&"SBX_CRED_SVC_MODE=apikey".to_owned()));
+    }
 
     fn rule() -> Rule {
         Rule { domain: "api.example.com".into(), header: "x-api-key".into(), value: "REAL".into(), service: "example".into() }
@@ -619,7 +909,7 @@ mod tests {
 
     #[test]
     fn rewrites_heads_across_bodies_and_pipelining() {
-        let mut r = RequestRewriter::new(&rule());
+        let mut r = RequestRewriter::new(Some(&rule()), Vec::new(), None, Arc::new(MapStore::default()));
         let input = b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: proxy-managed\r\nContent-Length: 5\r\n\r\nhelloGET /two HTTP/1.1\r\nHost: a\r\n\r\n";
         // feed in awkward pieces
         let mut out = Vec::new();
@@ -635,7 +925,7 @@ mod tests {
 
     #[test]
     fn chunked_bodies() {
-        let mut r = RequestRewriter::new(&rule());
+        let mut r = RequestRewriter::new(Some(&rule()), Vec::new(), None, Arc::new(MapStore::default()));
         let input = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n";
         let text = String::from_utf8(r.feed(input)).unwrap();
         assert_eq!(text.matches("x-api-key: REAL").count(), 2, "{text}");

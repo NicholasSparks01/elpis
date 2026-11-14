@@ -36,7 +36,7 @@ Set these in the environment of the program you run (`elpis-run`, `elpis-tui`, `
 | `images\` | Pulled image manifests and configs; `images\layers\` holds converted erofs layers, shared by digest |
 | `kits\` | Cached kit specs |
 | `templates\` | Saved templates |
-| `proxy\` | The credential proxy's CA (`ca.pem`, `ca.key.pem`) |
+| `proxy\` | The credential proxy's CA (`ca.pem`, `ca.key.pem`); keys and sign-ins are in Credential Manager, not here |
 
 Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at the new place.
 

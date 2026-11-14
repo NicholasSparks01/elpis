@@ -190,10 +190,12 @@ enum SecretAction {
         #[arg(long)]
         value: Option<String>,
     },
-    /// List the services with a secret stored
+    /// List the services with an API key stored or a sign-in kept
     Ls,
-    /// Remove a service's secret
+    /// Remove a service's API key
     Rm { service: String },
+    /// Forget a service's subscription sign-in (made by signing in inside a box)
+    Logout { service: String },
 }
 
 #[derive(Subcommand)]
@@ -708,12 +710,18 @@ fn secret(action: SecretAction) -> Result<i32> {
             if value.is_empty() {
                 anyhow::bail!("empty secret; nothing stored");
             }
+            if service.ends_with(".oauth") {
+                anyhow::bail!("sign-ins are kept by signing in inside a box, not set by hand");
+            }
             elpis::secrets::set(&service, value)?;
             println!("stored the {service} secret; boxes started from now on use it");
         }
         SecretAction::Ls => {
             for s in elpis::secrets::list() {
-                println!("{s}");
+                match s.strip_suffix(".oauth") {
+                    Some(service) => println!("{service}	{}", elpis::oauth::describe(service).unwrap_or_else(|| "sign-in (unreadable)".into())),
+                    None => println!("{s}	API key"),
+                }
             }
         }
         SecretAction::Rm { service } => {
@@ -721,6 +729,13 @@ fn secret(action: SecretAction) -> Result<i32> {
                 println!("removed the {service} secret");
             } else {
                 println!("no secret stored for {service}");
+            }
+        }
+        SecretAction::Logout { service } => {
+            if elpis::oauth::sign_out(&service)? {
+                println!("forgot the {service} sign-in; running boxes keep working until their token expires");
+            } else {
+                println!("no sign-in kept for {service}");
             }
         }
     }

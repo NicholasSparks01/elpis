@@ -126,6 +126,41 @@ pub struct FileSpec {
 pub struct CredentialSpec {
     pub service: String,
     pub api_key: Option<ApiKeySpec>,
+    /// Subscription sign-in, handled by the proxy (see [`crate::oauth`])
+    pub oauth: Option<OAuthSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OAuthSpec {
+    pub token_endpoint: TokenEndpointSpec,
+    /// Hosts the access token is sent to (as a bearer), beyond the API key's inject domains
+    pub resource_hosts: Vec<String>,
+    pub sentinels: SentinelsSpec,
+    pub credential_file: Option<CredentialFileSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenEndpointSpec {
+    pub host: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SentinelsSpec {
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+/// The agent's own credential file, rendered with the sentinels: from a Go-template string or a structure.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CredentialFileSpec {
+    pub path: String,
+    pub template: String,
+    pub structure: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
