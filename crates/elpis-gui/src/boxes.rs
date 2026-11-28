@@ -535,7 +535,9 @@ fn create_box(source: &NewSource, name: &str, workspace: &str, docker: Option<bo
     };
     say(&format!("making {name}'s disk"));
     let workspace = (!workspace.trim().is_empty()).then(|| PathBuf::from(workspace.trim()));
-    workdir::create_box(NewBox { workspace, docker, ..NewBox::new(name, src) }).map_err(err)?;
+    // A person is at the window: a new kit box asks before reaching hosts its kit doesn't name
+    let network = matches!(src, Source::Kit(..)).then_some(elpis::policy::NetProfile::Interactive);
+    workdir::create_box(NewBox { workspace, docker, network, ..NewBox::new(name, src) }).map_err(err)?;
     Ok(name.to_owned())
 }
 

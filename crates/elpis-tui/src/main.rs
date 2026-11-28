@@ -647,7 +647,9 @@ impl App {
                 };
                 progress(&format!("making {name}'s disk"));
                 let workspace = (!workspace.trim().is_empty()).then(|| PathBuf::from(workspace.trim()));
-                workdir::create_box(NewBox { workspace, docker, ..NewBox::new(name.clone(), source) })?;
+                // A person is at the dashboard: a new kit box asks before reaching hosts its kit doesn't name
+                let network = matches!(source, Source::Kit(..)).then_some(elpis::policy::NetProfile::Interactive);
+                workdir::create_box(NewBox { workspace, docker, network, ..NewBox::new(name.clone(), source) })?;
                 Ok(name)
             })();
             let _ = tx.send(AppEvent::Created(result.map_err(|e| format!("{e:#}"))));

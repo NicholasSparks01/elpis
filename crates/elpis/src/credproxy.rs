@@ -177,6 +177,13 @@ impl CredProxy {
                                 let _ = flush_server(&mut server, to_guest);
                                 bail!("TLS from the box failed ({e}); is elpis's CA trusted in the box?");
                             }
+                            // The flow was matched to `host` by the address alone, which other names can share: only
+                            // a box that asks for `host` itself gets its credential
+                            if let Some(sni) = server.server_name()
+                                && !same_host(sni, host)
+                            {
+                                bail!("the box asked for {sni} at an address it resolved for {host}; not adding {} (shared address, or a box trying to borrow the key)", rule.header);
+                            }
                         }
                     }
                     Err(TryRecvError::Empty) => break,
@@ -407,17 +414,30 @@ enum State {
 
 /// Follows the box's request stream and rewrites each request head; bodies pass through unchanged.
 struct RequestRewriter {
+    domain: String,
     header: String,
     value: String,
     state: State,
     injected: u64,
+    /// Requests whose Host header named another site: passed on without the credential
+    withheld: u64,
+}
+
+/// Whether a Host header or SNI value names `domain` (a port, case and a trailing dot don't matter).
+fn same_host(value: &str, domain: &str) -> bool {
+    let value = value.trim();
+    let value = match value.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => value,
+    };
+    value.trim_end_matches('.').eq_ignore_ascii_case(domain.trim_end_matches('.'))
 }
 
 const MAX_HEAD: usize = 256 * 1024;
 
 impl RequestRewriter {
     fn new(rule: &Rule) -> Self {
-        Self { header: rule.header.clone(), value: rule.value.clone(), state: State::Head(Vec::new()), injected: 0 }
+        Self { domain: rule.domain.clone(), header: rule.header.clone(), value: rule.value.clone(), state: State::Head(Vec::new()), injected: 0, withheld: 0 }
     }
 
     fn idle(&self) -> bool {
@@ -503,6 +523,7 @@ impl RequestRewriter {
         let mut lines = text.split("\r\n").filter(|l| !l.is_empty());
         let request_line = lines.next().unwrap_or_default();
         let (mut length, mut chunked, mut upgrade) = (0u64, false, false);
+        let mut fronted = false;
         let mut out = format!("{request_line}\r\n");
         for line in lines {
             let (name, value) = line.split_once(':').map(|(n, v)| (n.trim(), v.trim())).unwrap_or((line, ""));
@@ -515,12 +536,20 @@ impl RequestRewriter {
                 chunked = true;
             } else if name.eq_ignore_ascii_case("upgrade") {
                 upgrade = true;
+            } else if name.eq_ignore_ascii_case("host") && !same_host(value, &self.domain) {
+                fronted = true; // a request for another site over this connection (domain fronting)
             }
             out.push_str(line);
             out.push_str("\r\n");
         }
-        out.push_str(&format!("{}: {}\r\n\r\n", self.header, self.value));
-        self.injected += 1;
+        if fronted {
+            // The key belongs to `domain` only; a request that names another host on a shared front end gets none
+            out.push_str("\r\n");
+            self.withheld += 1;
+        } else {
+            out.push_str(&format!("{}: {}\r\n\r\n", self.header, self.value));
+            self.injected += 1;
+        }
         let next = if upgrade {
             State::Raw
         } else if chunked {
@@ -620,7 +649,7 @@ mod tests {
     #[test]
     fn rewrites_heads_across_bodies_and_pipelining() {
         let mut r = RequestRewriter::new(&rule());
-        let input = b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: proxy-managed\r\nContent-Length: 5\r\n\r\nhelloGET /two HTTP/1.1\r\nHost: a\r\n\r\n";
+        let input = b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: proxy-managed\r\nContent-Length: 5\r\n\r\nhelloGET /two HTTP/1.1\r\nHost: API.example.com:443\r\n\r\n";
         // feed in awkward pieces
         let mut out = Vec::new();
         for piece in input.chunks(7) {
@@ -631,6 +660,19 @@ mod tests {
         assert_eq!(text.matches("x-api-key: REAL\r\n").count(), 2, "{text}");
         assert!(text.contains("\r\n\r\nhelloGET /two"), "{text}");
         assert!(r.idle());
+    }
+
+    #[test]
+    fn a_request_for_another_host_gets_no_key() {
+        let mut r = RequestRewriter::new(&rule());
+        let input = b"GET / HTTP/1.1\r\nHost: tenant.other.test\r\nX-Api-Key: guess\r\n\r\nGET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let text = String::from_utf8(r.feed(input)).unwrap();
+        assert_eq!(text.matches("x-api-key: REAL").count(), 1, "{text}");
+        assert!(!text.contains("guess"), "{text}"); // the box's own value for that header is dropped either way
+        assert!(text.starts_with("GET / HTTP/1.1\r\nHost: tenant.other.test\r\n\r\nGET"), "{text}");
+        assert_eq!((r.injected, r.withheld), (1, 1));
+        assert!(same_host("API.Example.com.", "api.example.com") && same_host("api.example.com:8443", "api.example.com"));
+        assert!(!same_host("api.example.com.evil.test", "api.example.com") && !same_host("xapi.example.com", "api.example.com"));
     }
 
     #[test]

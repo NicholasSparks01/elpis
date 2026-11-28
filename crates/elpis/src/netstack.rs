@@ -17,6 +17,7 @@
 //! gateway address with a smoltcp socket, then bridges the two the same way (`sbx run -p`).
 
 use crate::log::{Color, Log};
+use crate::dnsmap::{self, DnsMap};
 use crate::policy::{Action, Decision, Policy};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -33,9 +34,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GUEST_IP: &str = "172.17.0.1/31";
@@ -47,13 +48,35 @@ const FLOW_BUF: usize = 256 * 1024;
 /// An unanswered approval request is dropped after this; the guest's connection has usually given up by then
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
+// Per-box ceilings, so a runaway or hostile guest can't take the host's memory, threads or sockets with it.
+/// Concurrent TCP connections (each has two 256 KiB buffers and a worker thread); `ELPIS_MAX_CONNECTIONS` overrides
+const MAX_CONNECTIONS: usize = 256;
+/// Guest UDP destinations relayed at once (each has 128 KiB of buffers), and Windows sockets per destination
+const MAX_UDP_RELAYS: usize = 64;
+const MAX_UDP_PEERS: usize = 32;
+/// Hosts waiting for an answer, and distinct destinations kept in the activity list
+const MAX_APPROVALS: usize = 32;
+const MAX_TRACKED_HOSTS: usize = 2048;
+/// Guest-to-host chunks queued per connection; past this the guest's TCP window closes and it slows down
+const UPLOAD_QUEUE: usize = 16;
+/// Host-to-guest bytes queued per connection; past this the real socket isn't read until the guest takes some
+const DOWNLOAD_QUEUE: usize = 1 << 20;
+/// A connection or UDP destination with no traffic for this long is closed
+const TCP_IDLE: Duration = Duration::from_secs(30 * 60);
+const UDP_IDLE: Duration = Duration::from_secs(120);
+
+fn max_connections() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("ELPIS_MAX_CONNECTIONS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(MAX_CONNECTIONS))
+}
+
 /// Per-destination traffic, shared with the UI. Key is "name:port" when DNS told us the name, else
 /// "ip:port"; UDP keys end in "/udp".
 #[derive(Default)]
 pub struct NetStats {
     pub hosts: Mutex<BTreeMap<String, HostStat>>,
-    /// IPv4 address -> the name the guest looked up, learned from DNS answers passing through us
-    pub names: Mutex<HashMap<Ipv4Addr, String>>,
+    /// IPv4 address -> every name the guest recently looked up for it, learned from DNS answers passing through us
+    pub names: Mutex<DnsMap>,
     /// Hosts waiting for an allow/deny answer, by the host a rule would name (no port)
     approvals: Mutex<BTreeMap<String, Approval>>,
     /// Where the waiting list is mirrored for other processes (`<work>\state\approvals.json`)
@@ -93,7 +116,7 @@ pub struct HostStat {
 impl NetStats {
     fn on_open(&self, host: &str, decision: &Decision) {
         let mut h = self.hosts.lock().unwrap();
-        let e = h.entry(host.to_owned()).or_default();
+        let e = slot(&mut h, host);
         match decision.action {
             Action::Allow => e.conns += 1,
             Action::Deny => e.blocked += 1,
@@ -117,6 +140,13 @@ impl NetStats {
             a.dismissed = true;
         }
         self.save_approvals();
+    }
+
+    /// Whether `host` can't be added to the waiting list because [`MAX_APPROVALS`] others are on it.
+    fn approvals_full(&self, host: &str) -> bool {
+        let mut map = self.approvals.lock().unwrap();
+        map.retain(|_, a| a.since.is_some_and(|t| t.elapsed() < APPROVAL_TIMEOUT));
+        map.len() >= MAX_APPROVALS && !map.contains_key(host)
     }
 
     /// Hold a connection for `host`; true the first time it asks.
@@ -167,28 +197,33 @@ impl NetStats {
         stat.conns + stat.blocked
     }
 
-    fn name_of(&self, dst: &SocketAddr) -> Option<String> {
+    /// Every name the guest recently resolved to this address, newest first (an address can serve many).
+    fn names_of(&self, dst: &SocketAddr) -> Vec<String> {
         match dst.ip() {
-            IpAddr::V4(ip) => self.names.lock().unwrap().get(&ip).cloned(),
-            IpAddr::V6(_) => None,
+            IpAddr::V4(ip) => self.names.lock().unwrap().names(ip),
+            IpAddr::V6(_) => Vec::new(),
         }
     }
     fn on_bytes(&self, host: &str, up: u64, down: u64) {
         let mut h = self.hosts.lock().unwrap();
-        let e = h.entry(host.to_owned()).or_default();
+        let e = slot(&mut h, host);
         e.bytes_up += up;
         e.bytes_down += down;
     }
 
-    /// "name:port" if the guest resolved this address through us, else "ip:port".
+    /// "name:port" with the name the guest most recently resolved to this address, else "ip:port".
     fn label(&self, dst: &SocketAddr) -> String {
-        if let IpAddr::V4(ip) = dst.ip()
-            && let Some(name) = self.names.lock().unwrap().get(&ip)
-        {
-            return format!("{name}:{}", dst.port());
+        match self.names_of(dst).first() {
+            Some(name) if !crate::policy::is_private(dst.ip()) || dst.ip() == IpAddr::V4(Ipv4Addr::from(GATEWAY_V4.octets())) => format!("{name}:{}", dst.port()),
+            _ => dst.to_string(),
         }
-        dst.to_string()
     }
+}
+
+/// The activity entry for `host`; past [`MAX_TRACKED_HOSTS`] new destinations share one "(other)" entry.
+fn slot<'a>(hosts: &'a mut BTreeMap<String, HostStat>, host: &str) -> &'a mut HostStat {
+    let key = if hosts.contains_key(host) || hosts.len() < MAX_TRACKED_HOSTS { host } else { "(other destinations)" };
+    hosts.entry(key.to_owned()).or_default()
 }
 
 pub struct NetProbe {
@@ -308,6 +343,11 @@ pub fn probe(config_path: &Path, work: &Path, log: &Log, proxy: Option<Arc<crate
     let policy = Policy::load(work);
     let snapshot = policy.snapshot();
     log.line("net", Color::Blue, &format!("policy: default {}, {} rule(s) from {}", snapshot.default, snapshot.rules.len(), Policy::path_for(work).display()));
+    if let Some(fault) = policy.fault() {
+        log.line("net", Color::Red, &format!("policy file unusable ({fault}): every connection is denied until it is fixed"));
+    } else if !Policy::path_for(work).exists() {
+        log.line("net", Color::Yellow, &format!("no policy file: every connection is denied. Allow some with `elpis-run policy --work {} default allow` (or `ask`)", work.display()));
+    }
     let (stop, stats2, gw, log2, policy2) = (stopped.clone(), stats.clone(), gw_mac_bytes(&gw_mac), log.clone(), policy.clone());
     let (inbound_tx, inbound_rx) = channel::<Inbound>();
     std::thread::spawn(move || {
@@ -344,13 +384,18 @@ impl Drop for NetProbe {
 struct Flow {
     handle: SocketHandle,
     host: String,
-    to_real: Sender<Vec<u8>>,
+    to_real: SyncSender<Vec<u8>>,
     from_real: Receiver<Vec<u8>>,
+    /// Bytes the worker has queued for the guest that the stack hasn't taken yet
+    queued: Arc<AtomicUsize>,
     done: Arc<AtomicBool>,
     pending: Vec<u8>, // bytes pulled from the worker that didn't fit in one smoltcp send
     half_closed: bool,
     /// Denied by policy: the listener exists only to answer the SYN with a reset
     blocked: bool,
+    /// Last time data moved either way, and how long without any closes the flow (None for published ports)
+    last_active: Instant,
+    idle: Option<Duration>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,20 +530,31 @@ fn open_flow(
     log: &Log,
     proxy: Option<&Arc<crate::credproxy::CredProxy>>,
 ) -> Opened {
+    // Blocked flows are reaped within a poll or two, so a pile of them means a SYN flood: drop, don't answer
+    let limit = max_connections();
+    if flows.len() >= limit * 4 {
+        return Opened::Held;
+    }
     let host = stats.label(&dst);
-    let rule_host = stats.name_of(&dst).unwrap_or_else(|| dst.ip().to_string());
-    let mut decision = policy.decide(stats.name_of(&dst).as_deref(), dst.ip(), dst.port());
+    let names = stats.names_of(&dst);
+    let (mut decision, rule_host) = policy.decide_any(&names, dst.ip(), dst.port());
     if decision.action == Action::Ask {
-        if !stats.take_dismissed(&rule_host) {
+        if stats.take_dismissed(&rule_host) {
+            decision = Decision { action: Action::Deny, rule: Some("not now".into()) };
+        } else if stats.approvals_full(&rule_host) {
+            decision = Decision { action: Action::Deny, rule: Some(format!("{MAX_APPROVALS} approvals are already waiting")) };
+        } else {
             if stats.ask(&rule_host, dst.port()) {
                 stats.on_open(&host, &decision);
                 log.line("net", Color::Magenta, &format!("TCP {host} waits for approval (no rule covers {rule_host})"));
             }
             return Opened::Held;
         }
-        decision = Decision { action: Action::Deny, rule: Some("not now".into()) };
     } else {
         stats.resolved(&rule_host);
+    }
+    if decision.action == Action::Allow && flows.values().filter(|f| !f.blocked).count() >= limit {
+        decision = Decision { action: Action::Deny, rule: Some(format!("connection limit ({limit}); ELPIS_MAX_CONNECTIONS changes it")) };
     }
     stats.on_open(&host, &decision);
     let blocked = decision.action == Action::Deny;
@@ -519,28 +575,42 @@ fn open_flow(
 
     // The gateway address stands for the Windows host (host.docker.internal), like Docker's convention
     let real = if key.2 == GATEWAY_V4 { SocketAddr::from(([127, 0, 0, 1], dst.port())) } else { dst };
-    let (to_real_tx, to_real_rx) = channel::<Vec<u8>>();
+    let (to_real_tx, to_real_rx) = sync_channel::<Vec<u8>>(UPLOAD_QUEUE);
     let (from_real_tx, from_real_rx) = channel::<Vec<u8>>();
+    let queued = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(blocked));
     if !blocked {
-        let (wdone, wlog, whost) = (done.clone(), log.clone(), host.clone());
-        // HTTPS to a host the box's kit injects a credential for: the proxy takes the flow
+        let (wdone, wlog, whost, wqueued) = (done.clone(), log.clone(), host.clone(), queued.clone());
+        // HTTPS to an address the box looked up under a name the kit injects a credential for: the proxy takes the
+        // flow, and refuses it if the box then asks for a different name (the address may be shared)
         let intercept = proxy
-            .filter(|_| dst.port() == 443)
-            .and_then(|p| stats.name_of(&dst).filter(|name| p.rule_for(name).is_some()).map(|name| (p.clone(), name)));
+            .filter(|_| dst.port() == 443 && !crate::policy::is_private(dst.ip()))
+            .and_then(|p| names.iter().find(|name| p.rule_for(name).is_some()).cloned().map(|name| (p.clone(), name)));
         match intercept {
             Some((p, name)) => {
                 log.line("proxy", Color::Cyan, &format!("TCP {host} through the credential proxy"));
                 std::thread::spawn(move || p.intercept(real, name, to_real_rx, from_real_tx, wdone, wlog));
             }
             None => {
-                std::thread::spawn(move || worker(real, to_real_rx, from_real_tx, wdone, whost, wlog));
+                std::thread::spawn(move || worker(real, to_real_rx, from_real_tx, wdone, wqueued, whost, wlog));
             }
         }
     }
     flows.insert(
         key,
-        Flow { handle, host, to_real: to_real_tx, from_real: from_real_rx, done, pending: Vec::new(), half_closed: false, blocked },
+        Flow {
+            handle,
+            host,
+            to_real: to_real_tx,
+            from_real: from_real_rx,
+            queued,
+            done,
+            pending: Vec::new(),
+            half_closed: false,
+            blocked,
+            last_active: Instant::now(),
+            idle: Some(TCP_IDLE),
+        },
     );
     Opened::Flow
 }
@@ -563,14 +633,27 @@ fn dial_guest(
     }
     let handle = sockets.add(socket);
     stats.on_open(&conn.label, &Decision { action: Action::Allow, rule: Some("published port".into()) });
-    let (to_real_tx, to_real_rx) = channel::<Vec<u8>>();
+    let (to_real_tx, to_real_rx) = sync_channel::<Vec<u8>>(UPLOAD_QUEUE);
     let (from_real_tx, from_real_rx) = channel::<Vec<u8>>();
+    let queued = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
-    let (wdone, wlog, whost) = (done.clone(), log.clone(), conn.label.clone());
-    std::thread::spawn(move || bridge(conn.stream, to_real_rx, from_real_tx, wdone, whost, wlog));
+    let (wdone, wlog, whost, wqueued) = (done.clone(), log.clone(), conn.label.clone(), queued.clone());
+    std::thread::spawn(move || bridge(conn.stream, to_real_rx, from_real_tx, wdone, wqueued, whost, wlog));
     flows.insert(
         (GATEWAY_V4, local_port, GUEST_V4, conn.guest_port),
-        Flow { handle, host: conn.label, to_real: to_real_tx, from_real: from_real_rx, done, pending: Vec::new(), half_closed: false, blocked: false },
+        Flow {
+            handle,
+            host: conn.label,
+            to_real: to_real_tx,
+            from_real: from_real_rx,
+            queued,
+            done,
+            pending: Vec::new(),
+            half_closed: false,
+            blocked: false,
+            last_active: Instant::now(),
+            idle: None, // someone on Windows opened it on purpose (an SSH session can sit quiet)
+        },
     );
 }
 
@@ -591,18 +674,26 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
             continue;
         }
 
-        // guest -> real
+        // guest -> real. If the worker's queue is full the data stays in the socket, the TCP window closes and the
+        // guest slows down, instead of the host buffering whatever it is sent.
         if socket.can_recv() {
             let mut up = 0u64;
             let _ = socket.recv(|buf| {
-                if !buf.is_empty() {
-                    let _ = flow.to_real.send(buf.to_vec());
-                    up = buf.len() as u64;
+                if buf.is_empty() {
+                    return (0, ());
                 }
-                (buf.len(), ())
+                match flow.to_real.try_send(buf.to_vec()) {
+                    Ok(()) => {
+                        up = buf.len() as u64;
+                        (buf.len(), ())
+                    }
+                    Err(TrySendError::Full(_)) => (0, ()),
+                    Err(TrySendError::Disconnected(_)) => (buf.len(), ()), // the worker is gone; the flow is reaped
+                }
             });
             if up > 0 {
                 stats.on_bytes(&flow.host, up, 0);
+                flow.last_active = Instant::now();
             }
         }
 
@@ -614,6 +705,8 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
         while flow.pending.is_empty() && socket.can_send() {
             match flow.from_real.try_recv() {
                 Ok(data) => {
+                    let _ = flow.queued.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |q| Some(q.saturating_sub(data.len())));
+                    flow.last_active = Instant::now();
                     let sent = socket.send_slice(&data).unwrap_or(0);
                     stats.on_bytes(&flow.host, 0, data.len() as u64);
                     if sent < data.len() {
@@ -632,6 +725,9 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
         if flow.done.load(Ordering::SeqCst) && flow.pending.is_empty() && flow.half_closed && socket.may_send() {
             socket.close();
         }
+        if flow.idle.is_some_and(|limit| flow.last_active.elapsed() > limit) && !matches!(socket.state(), tcp::State::Closed) {
+            socket.abort(); // quiet for too long: reset it and let it be reaped
+        }
         if matches!(socket.state(), tcp::State::Closed) {
             remove.push(*key);
         }
@@ -645,7 +741,7 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
 
 /// Owns the real Windows TCP socket; bridges it to the flow's channels. One thread, blocking with a
 /// short read timeout so it notices both guest data and the guest going away.
-fn worker(dst: SocketAddr, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, host: String, log: Log) {
+fn worker(dst: SocketAddr, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, queued: Arc<AtomicUsize>, host: String, log: Log) {
     let stream = match TcpStream::connect_timeout(&dst, Duration::from_secs(10)) {
         Ok(s) => s,
         Err(e) => {
@@ -654,11 +750,11 @@ fn worker(dst: SocketAddr, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u
             return;
         }
     };
-    bridge(stream, from_guest, to_guest, done, host, log);
+    bridge(stream, from_guest, to_guest, done, queued, host, log);
 }
 
 /// Pump bytes between a real Windows TCP stream and a flow's channels until either side closes.
-fn bridge(stream: TcpStream, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, _host: String, _log: Log) {
+fn bridge(stream: TcpStream, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, queued: Arc<AtomicUsize>, _host: String, _log: Log) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let mut stream = stream;
     let mut buf = [0u8; 32 * 1024];
@@ -681,10 +777,19 @@ fn bridge(stream: TcpStream, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec
                 }
             }
         }
-        // real -> guest
+        // real -> guest, but not while the guest hasn't taken what's already queued: a guest that doesn't read
+        // must not make the host buffer an endless download
+        if queued.load(Ordering::SeqCst) >= DOWNLOAD_QUEUE {
+            if guest_gone {
+                break; // nobody is left to take it
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         match stream.read(&mut buf) {
             Ok(0) => break, // real peer closed
             Ok(n) => {
+                queued.fetch_add(n, Ordering::SeqCst);
                 if to_guest.send(buf[..n].to_vec()).is_err() {
                     break; // flow was reaped
                 }
@@ -711,9 +816,18 @@ struct UdpRelay {
     upstream: SocketAddr,
     host: String,
     dns: bool,
-    peers: HashMap<IpEndpoint, Arc<UdpSocket>>,
+    peers: HashMap<IpEndpoint, Peer>,
+    /// Last datagram either way; a destination quiet for [`UDP_IDLE`] with no live peers is closed
+    last_active: Instant,
     replies_tx: Sender<(IpEndpoint, Vec<u8>)>,
     replies_rx: Receiver<(IpEndpoint, Vec<u8>)>,
+}
+
+/// A real Windows UDP socket for one guest peer, and whether its reader thread is still running (it gives up
+/// after a minute of silence, and a peer whose reader is gone must be made again, not reused).
+struct Peer {
+    sock: Arc<UdpSocket>,
+    alive: Arc<AtomicBool>,
 }
 
 /// A UDP datagram for a destination we don't relay yet: return its key and the real upstream.
@@ -753,7 +867,10 @@ fn open_udp(
     let dns = key.0 == GATEWAY_V4 && key.1 == 53;
     let host = if dns { format!("dns ({upstream})") } else { format!("{}/udp", stats.label(&upstream)) };
     if !dns {
-        let decision = policy.decide(stats.name_of(&upstream).as_deref(), upstream.ip(), upstream.port());
+        let (mut decision, _) = policy.decide_any(&stats.names_of(&upstream), upstream.ip(), upstream.port());
+        if decision.action == Action::Allow && relays.values().filter(|r| !r.dns).count() >= MAX_UDP_RELAYS {
+            decision = Decision { action: Action::Deny, rule: Some(format!("UDP destination limit ({MAX_UDP_RELAYS})")) };
+        }
         stats.on_open(&host, &decision);
         // UDP has no handshake to hold, so an unanswered "ask" is a "no" for now
         if decision.action != Action::Allow {
@@ -773,11 +890,12 @@ fn open_udp(
         log.line("net", Color::Green, &format!("UDP open {host}"));
     }
     let (replies_tx, replies_rx) = channel();
-    relays.insert(key, UdpRelay { handle, upstream, host, dns, peers: HashMap::new(), replies_tx, replies_rx });
+    relays.insert(key, UdpRelay { handle, upstream, host, dns, peers: HashMap::new(), last_active: Instant::now(), replies_tx, replies_rx });
 }
 
 fn service_udp(sockets: &mut SocketSet, relays: &mut HashMap<UdpKey, UdpRelay>, stats: &Arc<NetStats>) {
     for relay in relays.values_mut() {
+        relay.peers.retain(|_, p| p.alive.load(Ordering::SeqCst));
         let socket = sockets.get_mut::<udp::Socket>(relay.handle);
         let mut local_answers = Vec::new();
         // guest -> real
@@ -790,15 +908,18 @@ fn service_udp(sockets: &mut SocketSet, relays: &mut HashMap<UdpKey, UdpRelay>, 
                 continue;
             }
             if !relay.peers.contains_key(&guest)
+                && relay.peers.len() < MAX_UDP_PEERS
                 && let Some(peer) = spawn_udp_peer(relay.upstream, guest, relay.replies_tx.clone())
             {
                 relay.peers.insert(guest, peer);
             }
             if let Some(peer) = relay.peers.get(&guest)
-                && peer.send(data).is_ok()
-                && !relay.dns
+                && peer.sock.send(data).is_ok()
             {
-                stats.on_bytes(&relay.host, data.len() as u64, 0);
+                relay.last_active = Instant::now();
+                if !relay.dns {
+                    stats.on_bytes(&relay.host, data.len() as u64, 0);
+                }
             }
         }
         for (guest, answer) in local_answers {
@@ -807,6 +928,7 @@ fn service_udp(sockets: &mut SocketSet, relays: &mut HashMap<UdpKey, UdpRelay>, 
         // real -> guest
         while socket.can_send() {
             let Ok((guest, data)) = relay.replies_rx.try_recv() else { break };
+            relay.last_active = Instant::now();
             if relay.dns {
                 learn_names(&data, stats);
             } else {
@@ -815,15 +937,25 @@ fn service_udp(sockets: &mut SocketSet, relays: &mut HashMap<UdpKey, UdpRelay>, 
             let _ = socket.send_slice(&data, guest);
         }
     }
+    // Destinations that went quiet with no live peers: close them, so a port scan from the box can't leave
+    // hundreds of buffers behind
+    let quiet: Vec<UdpKey> = relays.iter().filter(|(_, r)| !r.dns && r.peers.is_empty() && r.last_active.elapsed() > UDP_IDLE).map(|(k, _)| *k).collect();
+    for key in quiet {
+        if let Some(relay) = relays.remove(&key) {
+            sockets.remove(relay.handle);
+        }
+    }
 }
 
 /// A real Windows UDP socket for one guest peer; its replies come back tagged with that peer.
-fn spawn_udp_peer(upstream: SocketAddr, guest: IpEndpoint, replies: Sender<(IpEndpoint, Vec<u8>)>) -> Option<Arc<UdpSocket>> {
+fn spawn_udp_peer(upstream: SocketAddr, guest: IpEndpoint, replies: Sender<(IpEndpoint, Vec<u8>)>) -> Option<Peer> {
     let sock = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     sock.connect(upstream).ok()?;
     sock.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
     let sock = Arc::new(sock);
     let reader = sock.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let flag = alive.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 65536];
         let mut idle = 0;
@@ -838,8 +970,9 @@ fn spawn_udp_peer(upstream: SocketAddr, guest: IpEndpoint, replies: Sender<(IpEn
                 Err(_) => idle += 1, // timeout tick; give up after a minute of silence
             }
         }
+        flag.store(false, Ordering::SeqCst);
     });
-    Some(sock)
+    Some(Peer { sock, alive })
 }
 
 /// Answers `host.docker.internal` / `gateway.docker.internal` ourselves with the gateway address (which
@@ -848,7 +981,7 @@ fn local_dns(query: &[u8], stats: &NetStats) -> Option<Vec<u8>> {
     if query.len() < 12 || query[2] & 0x80 != 0 {
         return None; // not a query
     }
-    let (name, qend) = dns_name(query, 12)?;
+    let (name, qend) = dnsmap::dns_name(query, 12)?;
     let lname = name.to_lowercase();
     if lname != "host.docker.internal" && lname != "gateway.docker.internal" {
         return None;
@@ -864,64 +997,20 @@ fn local_dns(query: &[u8], stats: &NetStats) -> Option<Vec<u8>> {
     if answer_a {
         resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]); // name ptr, A, IN, ttl 60, len 4
         resp.extend_from_slice(&GATEWAY_V4.octets());
-        stats.names.lock().unwrap().insert(Ipv4Addr::from(GATEWAY_V4.octets()), lname);
+        stats.names.lock().unwrap().learn(Ipv4Addr::from(GATEWAY_V4.octets()), &lname, 60);
     }
     Some(resp)
 }
 
-/// Remember IPv4 answers from a DNS response, so later connections show the name the guest asked for.
+/// Remember the addresses a DNS response gives for the guest's question, so later connections can be matched
+/// to the names it looked up (see [`dnsmap`] for what is kept and why).
 fn learn_names(msg: &[u8], stats: &NetStats) {
-    if msg.len() < 12 {
-        return;
-    }
-    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
-    let ancount = u16::from_be_bytes([msg[6], msg[7]]);
-    let mut off = 12;
-    let mut qname = String::new();
-    for i in 0..qdcount {
-        let Some((name, next)) = dns_name(msg, off) else { return };
-        if i == 0 {
-            qname = name;
+    if let Some((name, found)) = dnsmap::answers(msg) {
+        let mut names = stats.names.lock().unwrap();
+        for (ip, ttl) in found {
+            names.learn(ip, &name, ttl);
         }
-        off = next + 4; // qtype + qclass
     }
-    if qname.is_empty() {
-        return;
-    }
-    let mut names = stats.names.lock().unwrap();
-    for _ in 0..ancount {
-        let Some((_, next)) = dns_name(msg, off) else { return };
-        let Some(rr) = msg.get(next..next + 10) else { return };
-        let (rtype, rdlen) = (u16::from_be_bytes([rr[0], rr[1]]), u16::from_be_bytes([rr[8], rr[9]]) as usize);
-        let data = next + 10;
-        if rtype == 1 && rdlen == 4
-            && let Some(a) = msg.get(data..data + 4)
-        {
-            names.insert(Ipv4Addr::new(a[0], a[1], a[2], a[3]), qname.clone());
-        }
-        off = data + rdlen;
-    }
-}
-
-/// Reads a (possibly compressed) DNS name at `off`; returns it and the offset just past it.
-fn dns_name(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
-    let mut labels = Vec::new();
-    let mut end = None;
-    for _ in 0..64 {
-        let len = *msg.get(off)? as usize;
-        if len == 0 {
-            return Some((labels.join("."), end.unwrap_or(off + 1)));
-        }
-        if len & 0xc0 == 0xc0 {
-            let ptr = ((len & 0x3f) << 8) | *msg.get(off + 1)? as usize;
-            end.get_or_insert(off + 2);
-            off = ptr;
-            continue;
-        }
-        labels.push(String::from_utf8_lossy(msg.get(off + 1..off + 1 + len)?).into_owned());
-        off += 1 + len;
-    }
-    None
 }
 
 /// The host's first configured DNS server (ELPIS_DNS overrides; 1.1.1.1 if none is found).
