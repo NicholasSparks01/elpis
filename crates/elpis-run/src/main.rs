@@ -11,7 +11,7 @@ use elpis::session::debug_root;
 use elpis::boxfile::{BoxFile, PortMap};
 use elpis::workdir::{self, NewBox, Source};
 use elpis::ttrpc::Client;
-use elpis::{Color, Config, Log, Session, ShimLog, console};
+use elpis::{Color, Config, Log, ShimLog, console};
 use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
@@ -69,6 +69,19 @@ enum Command {
     },
     /// Hosts a running box is waiting on (policy default "ask"); answer with `policy --work … allow|deny HOST`
     Approvals { r#box: String },
+    /// A box's event stream: state changes, network decisions, credential use, exit (see docs/cli.md)
+    Events {
+        r#box: String,
+        /// How many of the latest events to show first
+        #[arg(short = 'n', long, default_value_t = 20)]
+        last: usize,
+        /// Keep running and print new events as they happen
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// One JSON object per line instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command in a box, like `sbx exec` (starting the box for it if it isn't running)
     Exec(ExecArgs),
     /// List, add or remove a box's published ports (saved in box.json; applied when the box starts)
@@ -482,6 +495,7 @@ fn main() {
             Some(Command::Ports { r#box, publish, unpublish }) => ports(&r#box, &publish, &unpublish),
             Some(Command::Exec(args)) => exec(args).await,
             Some(Command::Approvals { r#box }) => approvals(&r#box),
+            Some(Command::Events { r#box, last, follow, json }) => events(&r#box, last, follow, json).await,
             None => run(cli.run, &log).await,
         };
         result.unwrap_or_else(|e| {
@@ -519,7 +533,7 @@ async fn run(args: RunArgs, log: &Log) -> Result<i32> {
         });
     }
 
-    let mut session = Session::start(config, log.clone()).await?;
+    let mut session = elpis::backend::start(config, log.clone()).await?;
     let execs = session.execs();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await; // let the container's startup output print first
     for command in &args.exec {
@@ -723,7 +737,7 @@ async fn start_and_open(work: &Path, shell: bool, log: &Log) -> Result<i32> {
         (false, Some(agent)) => agent,
         _ => workdir::shell_command(work),
     };
-    let session = Session::start(config, log.clone()).await?;
+    let session = elpis::backend::start(config, log.clone()).await?;
     session.execs().run_tty(&command, &work.join("tty-session.log")).await;
     // Other terminals attached to this box (from the TUI, or `exec -it`) keep it running, then the auto-stop
     // grace period applies, as sbx keeps a sandbox for about 30 s after its last session
@@ -795,7 +809,7 @@ async fn exec(args: ExecArgs) -> Result<i32> {
             config.network = true;
             config.shim_log = ShimLog::Off;
             config.stdio = false;
-            let session = Session::start(config, quiet.clone()).await.map_err(|e| {
+            let session = elpis::backend::start(config, quiet.clone()).await.map_err(|e| {
                 eprintln!("elpis: couldn't start {}: {e:#}", args.r#box);
                 e
             })?;
@@ -856,19 +870,83 @@ fn images() -> Result<i32> {
 }
 
 fn boxes() -> Result<i32> {
+    use elpis::lifecycle::{BoxState, observe};
     for b in workdir::list() {
+        let found = observe(&b.path);
+        // A box run by an older version has no lifecycle record, but its disk is still in use
         let busy = workdir::file_busy(&b.path.join("rwlayer.img"));
+        let state = match found.as_ref().map(|o| o.state) {
+            Some(s) if s.is_live() || matches!(s, BoxState::Recovery | BoxState::Failed) => s.to_string(),
+            _ if busy => "running".to_owned(),
+            Some(s) => s.to_string(),
+            None => "stopped".to_owned(),
+        };
         println!(
             "  {:<28} {:<8} {} vCPU  {:>5} MB  {}{}",
             b.name,
-            if busy { "running" } else { "stopped" },
+            state,
             b.cpus.unwrap_or(0),
             b.memory_mb.unwrap_or(0),
             b.source.as_deref().unwrap_or("prepared"),
             if b.docker { " + docker" } else { "" }
         );
+        if let Some(detail) = found.as_ref().and_then(|o| o.detail.as_deref()).filter(|_| state == "failed" || state == "recovery") {
+            println!("      {detail}");
+        }
     }
     Ok(0)
+}
+
+/// `events`: what has happened to a box, from the file its owner appends to (so it works from any process).
+async fn events(name: &str, last: usize, follow: bool, json: bool) -> Result<i32> {
+    let work = box_path(name)?;
+    let show = |e: &elpis::eventbus::Event| {
+        if json {
+            println!("{}", serde_json::to_string(e).unwrap_or_default());
+        } else {
+            println!("  {}", describe_event(e));
+        }
+    };
+    let mut seen: Option<(u64, u64)> = None;
+    for e in elpis::eventbus::read_log(&work, last) {
+        show(&e);
+        seen = Some((e.at_ms, e.seq));
+    }
+    if !follow {
+        if seen.is_none() && !json {
+            println!("  no events recorded for {name} yet");
+        }
+        return Ok(0);
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        for e in elpis::eventbus::read_log(&work, 10_000) {
+            if seen.is_none_or(|s| (e.at_ms, e.seq) > s) {
+                show(&e);
+                seen = Some((e.at_ms, e.seq));
+            }
+        }
+    }
+}
+
+/// One line for an event: local time, what happened, to what.
+fn describe_event(e: &elpis::eventbus::Event) -> String {
+    use elpis::eventbus::ElpisEvent::*;
+    let secs = e.at_ms / 1000;
+    let clock = format!("{:02}:{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    let dest = |d: &elpis::eventbus::Destination| format!("{} ({})", d.host, d.rule.as_deref().map_or("default".to_owned(), |r| format!("rule {r}")));
+    let what = match &e.event {
+        BoxCreated { source } => format!("created from {source}"),
+        StateChanged { from, to, reason } => format!("{from} -> {to}{}", reason.as_deref().map_or(String::new(), |r| format!(": {r}"))),
+        VmStarted { boot_ms } => format!("VM started in {boot_ms} ms"),
+        AgentStarted => "agent started".to_owned(),
+        NetworkAllowed { destination } => format!("allowed {}", dest(destination)),
+        NetworkBlocked { destination } => format!("blocked {}", dest(destination)),
+        NetworkAsked { destination } => format!("waiting for approval: {}", destination.host),
+        CredentialUsed { service, host } => format!("{service} credential added for {host}"),
+        BoxExited { status } => format!("exited with status {status}"),
+    };
+    format!("{clock} UTC  {what}")
 }
 
 /// `sbx secret`: API keys for the credential proxy, kept in Windows Credential Manager. Boxes made from a kit

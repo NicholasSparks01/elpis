@@ -249,6 +249,10 @@ pub fn create_box(new: NewBox) -> Result<PathBuf> {
         let _ = std::fs::remove_dir_all(&work);
         return Err(e);
     }
+    // The start of the box's story, for `elpis-run events` and anything watching its folder
+    crate::eventbus::EventBus::for_box(&work).emit(crate::eventbus::ElpisEvent::BoxCreated {
+        source: BoxFile::load(&work).map_or_else(|| "prepared box".to_owned(), |b| b.source),
+    });
     Ok(work)
 }
 

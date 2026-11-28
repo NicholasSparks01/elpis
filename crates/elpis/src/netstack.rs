@@ -18,6 +18,7 @@
 
 use crate::log::{Color, Log};
 use crate::dnsmap::{self, DnsMap};
+use crate::eventbus::{Destination, ElpisEvent, EventBus};
 use crate::policy::{Action, Decision, Policy};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -81,6 +82,8 @@ pub struct NetStats {
     approvals: Mutex<BTreeMap<String, Approval>>,
     /// Where the waiting list is mirrored for other processes (`<work>\state\approvals.json`)
     approvals_path: Option<PathBuf>,
+    /// Every decision is also an event, for programs ([`crate::eventbus`])
+    events: Arc<EventBus>,
 }
 
 /// A connection held until someone answers for its host.
@@ -125,6 +128,13 @@ impl NetStats {
         e.last_seen = crate::win::local_time();
         e.last_action = Some(decision.action);
         e.rule = decision.rule.clone();
+        drop(h);
+        let destination = Destination { host: host.to_owned(), rule: decision.rule.clone() };
+        self.events.emit(match decision.action {
+            Action::Allow => ElpisEvent::NetworkAllowed { destination },
+            Action::Deny => ElpisEvent::NetworkBlocked { destination },
+            Action::Ask => ElpisEvent::NetworkAsked { destination },
+        });
     }
 
     /// Hosts waiting for an answer, oldest first.
@@ -319,7 +329,7 @@ impl NetProbe {
 }
 
 /// `proxy`: the credential proxy for this box, which takes over HTTPS flows to its injection domains.
-pub fn probe(config_path: &Path, work: &Path, log: &Log, proxy: Option<Arc<crate::credproxy::CredProxy>>) -> Result<NetProbe> {
+pub fn probe(config_path: &Path, work: &Path, log: &Log, proxy: Option<Arc<crate::credproxy::CredProxy>>, events: Arc<EventBus>) -> Result<NetProbe> {
     let socket_path = work.join("net.sock");
     let id = net_id();
     // Three distinct MACs: the VM's virtio NIC (network.mac == ctr.network.vmmac, the "host link" the
@@ -339,7 +349,7 @@ pub fn probe(config_path: &Path, work: &Path, log: &Log, proxy: Option<Arc<crate
     let stopped = Arc::new(AtomicBool::new(false));
     let approvals_path = work.join("state").join("approvals.json");
     let _ = std::fs::remove_file(&approvals_path);
-    let stats = Arc::new(NetStats { approvals_path: Some(approvals_path), ..Default::default() });
+    let stats = Arc::new(NetStats { approvals_path: Some(approvals_path), events, ..Default::default() });
     let policy = Policy::load(work);
     let snapshot = policy.snapshot();
     log.line("net", Color::Blue, &format!("policy: default {}, {} rule(s) from {}", snapshot.default, snapshot.rules.len(), Policy::path_for(work).display()));

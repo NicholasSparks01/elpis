@@ -50,6 +50,54 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 6. **Run.** Task calls are forwarded to vminitd. Exec stdio flows over vsock streams. Guest events (`TaskExit`, `TaskExecStarted`, …) are republished to the engine, which uses them to count terminals for auto-stop. The shim resyncs the guest clock at boot, on resume from sleep and on host clock jumps.
 7. **Stop.** `Kill`, `Delete`, `Shutdown`; the guest powers off and the shim process exits.
 
+## Runtime backends
+
+The engine runs a box through two traits in `backend.rs`: `RuntimeBackend` (start a box from its prepared folder) and `RunningBox` (what you can do with a box that is up: its control address, network, terminals and commands, events, state, exit, stop). The front ends start boxes with `elpis::backend::start` and hold a `Box<dyn RunningBox>`, so a new way of running a box (a Linux backend, a remote one) needs those two traits and no front-end changes.
+
+Two backends exist today, both containerd shims driven over ttrpc by `Session`: **libkrun** (`elpis-shim.exe`) and **docker-sandbox** (an installed Docker Sandboxes shim). The shim you choose (`--shim`, `ELPIS_SHIM`) picks the backend.
+
+The traits stop where a box stops being the same everywhere. Making and deleting a box's folder (`workdir`) is common to every backend and needs no VM, so it isn't in them, and `exec` is not a method of its own: a running box hands out `Execs`, which also serves terminals and the commands other processes run with `elpis-run attach`. The desktop app still holds a concrete `Session`; the CLI and the TUI use the trait.
+
+## Box states
+
+A box's configuration is on disk; what is happening to it is recorded by whoever runs it in `state\lifecycle.json` (the state, when it began, the owning process and, for a failure, why). `elpis::lifecycle::observe` combines the two and checks whether the owner is still alive.
+
+| State | Meaning |
+|---|---|
+| `created` | Configuration exists, but disks or layers are missing (creation was interrupted) |
+| `prepared` | Images and disks are ready; not started |
+| `starting` | VM initialization is underway |
+| `running` | The guest is operational |
+| `stopping` | Shutdown is underway |
+| `stopped` | Cleanly stopped |
+| `failed` | The last start or run failed; the record says why |
+| `recovery` | It was starting, running or stopping and the process that owned it is gone (a crash, a killed terminal, a power cut) |
+
+```
+created → prepared → starting → running → stopping → stopped
+                        │          │          │          ↑ (start again)
+                        └──────────┴──────────┴──→ failed
+         live state, owner gone → recovery → stopped
+```
+
+Starting a box claims it: a box another process is running is refused (two VMs must never share a box folder), and a box in `recovery` is cleaned up first (stale `running.json`, `events.sock`, `net.sock`, `approvals.json` and published-port sockets; its disks are never touched, and the writable layer's ext4 journal replays at the next boot). Every transition is an event.
+
+## Events
+
+Besides the text log, each running box reports structured events: `elpis::eventbus::EventBus` hands them to in-process subscribers (`RunningBox::events().subscribe()`) and appends each as a line of JSON to `state\events.jsonl`, which `elpis-run events` and any other program can read. Each event has `seq`, `at_ms` (Unix milliseconds), `box_id` (the box's name) and a `type`:
+
+| `type` | Fields | When |
+|---|---|---|
+| `box_created` | `source` | The box was made |
+| `state_changed` | `from`, `to`, `reason` | A lifecycle transition ([Box states](#box-states)) |
+| `vm_started` | `boot_ms` | The VM booted and the container exists |
+| `agent_started` | | The container's init process is running |
+| `network_allowed`, `network_blocked`, `network_asked` | `destination` (`host`, `rule`) | The policy let a connection through, refused it, or is holding it for an answer |
+| `credential_used` | `service`, `host` | The credential proxy added a stored key to a connection (never the key) |
+| `box_exited` | `status` | The container's init process exited |
+
+Subscribers can't stall a box: one that falls behind loses events (and can see how many), and the file rotates at 4 MB to `events.jsonl.1`. Events name destinations, services and states; they never carry keys, request contents or file contents.
+
 ## Data paths
 
 | Path | Transport |

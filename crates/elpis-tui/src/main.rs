@@ -18,7 +18,7 @@ use elpis::events::Activity;
 use elpis::netstack::{HostStat, NetProbe, NetStats};
 use elpis::policy::{Action, Policy};
 use elpis::workdir::{self, FsRule, NewBox, Source, Template, WorkDir};
-use elpis::{Color as LogColor, Config, Log, Session, ShimLog, win};
+use elpis::{Color as LogColor, Config, Log, ShimLog, win};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -532,7 +532,7 @@ impl App {
         let log = ui_log(logs);
         self.say(format!("starting {name}…"), ACCENT);
         self.handle.spawn(async move {
-            match Session::start(config, log).await {
+            match elpis::backend::start(config, log).await {
                 Ok(mut session) => {
                     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
                     {
