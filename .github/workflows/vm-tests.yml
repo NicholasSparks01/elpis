@@ -1,0 +1,44 @@
+name: VM tests
+
+# Boots real VMs, so it needs a Windows machine with Windows Hypervisor Platform (GitHub-hosted runners have no
+# nested virtualization). Register a self-hosted runner with the labels below, with Docker for the guest build.
+# Run it by hand from the Actions tab before a release, and after changes to the shim, the guest or the network stack.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_guest:
+        description: Rebuild the guest kernel and rootfs first (slow; needed only when guest/ changed)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  vm:
+    runs-on: [self-hosted, windows, whp]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch libkrun
+        shell: bash
+        run: ./scripts/fetch-libkrun.sh
+      - name: Build
+        run: cargo build --release --locked
+      - name: Build the guest
+        if: ${{ inputs.build_guest }}
+        shell: bash
+        run: ./scripts/build-guest.sh --install
+      - name: Check the guest is installed
+        shell: bash
+        run: |
+          for f in elpis-shim.exe elpis-kernel-x86_64 elpis-rootfs-x86_64.erofs; do
+            test -e "target/release/$f" || { echo "target/release/$f is missing: run this workflow with build_guest, or ./scripts/build-guest.sh --install"; exit 1; }
+          done
+      # One test at a time: each boots a VM and some measure the host's memory
+      - name: VM security tests
+        run: cargo test -p elpis-security-tests --release --locked -- --ignored --test-threads=1
+        env:
+          ELPIS_TEST_HOME: ${{ runner.temp }}\elpis-test-home

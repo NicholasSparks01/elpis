@@ -23,6 +23,10 @@ jobs:
       - name: Build
         run: cargo build --release --locked
       - name: Test
-        run: cargo test --release --locked
+        run: cargo test --release --locked --workspace --exclude elpis-security-tests
+      # Adversarial and security-regression tests, run apart from the unit tests so a failure here is unmistakable.
+      # They need no VM; the ones that boot VMs are ignored here and run by vm-tests.yml.
+      - name: Security tests
+        run: cargo test -p elpis-security-tests --release --locked
       - name: Clippy
         run: cargo clippy --release --locked -- -D clippy::correctness

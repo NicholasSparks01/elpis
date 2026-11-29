@@ -291,7 +291,7 @@ fn read(path: &Path) -> State {
     let broken = |why: String| State { file: PolicyFile::default(), stamp, fault: Some(why) };
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<PolicyFile>(&text) {
-            Ok(file) => match file.rules.iter().find_map(|r| validate(&r.pattern).err().map(|e| (r, e))) {
+            Ok(file) => match file.rules.iter().find_map(|r| rule_error(r).map(|e| (r, e))) {
                 None => State { file, stamp, fault: None },
                 Some((rule, e)) => broken(format!("rule {}: {e}", rule.id)),
             },
@@ -300,6 +300,15 @@ fn read(path: &Path) -> State {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => State { file: PolicyFile::default(), stamp, fault: None },
         Err(e) => broken(format!("unreadable: {e}")),
     }
+}
+
+/// Why a rule read from disk can't be used: the same checks `add` makes, so a hand-edited file can't hold
+/// what the commands refuse.
+fn rule_error(rule: &Rule) -> Option<anyhow::Error> {
+    if rule.action == Action::Ask {
+        return Some(anyhow::anyhow!("'ask' can only be the default; rules allow or deny"));
+    }
+    validate(&rule.pattern).err()
 }
 
 /// Writes next to the file, reads the copy back to check it parses to the same policy, then renames it over
@@ -503,6 +512,7 @@ mod tests {
             ("typo", r#"{"defualt":"allow","rules":[]}"#),
             ("extra", r#"{"default":"allow","rules":[],"note":"x"}"#),
             ("badrule", r#"{"default":"allow","rules":[{"id":1,"pattern":"*","action":"allow","created":""}]}"#),
+            ("askrule", r#"{"default":"allow","rules":[{"id":1,"pattern":"a.example","action":"ask","created":""}]}"#),
         ] {
             let dir = temp(tag);
             std::fs::write(Policy::path_for(&dir), contents).unwrap();

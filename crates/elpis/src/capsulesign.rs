@@ -207,10 +207,10 @@ impl TrustedKey {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Trust {
-    /// `capsule run` refuses a Capsule without a signature from a trusted key (override with --allow-unsigned)
-    #[serde(default)]
+    /// `capsule run` refuses a Capsule without a signature from a trusted key (override with --allow-unsigned).
+    /// Required in the file (no default): serde would otherwise read `[]` or `{}` as "nothing required, nothing
+    /// trusted", so a file overwritten by accident would quietly switch the requirement off.
     pub require_signed: bool,
-    #[serde(default)]
     pub keys: Vec<TrustedKey>,
 }
 
@@ -575,6 +575,11 @@ mod tests {
         assert!(e.contains("damaged"), "{e}");
         std::fs::write(&path, r#"{"requireSigned":true,"bogus":1}"#).unwrap();
         assert!(Trust::load_from(&path).is_err(), "unknown fields are refused too");
+        // Files that say nothing about the requirement must not read as "not required"
+        for blank in ["[]", "{}", r#"{"keys":[]}"#, "null", "[true]"] {
+            std::fs::write(&path, blank).unwrap();
+            assert!(Trust::load_from(&path).is_err(), "{blank} loaded as a policy");
+        }
     }
 
     #[test]

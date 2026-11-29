@@ -46,14 +46,7 @@ impl DnsMap {
         }
         let life = Duration::from_secs(u64::from(ttl)).clamp(MIN_LIFETIME, MAX_LIFETIME);
         if !self.addrs.contains_key(&ip) && self.addrs.len() >= MAX_ADDRS {
-            self.prune(now);
-            if self.addrs.len() >= MAX_ADDRS {
-                // Still full of live entries: drop the address whose newest answer is oldest
-                let oldest = self.addrs.iter().filter_map(|(a, e)| e.iter().map(|x| x.seen).max().map(|s| (s, *a))).min().map(|(_, a)| a);
-                if let Some(a) = oldest {
-                    self.addrs.remove(&a);
-                }
-            }
+            self.make_room(now);
         }
         let entries = self.addrs.entry(ip).or_default();
         entries.retain(|e| e.expires > now);
@@ -80,6 +73,20 @@ impl DnsMap {
         let mut live: Vec<&Entry> = self.addrs.get(&ip).into_iter().flatten().filter(|e| e.expires > now).collect();
         live.sort_by_key(|e| std::cmp::Reverse(e.seen));
         live.into_iter().map(|e| e.name.clone()).collect()
+    }
+
+    /// Frees space for new addresses: expired entries first, and if the table is still full of live ones, the
+    /// oldest eighth in one pass (so a flood of lookups costs one scan per [`MAX_ADDRS`]/8 of them, not one each).
+    fn make_room(&mut self, now: Instant) {
+        self.prune(now);
+        if self.addrs.len() < MAX_ADDRS {
+            return;
+        }
+        let mut by_age: Vec<(Instant, Ipv4Addr)> = self.addrs.iter().filter_map(|(a, e)| e.iter().map(|x| x.seen).max().map(|s| (s, *a))).collect();
+        by_age.sort_unstable();
+        for (_, a) in by_age.into_iter().take(MAX_ADDRS / 8) {
+            self.addrs.remove(&a);
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -312,7 +319,7 @@ mod tests {
         for i in 0..(MAX_ADDRS as u32 + 100) {
             map.learn_at(Ipv4Addr::from(0x0a00_0000 + i), "x.test", 60, t + Duration::from_secs(2) + Duration::from_millis(u64::from(i)));
         }
-        assert_eq!(map.len(), MAX_ADDRS);
+        assert!(map.len() <= MAX_ADDRS && map.len() > MAX_ADDRS - MAX_ADDRS / 8, "{}", map.len());
         assert_eq!(map.names_at(Ipv4Addr::from(0x0a00_0000 + MAX_ADDRS as u32 + 99), t + Duration::from_secs(10)), ["x.test"]);
     }
 }

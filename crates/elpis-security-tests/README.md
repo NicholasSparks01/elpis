@@ -1,0 +1,60 @@
+# elpis-security-tests
+
+Adversarial and security-regression tests for Elpis. They are not unit tests: each one plays the attacker (a guest, a
+name server, a registry, a corrupted file, a second process) against the engine's public API, or against a real box,
+and checks that a boundary holds. They run apart from the unit tests so a failure here is unmistakable.
+
+```bash
+./scripts/security-tests.sh          # no VM needed; runs in CI on every pull request
+./scripts/security-tests.sh --vm     # boots real VMs; Windows with WHP, the guest built, `cargo build --release` done
+```
+
+The VM tests are `#[ignore]`d, so they show up as ignored (never as silently passing) in a normal run. CI can't run
+them: GitHub-hosted runners have no nested virtualization. `.github/workflows/vm-tests.yml` runs them on a
+self-hosted runner, started by hand. They make their boxes in their own data folder (`ELPIS_TEST_HOME`, else a temp
+folder), never in yours, and remove them again.
+
+## Layout
+
+| Folder | What it holds |
+|---|---|
+| `tests/network/` | Policy files that must never mean open network; DNS answers that must not widen a rule (shared addresses, CNAMEs, forged records, rebinding); the Windows host's loopback being opt-in. VM: a box can't reach a host loopback service until a rule names it. |
+| `tests/filesystem/` | VM: a folder that wasn't shared can't be found from inside; a read-only share can't be written. Spec: flipping one share leaves the others alone. |
+| `tests/credentials/` | A key reaches only its kit's domains (suffix, subdomain and spelling tricks); nothing the guest receives contains a key or the CA's private key. |
+| `tests/capsules/` | Hostile payload archives (traversal, links, devices, setuid, bombs); signatures that can't claim a trusted key's identity, replay, or satisfy a namespace they aren't trusted for; tampering; a damaged trust file. |
+| `tests/virtualization/` | Two VMs can't share a writable layer; a box whose owner died is `recovery`, not `running`, and recovers without touching its disks. VM: a VM killed mid-write comes back clean. |
+| `tests/resource_exhaustion/` | The DNS table, the event stream and the event file stay bounded. VM: a guest or remote that never reads can't grow the host's memory; a guest can't open thousands of connections. |
+
+`src/lib.rs` holds what the tests share: temp folders, a DNS response builder, and the VM helpers (`TestBox` makes a box
+and removes it, `elpis_run()` finds the built program).
+
+## The properties, and where they are tested
+
+| Property | Test |
+|---|---|
+| A malformed policy file never means unrestricted access | `network::policy` (every truncation and byte flip of a real policy file, wrong shapes, stray temp files, an edit while a box runs); `policy::tests` in the engine |
+| A guest can't reach arbitrary host loopback services | `network::hosts` (every broad rule, every default), `network::dns` (names resolving to the gateway or loopback), VM `network::vm_host` |
+| A hostname rule can't be borrowed through a shared address, a CNAME or rebinding | `network::dns` |
+| A container can't read unshared Windows directories | VM `filesystem::shares` |
+| A read-only mount can't be modified | VM `filesystem::shares`, spec test in the same file |
+| An agent can't use a credential for an unauthorized service | `credentials::scope`, and the proxy's SNI and `Host` checks in `credproxy::tests` |
+| A Capsule can't escape its extraction directory | `capsules::archives`, and `capsulestore` / `capsuleremote` unit tests |
+| An untrusted signature can't satisfy a trusted namespace | `capsules::signatures` |
+| A VM killed during disk writes recovers without corruption | VM `virtualization::lifecycle` |
+| Two VMs can't share a writable layer | `virtualization::lifecycle` (lifecycle claim, with a locked layer standing in for a VM), and VM test with real VMs |
+| A guest can't exhaust host memory through network buffers | VM `resource_exhaustion::network`; the bounded structures in `resource_exhaustion::bounds` |
+
+## Adding a test
+
+Every security bug becomes a permanent test in the folder that matches what it broke, written so that it **fails without
+the fix**. A few rules that keep these tests honest:
+
+- **Include the control.** Show the thing the attack is blocked from working when it is allowed (a rule that names
+  the host does connect, a read-write share is writable). A test that only asserts "nothing happened" passes when
+  the test itself is broken.
+- **Use the public API** (`elpis::...`) or the built programs, not private functions. Internals that need a test of
+  their own belong in a `#[cfg(test)]` module next to the code.
+- **Never touch the user's data.** Use `temp_dir`, and for VM tests `vm::home()`. Set `ELPIS_HOME` only through it.
+- **Mark VM tests `#[ignore = "boots a VM: ..."]`** with the same reason text, so `--ignored` finds them and a
+  normal run says why they didn't run.
+- No personal data in the tests (names, e-mail addresses, user paths): `C:\Users\me\...`, `mybox`.

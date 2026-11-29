@@ -1,0 +1,17 @@
+[package]
+name = "elpis-security-tests"
+description = "Adversarial and security-regression tests for Elpis, run apart from the unit tests (see README.md)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Nothing here ships: the crate is only tests and the helpers they share.
+[dependencies]
+anyhow.workspace = true
+elpis.workspace = true
+flate2 = "1"
+serde_json.workspace = true
+serde_yaml = "0.9"
+tar = "0.4"
+tokio.workspace = true

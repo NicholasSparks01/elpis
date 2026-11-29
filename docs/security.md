@@ -38,6 +38,10 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 - **Search results and fork sources are untrusted text and files.** `capsule search` shows names, descriptions and "signatures published" exactly as a registry claims them (control characters replaced, so they can't drive your terminal), and reads manifests only, never payloads. `capsule fork` writes a pulled payload to disk only after re-checking the archive (plain files and folders inside the manifest's targets), refuses file names Windows would misread (reserved device names, `:` streams, trailing dots), and never overwrites an existing file or uses a folder that isn't empty. A fork is unsigned, and its lineage fields are the forker's own claim.
 - **Docker Sandboxes compatibility mode** (`--shim sbx`) runs Docker's shim instead; its isolation is Docker's.
 
+## How the boundaries are tested
+
+Besides the unit tests, a separate suite plays the attacker against each boundary: corrupted policy files, hostile DNS answers, payload archives with traversal and links, forged signatures, a guest that never reads, a VM killed mid-write. Each security fix adds a test that fails without it. The tests that need no VM run in CI on every pull request; the ones that boot real VMs (a folder that wasn't shared, a read-only share, the host's loopback, memory under a stalled connection) need a Windows machine with WHP and are run by hand before a release. The suite is `crates/elpis-security-tests` in the source tree; its README maps each property above to its test.
+
 ## Not in scope
 
 - Protection against a compromised host or administrator.

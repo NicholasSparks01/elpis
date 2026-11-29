@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/elpis", "crates/elpis-run", "crates/elpis-gui", "crates/elpis-tui", "crates/elpis-shim"]
+members = ["crates/elpis", "crates/elpis-run", "crates/elpis-security-tests", "crates/elpis-gui", "crates/elpis-tui", "crates/elpis-shim"]
 # libkrun is its own workspace (fetched by scripts/fetch-libkrun.sh)
 exclude = ["third_party"]
 

@@ -41,7 +41,7 @@ Set these in the environment of the program you run (`elpis-run`, `elpis-tui`, `
 | `capsules\NAMESPACE\NAME\VERSION\` | Built Capsules: `capsule.yaml` as written, `payload.tar.gz`, `build.json` with the digests and git provenance, and `signatures\KEYID.json` |
 | `capsules\.layers\` | Payloads converted to erofs layers by `capsule run`, shared by boxes from the same build |
 | `proxy\` | The credential proxy's CA (`ca.pem`, `ca.key.pem`) |
-| `capsule-trust.json` | Your Capsule signing policy: trusted public keys with their namespaces, and whether `capsule run` requires a signature |
+| `capsule-trust.json` | Your Capsule signing policy: trusted public keys with their namespaces, and whether `capsule run` requires a signature. A file that can't be read, or lacks `requireSigned` or `keys`, is an error rather than a reset policy, so fix or delete it |
 
 Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at the new place.
 
