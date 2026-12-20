@@ -23,6 +23,10 @@
 
 **"sandbox must be started" on Connect.** Harmless at start-up: `Create` hasn't booted the VM yet.
 
+## Pulling an image fails
+
+**"converting to erofs: … invalid chksum @ N" on a large image.** A guest built before `--sort=none` was added to the tools VM's `mkfs.erofs` ran out of room in its `/tmp` on any layer of more than about 1 GB uncompressed, and reported it as a damaged tar. Rebuild the guest with `./scripts/build-guest.sh --install` and pull again; layers already converted are kept.
+
 ## The box starts but misbehaves
 
 **The container root is read-only.** The writable layer was damaged, usually by a hard stop. Stop the box, then make a copy with `create NEW --from BOX` (fresh writable layer), or restore from a template.
