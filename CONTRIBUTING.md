@@ -41,6 +41,16 @@ Changes that affect booting, networking, disks or the guest can't be covered by 
 - **Docs move with code.** Update the README or `docs/` when you change a command, option, file or default.
 - Keep commits focused, with a message that explains why.
 
+## Documentation and the wiki
+
+`docs/*.md` is the only source for the documentation. The app's Help window embeds it, and the [GitHub Wiki](https://github.com/NicholasSparks01/elpis/wiki) is generated from it by `scripts/make-wiki.py`, which `.github/workflows/wiki.yml` runs when a change to `docs/` reaches `main`. Make edits in `docs/`: changes made to those pages in the wiki are overwritten.
+
+To see the wiki pages before they are published (this also checks every link and anchor):
+
+```bash
+python scripts/make-wiki.py target/wiki
+```
+
 ## License
 
 By contributing you agree that your contributions are licensed under the [Apache License 2.0](LICENSE), the project's license.

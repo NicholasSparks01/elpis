@@ -1,0 +1,51 @@
+name: Wiki
+
+# Publishes docs/ to the GitHub Wiki. docs/ is the source: edits made in the wiki to generated pages are overwritten.
+# The wiki's repository exists only once a first page has been saved in the web UI; until then this fails and says so.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/**
+      - scripts/make-wiki.py
+      - crates/elpis-gui/src/help.rs
+      - .github/workflows/wiki.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki
+
+jobs:
+  publish:
+    # A run started by hand from another branch must not publish it
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the wiki has no permission of its own
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get the wiki
+        run: |
+          git clone "https://github.com/$GITHUB_REPOSITORY.wiki.git" "$RUNNER_TEMP/wiki" || {
+            echo "::error::The wiki has no pages yet. Save a first page at https://github.com/$GITHUB_REPOSITORY/wiki, then run this again."
+            exit 1
+          }
+      - name: Generate the pages
+        run: python3 scripts/make-wiki.py "$RUNNER_TEMP/wiki"
+      - name: Publish
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/wiki"
+          git add -A
+          if git diff --cached --quiet; then echo "The wiki is up to date"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Update from docs/ at ${GITHUB_SHA::7}"
+          git push "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.wiki.git" HEAD
