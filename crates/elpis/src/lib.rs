@@ -19,6 +19,7 @@ pub mod capsulesign;
 pub mod capsulestore;
 pub mod console;
 pub mod credproxy;
+pub mod dnsmap;
 pub mod events;
 pub mod exec;
 pub mod hostports;

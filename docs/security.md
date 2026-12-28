@@ -24,9 +24,10 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 ## Things to know
 
 - **New boxes start with no network** beyond a kit's own domains (`deny` by default; `ask` for kit boxes made in the TUI and the GUI). `--network allow` or `policy default allow` opens the internet and your LAN, which a prompt-injected agent will use. A policy file that is missing, unreadable or invalid means *deny everything*, and a failed change keeps the previous policy ([Networking](networking.md#the-policy-file-fails-closed)).
+- **Hostname rules are not service authorization.** A name rule matches the names the box resolved for an address; a shared address (a CDN, shared hosting) serves other names too, so an address is allowed only if every name the box recently resolved to it is, and names never open private addresses ([how names are tied to connections](networking.md#how-names-are-tied-to-connections)). Use `host:PORT` rules and `deny` defaults, and don't treat an allowed domain as an allowed service.
 - **Host services are opt-in.** Services on Windows `127.0.0.1` are reachable only through a rule that names the host (`host.docker.internal[:PORT]`); allow single ports.
 - **Shared folders are the agent's to change.** A read-write workspace means the agent can modify or delete anything in it, including `.git` hooks and scripts that you later run on the host. Review changes before running them outside the box, or share read-only.
-- **Stored keys are usable from the box.** The box can't read a key, but it can make authenticated requests to the kit's listed domains with it.
+- **Stored keys are usable from the box.** The box can't read a key, but it can make authenticated requests to the kit's listed domains with it, and nothing narrows what those requests may do (a key's scope is whatever the key itself allows; use a key with the least privilege you can). The proxy adds a key only when the box's TLS server name and the request's `Host` header are the credential's domain.
 - **The proxy CA key is on disk.** `%USERPROFILE%\elpis\proxy\ca.key.pem` is trusted by every box for intercepted domains. Protect it like any credential.
 - **Published ports** listen on loopback by default. Binding to `0.0.0.0` exposes the box's service to your network.
 - **Templates and box folders hold whatever the box held**, including tokens from signing in inside an agent.
@@ -42,4 +43,4 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 
 - Protection against a compromised host or administrator.
 - Side channels between VMs on the same CPU beyond what WHP provides.
-- Denial of service against the host by a box using its CPU, memory and disk allocation (boxes are sized, but not otherwise throttled).
+- Denial of service against the host by a box using its CPU, memory and disk allocation (boxes are sized, but not otherwise throttled). The network stack does bound what a box can take through it (connections, UDP sockets, queued data, pending prompts, idle time; see [Limits](networking.md#limits)). Not yet limited: CPU scheduling priority, a cap on concurrently running boxes, and disk quotas on a box's writable layer and Docker disk beyond their configured sizes.

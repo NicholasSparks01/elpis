@@ -12,6 +12,9 @@
 //! checked by reading it back, then renamed over the old one), so a crash or a failed write leaves the
 //! previous valid policy in place. New boxes get an explicit file, chosen by [`NetProfile`].
 //!
+//! Names are never trusted for private addresses: a name that resolves to a LAN, loopback or link-local
+//! address (DNS rebinding) is matched by its IP only, so a name rule can't open the local network.
+//!
 //! The Windows host (the gateway address, `host.docker.internal`) is opt-in: only a rule or grant that names
 //! it allows it. `**`, CIDRs and an `allow` default don't, so a box can't reach services on the host's
 //! loopback unless someone allowed exactly that.
@@ -161,6 +164,31 @@ impl Policy {
         self.state.read().unwrap().file.clone()
     }
 
+    /// The decision for an address the guest may have looked up under several names (one address often serves
+    /// many). The name rules apply to all of them: any name that is denied denies the connection, then any
+    /// that would ask makes it ask, and it is allowed only if every name is. Returns the decision and the host
+    /// a rule for it would name (the deciding name, or the IP when there are no names or the address is
+    /// private).
+    pub fn decide_any(&self, names: &[String], ip: IpAddr, port: u16) -> (Decision, String) {
+        let rank = |a: Action| match a {
+            Action::Deny => 2,
+            Action::Ask => 1,
+            Action::Allow => 0,
+        };
+        let mut best: Option<(Decision, String)> = None;
+        let candidates: Vec<Option<&str>> = if names.is_empty() { vec![None] } else { names.iter().map(|n| Some(n.as_str())).collect() };
+        for name in candidates {
+            let d = self.decide(name, ip, port);
+            if best.as_ref().is_none_or(|(b, _)| rank(d.action) > rank(b.action)) {
+                best = Some((d, name.map_or_else(|| ip.to_string(), str::to_owned)));
+            }
+        }
+        let (decision, host) = best.expect("at least one candidate");
+        // Names don't count for private addresses (see `decide`), so rules for them are about the address
+        let host = if is_private(ip) && ip != HOST_IP { ip.to_string() } else { host };
+        (decision, host)
+    }
+
     pub fn decide(&self, name: Option<&str>, ip: IpAddr, port: u16) -> Decision {
         self.refresh();
         let state = self.state.read().unwrap();
@@ -169,7 +197,15 @@ impl Policy {
         }
         let host = ip == HOST_IP;
         // Rules about the host match it however the box addressed it (by name, either alias, or IP)
-        let name = if host { Some(name.unwrap_or(HOST_NAMES[0])) } else { name };
+        let name = if host {
+            Some(name.unwrap_or(HOST_NAMES[0]))
+        } else if is_private(ip) {
+            // A name that resolves to a private address is DNS rebinding at worst and unverifiable at best:
+            // only rules about the address itself can open the local network
+            None
+        } else {
+            name
+        };
         let hits = |pattern: &str| matches(pattern, name, ip, port) || (host && matches(pattern, Some(HOST_NAMES[0]), ip, port));
         // Any deny covers the host, but only an allow that names it opens it
         let applies = |pattern: &str, action| hits(pattern) && (action == Action::Deny || !host || names_host(pattern));
@@ -295,6 +331,17 @@ fn write_atomic(path: &Path, file: &PolicyFile) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Addresses a name must never be trusted for: private, loopback, link-local, carrier-grade NAT, unspecified.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || o[0] == 0 || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+    }
 }
 
 /// Splits an optional `:PORT` off a pattern (IPv6 isn't supported here, so the last colon is the port).
@@ -535,4 +582,56 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
+
+    #[test]
+    fn one_address_with_several_names_needs_every_name_allowed() {
+        let dir = temp("shared");
+        let p = Policy::initialize(&dir, NetProfile::Locked).unwrap();
+        p.add("api.example.com", Action::Allow).unwrap();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Only the allowed name resolved here: allowed
+        assert_eq!(p.decide_any(&names(&["api.example.com"]), ip, 443).0.action, Action::Allow);
+        // The same address is also an unrelated site the box looked up: it can't borrow api.example.com's allow
+        let (d, host) = p.decide_any(&names(&["api.example.com", "tenant.other.test"]), ip, 443);
+        assert_eq!((d.action, host.as_str()), (Action::Deny, "tenant.other.test"));
+        // A deny for either name wins even under an allow default
+        p.set_default(Action::Allow).unwrap();
+        p.add("tenant.other.test", Action::Deny).unwrap();
+        assert_eq!(p.decide_any(&names(&["tenant.other.test", "api.example.com"]), ip, 443).0.action, Action::Deny);
+        assert_eq!(p.decide_any(&names(&["api.example.com"]), ip, 443).0.action, Action::Allow);
+        // Ask beats allow, and names the host to ask about
+        p.set_default(Action::Ask).unwrap();
+        let (d, host) = p.decide_any(&names(&["api.example.com", "new.example.net"]), ip, 443);
+        assert_eq!((d.action, host.as_str()), (Action::Ask, "new.example.net"));
+        // No names: decided by IP, and the host is the IP
+        let (d, host) = p.decide_any(&[], ip, 443);
+        assert_eq!((d.action, host.as_str()), (Action::Ask, "203.0.113.5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_cannot_open_a_private_address() {
+        let dir = temp("rebind");
+        let p = Policy::initialize(&dir, NetProfile::Locked).unwrap();
+        p.add("**.example.com", Action::Allow).unwrap();
+        // evil.example.com is an attacker-controlled subdomain that resolves to the router, loopback, metadata...
+        for ip in ["192.168.1.1", "10.1.2.3", "172.20.0.5", "127.0.0.1", "169.254.169.254", "100.64.0.9", "0.0.0.0"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(is_private(ip), "{ip}");
+            let (d, host) = p.decide_any(&["evil.example.com".to_string()], ip, 80);
+            assert_eq!((d.action, host), (Action::Deny, ip.to_string()), "{ip}");
+        }
+        // The address itself can still be allowed on purpose
+        p.add("192.168.1.0/24", Action::Allow).unwrap();
+        assert_eq!(p.decide_any(&["nas.example.com".to_string()], "192.168.1.7".parse().unwrap(), 445).0.action, Action::Allow);
+        // Public addresses are unaffected, and so are the 172.x addresses outside RFC 1918
+        assert!(!is_private("93.184.215.14".parse().unwrap()) && !is_private("172.32.0.1".parse().unwrap()) && !is_private("100.128.0.1".parse().unwrap()));
+        assert_eq!(p.decide_any(&["a.example.com".to_string()], "93.184.215.14".parse().unwrap(), 443).0.action, Action::Allow);
+        // Ask mode asks about the address, so an answer can actually apply
+        p.set_default(Action::Ask).unwrap();
+        let (d, host) = p.decide_any(&["evil.example.com".to_string()], "10.9.9.9".parse().unwrap(), 80);
+        assert_eq!((d.action, host.as_str()), (Action::Ask, "10.9.9.9"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

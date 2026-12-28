@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -136,7 +136,9 @@ impl CredProxy {
     }
 
     /// Takes over a flow from the box to `host` (at `real`): TLS in from the box, TLS out to the host, request
-    /// heads rewritten in between. Runs until either side is done.
+    /// heads rewritten in between. Runs until either side is done. `queued` counts the bytes the stack hasn't taken
+    /// yet, as in the plain relay.
+    #[allow(clippy::too_many_arguments)]
     pub fn intercept(
         self: Arc<Self>,
         real: SocketAddr,
@@ -144,15 +146,16 @@ impl CredProxy {
         from_guest: Receiver<Vec<u8>>,
         to_guest: Sender<Vec<u8>>,
         done: Arc<AtomicBool>,
+        queued: Arc<AtomicUsize>,
         log: Log,
     ) {
-        if let Err(e) = self.run(real, &host, from_guest, &to_guest, &log) {
+        if let Err(e) = self.run(real, &host, from_guest, &to_guest, &queued, &log) {
             log.line("proxy", Color::Yellow, &format!("{host}: {e:#}"));
         }
         done.store(true, Ordering::SeqCst);
     }
 
-    fn run(&self, real: SocketAddr, host: &str, from_guest: Receiver<Vec<u8>>, to_guest: &Sender<Vec<u8>>, log: &Log) -> Result<()> {
+    fn run(&self, real: SocketAddr, host: &str, from_guest: Receiver<Vec<u8>>, to_guest: &Sender<Vec<u8>>, queued: &AtomicUsize, log: &Log) -> Result<()> {
         let rule = self.rule_for(host).context("no rule for this host")?.clone();
         let mut upstream = TcpStream::connect_timeout(&real, Duration::from_secs(10)).context("connecting")?;
         upstream.set_read_timeout(Some(Duration::from_millis(15)))?;
@@ -162,7 +165,7 @@ impl CredProxy {
         let mut server = ServerConnection::new(self.server.clone())?;
         let mut requests = RequestRewriter::new(&rule);
         let mut buf = vec![0u8; 32 * 1024];
-        let (mut guest_eof, mut upstream_eof) = (false, false);
+        let (mut guest_eof, mut upstream_eof, mut reaped) = (false, false, false);
         let mut injected_logged = false;
 
         loop {
@@ -174,14 +177,21 @@ impl CredProxy {
                         while !slice.is_empty() {
                             server.read_tls(&mut slice)?;
                             if let Err(e) = server.process_new_packets() {
-                                let _ = flush_server(&mut server, to_guest);
+                                let _ = flush_server(&mut server, to_guest, queued);
                                 bail!("TLS from the box failed ({e}); is elpis's CA trusted in the box?");
+                            }
+                            // The flow was matched to `host` by the address alone, which other names can share: only
+                            // a box that asks for `host` itself gets its credential
+                            if let Some(sni) = server.server_name()
+                                && !same_host(sni, host)
+                            {
+                                bail!("the box asked for {sni} at an address it resolved for {host}; not adding {} (shared address, or a box trying to borrow the key)", rule.header);
                             }
                         }
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        guest_eof = true;
+                        (guest_eof, reaped) = (true, true);
                         break;
                     }
                 }
@@ -210,8 +220,15 @@ impl CredProxy {
                 client.write_tls(&mut upstream)?;
             }
 
-            // upstream → proxy
-            if !upstream_eof {
+            // upstream → proxy, but not while the box hasn't taken what's already queued: a box that doesn't read must
+            // not make the host buffer an endless download
+            let stalled = queued.load(Ordering::SeqCst) >= crate::netstack::DOWNLOAD_QUEUE;
+            if stalled {
+                if reaped {
+                    return Ok(()); // nobody is left to take it
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            } else if !upstream_eof {
                 match client.read_tls(&mut upstream) {
                     Ok(0) => upstream_eof = true,
                     Ok(_) => {
@@ -240,7 +257,7 @@ impl CredProxy {
                     Err(e) => return Err(e.into()),
                 }
             }
-            if !flush_server(&mut server, to_guest) {
+            if !flush_server(&mut server, to_guest, queued) {
                 return Ok(()); // the flow was reaped
             }
 
@@ -263,14 +280,17 @@ fn from_guest_gone(rx: &Receiver<Vec<u8>>) -> bool {
 }
 
 /// Sends the TLS records the box-side session has queued; false if the flow is gone.
-fn flush_server(server: &mut ServerConnection, to_guest: &Sender<Vec<u8>>) -> bool {
+fn flush_server(server: &mut ServerConnection, to_guest: &Sender<Vec<u8>>, queued: &AtomicUsize) -> bool {
     while server.wants_write() {
         let mut out = Vec::new();
         if server.write_tls(&mut out).is_err() {
             return false;
         }
-        if !out.is_empty() && to_guest.send(out).is_err() {
-            return false;
+        if !out.is_empty() {
+            queued.fetch_add(out.len(), Ordering::SeqCst);
+            if to_guest.send(out).is_err() {
+                return false;
+            }
         }
     }
     true
@@ -407,17 +427,30 @@ enum State {
 
 /// Follows the box's request stream and rewrites each request head; bodies pass through unchanged.
 struct RequestRewriter {
+    domain: String,
     header: String,
     value: String,
     state: State,
     injected: u64,
+    /// Requests whose Host header named another site: passed on without the credential
+    withheld: u64,
+}
+
+/// Whether a Host header or SNI value names `domain` (a port, case and a trailing dot don't matter).
+fn same_host(value: &str, domain: &str) -> bool {
+    let value = value.trim();
+    let value = match value.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => value,
+    };
+    value.trim_end_matches('.').eq_ignore_ascii_case(domain.trim_end_matches('.'))
 }
 
 const MAX_HEAD: usize = 256 * 1024;
 
 impl RequestRewriter {
     fn new(rule: &Rule) -> Self {
-        Self { header: rule.header.clone(), value: rule.value.clone(), state: State::Head(Vec::new()), injected: 0 }
+        Self { domain: rule.domain.clone(), header: rule.header.clone(), value: rule.value.clone(), state: State::Head(Vec::new()), injected: 0, withheld: 0 }
     }
 
     fn idle(&self) -> bool {
@@ -503,6 +536,7 @@ impl RequestRewriter {
         let mut lines = text.split("\r\n").filter(|l| !l.is_empty());
         let request_line = lines.next().unwrap_or_default();
         let (mut length, mut chunked, mut upgrade) = (0u64, false, false);
+        let mut fronted = false;
         let mut out = format!("{request_line}\r\n");
         for line in lines {
             let (name, value) = line.split_once(':').map(|(n, v)| (n.trim(), v.trim())).unwrap_or((line, ""));
@@ -515,12 +549,20 @@ impl RequestRewriter {
                 chunked = true;
             } else if name.eq_ignore_ascii_case("upgrade") {
                 upgrade = true;
+            } else if name.eq_ignore_ascii_case("host") && !same_host(value, &self.domain) {
+                fronted = true; // a request for another site over this connection (domain fronting)
             }
             out.push_str(line);
             out.push_str("\r\n");
         }
-        out.push_str(&format!("{}: {}\r\n\r\n", self.header, self.value));
-        self.injected += 1;
+        if fronted {
+            // The key belongs to `domain` only; a request that names another host on a shared front end gets none
+            out.push_str("\r\n");
+            self.withheld += 1;
+        } else {
+            out.push_str(&format!("{}: {}\r\n\r\n", self.header, self.value));
+            self.injected += 1;
+        }
         let next = if upgrade {
             State::Raw
         } else if chunked {
@@ -620,7 +662,7 @@ mod tests {
     #[test]
     fn rewrites_heads_across_bodies_and_pipelining() {
         let mut r = RequestRewriter::new(&rule());
-        let input = b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: proxy-managed\r\nContent-Length: 5\r\n\r\nhelloGET /two HTTP/1.1\r\nHost: a\r\n\r\n";
+        let input = b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: proxy-managed\r\nContent-Length: 5\r\n\r\nhelloGET /two HTTP/1.1\r\nHost: API.example.com:443\r\n\r\n";
         // feed in awkward pieces
         let mut out = Vec::new();
         for piece in input.chunks(7) {
@@ -631,6 +673,115 @@ mod tests {
         assert_eq!(text.matches("x-api-key: REAL\r\n").count(), 2, "{text}");
         assert!(text.contains("\r\n\r\nhelloGET /two"), "{text}");
         assert!(r.idle());
+    }
+
+    #[test]
+    fn a_request_for_another_host_gets_no_key() {
+        let mut r = RequestRewriter::new(&rule());
+        let input = b"GET / HTTP/1.1\r\nHost: tenant.other.test\r\nX-Api-Key: guess\r\n\r\nGET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let text = String::from_utf8(r.feed(input)).unwrap();
+        assert_eq!(text.matches("x-api-key: REAL").count(), 1, "{text}");
+        assert!(!text.contains("guess"), "{text}"); // the box's own value for that header is dropped either way
+        assert!(text.starts_with("GET / HTTP/1.1\r\nHost: tenant.other.test\r\n\r\nGET"), "{text}");
+        assert_eq!((r.injected, r.withheld), (1, 1));
+        assert!(same_host("API.Example.com.", "api.example.com") && same_host("api.example.com:8443", "api.example.com"));
+        assert!(!same_host("api.example.com.evil.test", "api.example.com") && !same_host("xapi.example.com", "api.example.com"));
+    }
+
+    /// The box's side of a flow, as the network stack would drive it: what it reads leaves the queue.
+    struct GuestPipe {
+        to_proxy: std::sync::mpsc::SyncSender<Vec<u8>>,
+        from_proxy: Receiver<Vec<u8>>,
+        queued: Arc<AtomicUsize>,
+        left: Vec<u8>,
+    }
+
+    impl Read for GuestPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left.is_empty() {
+                let Ok(data) = self.from_proxy.recv_timeout(Duration::from_secs(10)) else { return Ok(0) };
+                self.queued.fetch_sub(data.len(), Ordering::SeqCst);
+                self.left = data;
+            }
+            let n = buf.len().min(self.left.len());
+            buf[..n].copy_from_slice(&self.left[..n]);
+            self.left.drain(..n);
+            Ok(n)
+        }
+    }
+
+    impl Write for GuestPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.to_proxy.send(buf.to_vec()).map_err(|_| ErrorKind::BrokenPipe)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_box_that_stops_reading_cannot_make_the_proxy_buffer_the_download() {
+        let dir = std::env::temp_dir().join(format!("elpis-proxy-stall-{}", std::process::id()));
+        let ca = Ca::load_or_create(&dir).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let resolver = Arc::new(LeafResolver { ca: ca.clone_signer().unwrap(), cache: Mutex::default(), provider: provider.clone() });
+        let server = Arc::new(ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_cert_resolver(resolver));
+        // The box and the proxy both trust the test CA, which also signs the stand-in for the real API
+        let mut roots = RootCertStore::empty();
+        roots.add(rustls_pemfile_cert(&ca.cert_pem).unwrap()).unwrap();
+        let client = Arc::new(ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth());
+
+        // An API that answers with an endless body
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let real = listener.local_addr().unwrap();
+        let api = server.clone();
+        std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(ServerConnection::new(api).unwrap(), sock);
+            let mut head = [0u8; 1024];
+            let _ = tls.read(&mut head);
+            while tls.write_all(&[b'x'; 16 * 1024]).is_ok() {}
+        });
+
+        let proxy = Arc::new(CredProxy { rules: vec![rule()], env: Vec::new(), ca, client: client.clone(), server });
+        let (to_proxy, from_guest) = std::sync::mpsc::sync_channel(16);
+        let (to_guest, from_proxy) = std::sync::mpsc::channel();
+        let (done, queued) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (d, q) = (done.clone(), queued.clone());
+        std::thread::spawn(move || proxy.intercept(real, "api.example.com".into(), from_guest, to_guest, d, q, Log::new(|_| {})));
+        let pipe = GuestPipe { to_proxy, from_proxy, queued: queued.clone(), left: Vec::new() };
+        let mut guest = rustls::StreamOwned::new(ClientConnection::new(client, ServerName::try_from("api.example.com").unwrap()).unwrap(), pipe);
+        guest.write_all(b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n").unwrap();
+        let mut buf = vec![0u8; 16 * 1024];
+        assert!(guest.read(&mut buf).unwrap() > 0, "control: the download reaches the box");
+
+        // Not reading: the queue fills to its limit and stays there
+        let limit = crate::netstack::DOWNLOAD_QUEUE;
+        let start = std::time::Instant::now();
+        while queued.load(Ordering::SeqCst) < limit && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let held = queued.load(Ordering::SeqCst);
+        assert!((limit..limit + 256 * 1024).contains(&held), "{held} bytes queued; the limit is {limit}");
+
+        // Reading again: more than was queued arrives, so the download resumed
+        let mut got = 0;
+        while got < 3 * limit {
+            let n = guest.read(&mut buf).unwrap();
+            assert!(n > 0, "the download ended after {got} bytes");
+            got += n;
+        }
+
+        // The box goes away: the worker ends rather than waiting for a reader
+        drop(guest);
+        let start = std::time::Instant::now();
+        while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done.load(Ordering::SeqCst), "the worker is still running");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
