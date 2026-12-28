@@ -66,6 +66,15 @@ The policy is a security boundary, so a policy that can't be trusted means **no 
 
 Name rules match the name the box looked up through the gateway's DNS. A connection to a bare IP the box didn't resolve is matched only by IP and CIDR rules, so a strict policy should use `deny` as its default rather than relying on name denies.
 
+### How names are tied to connections
+
+TCP carries no hostname, so Elpis infers it from the DNS answers the box received. An address can serve many names, answers change, and a name can point anywhere, so the inference is deliberately cautious:
+
+- **Every name, not "the" name.** For each address the stack remembers all names the box recently resolved to it, each for its answer's TTL (kept at least 5 minutes, since clients reuse addresses long after the TTL, and at most 1 hour; at most 16 names per address and 4096 addresses). A connection is judged against all of them: any name that is denied denies it, then any that would ask makes it ask, and it is allowed only if every name is. If the box resolved `api.example.com` (allowed) and `other.test` (not) to the same address, a connection to that address is not allowed by the first name's rule.
+- **Only the question's own records.** An answer teaches the stack an address only if its A record belongs to the name the box asked about or to its CNAME chain. The policy sees the name the box asked for, not a CNAME target (a CNAME target is chosen by whoever runs that zone). Failed lookups and records for other names teach nothing.
+- **Names don't open private addresses.** A name that resolves to a private, loopback, link-local or carrier-grade-NAT address (`10/8`, `172.16/12`, `192.168/16`, `127/8`, `169.254/16`, `100.64/10`) is matched by its address only: a rule like `**.example.com` can't be turned into LAN access by a subdomain that resolves to your router (DNS rebinding). Allow the address or CIDR itself if you mean it; with `ask`, the prompt names the address.
+- **A hostname allow is not an authorization for a service.** It says the box may open connections to addresses it resolved under that name. It says nothing about which site, path or tenant answers on a shared address or CDN. For credentials, the proxy additionally requires the box's TLS server name and each request's `Host` header to be the credential's own domain ([Credentials](credentials.md)).
+
 ### Commands
 
 ```bash
@@ -95,6 +104,21 @@ elpis-run.exe policy --work %USERPROFILE%\elpis\BOX allow host.docker.internal:1
 Give the port: without one, the box can reach every service listening on the host's loopback.
 
 `--host-port PORT` is a separate, explicit forward of one port and isn't affected by the policy.
+
+### Limits
+
+A box can't use up the host's memory, threads or sockets through its network. Per box:
+
+| What | Limit |
+|---|---|
+| Concurrent TCP connections | 256 (`ELPIS_MAX_CONNECTIONS` changes it); more are refused and logged |
+| UDP destinations | 64, with 32 Windows sockets each; quiet ones close after 2 minutes |
+| Hosts waiting for an answer in `ask` mode | 32; further new hosts are denied until some are answered or expire |
+| Queued data per connection | 16 chunks up from the box and 1 MB down to it; past that, the box's TCP window closes (or the real socket stops being read) so it can't make the host buffer without bound |
+| A connection with no traffic | closed after 30 minutes (ports you publish are exempt) |
+| Distinct destinations in the activity list | 2048; more share one `(other destinations)` row |
+
+CPU and memory per box are the box's own settings (`--cpus`, `--memory`); disk use is bounded by the sizes of its disks. See [Security model](security.md#not-in-scope) for what isn't limited yet.
 
 ### Ask mode
 
