@@ -45,6 +45,34 @@ pub fn process_exists(pid: u32) -> bool {
     processes().iter().any(|(p, ..)| *p == pid)
 }
 
+/// Whether `pid` is a process that was already running at `at_ms` (Unix milliseconds). Windows reuses process ids,
+/// after a restart above all, so an id noted down earlier may now belong to an unrelated program. A process we may
+/// not query isn't one of ours, so it counts as unrelated.
+pub fn process_running_since(pid: u32, at_ms: u64) -> bool {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if !process_exists(pid) {
+        return false; // exited, though someone may still hold a handle to it
+    }
+    // SAFETY: plain Win32 calls with valid out pointers; the handle is closed
+    let created = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let [created, exited, kernel, user] = &mut t;
+        let ok = GetProcessTimes(handle, created, exited, kernel, user) != 0;
+        CloseHandle(handle);
+        if !ok {
+            return false;
+        }
+        (u64::from(t[0].dwHighDateTime) << 32) | u64::from(t[0].dwLowDateTime)
+    };
+    // FILETIME counts 100 ns units from 1601
+    created / 10_000 <= at_ms + 11_644_473_600_000
+}
+
 /// CPU time used so far and private memory of a process. For the shim this is the VM: its vCPUs are
 /// shim threads and guest RAM is shim memory. Sailor's hardened DACL still allows limited-query access.
 #[derive(Clone, Copy, Debug)]
@@ -229,5 +257,19 @@ pub fn tie_to_this_process(pid: u32) -> std::io::Result<()> {
         let err = std::io::Error::last_os_error();
         CloseHandle(process);
         if ok == 0 { Err(err) } else { Ok(()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reused_process_id_is_not_the_process_that_was_noted_down() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let me = std::process::id();
+        assert!(process_running_since(me, now));
+        assert!(!process_running_since(me, now - 24 * 3600 * 1000), "this process didn't exist yesterday");
+        assert!(!process_running_since(0xffff_fff0, now), "no such process");
     }
 }

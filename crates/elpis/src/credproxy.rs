@@ -53,6 +53,8 @@ pub struct CredProxy {
     ca: Ca,
     client: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
+    /// Where "this key was used" is reported, once the box's session exists
+    events: std::sync::OnceLock<Arc<crate::eventbus::EventBus>>,
 }
 
 impl std::fmt::Debug for CredProxy {
@@ -62,6 +64,12 @@ impl std::fmt::Debug for CredProxy {
 }
 
 impl CredProxy {
+    /// Reports each connection a key is added to as a [`crate::eventbus::ElpisEvent::CredentialUsed`] (the
+    /// service and host, never the key).
+    pub fn set_events(&self, events: Arc<crate::eventbus::EventBus>) {
+        let _ = self.events.set(events);
+    }
+
     /// The proxy for a box made from a kit, if any of the kit's credentials has a secret stored.
     pub fn for_box(work: &Path) -> Result<Option<Arc<CredProxy>>> {
         let Some(kit) = crate::boxfile::BoxFile::load(work).and_then(|b| b.kit).and_then(|k: String| crate::kits::cached(k.as_str())) else {
@@ -111,7 +119,7 @@ impl CredProxy {
         let mut server = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_cert_resolver(resolver);
         // HTTP/1.1 only, so every request head is ours to read
         server.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Some(Arc::new(CredProxy { rules, env, ca, client: Arc::new(client), server: Arc::new(server) })))
+        Ok(Some(Arc::new(CredProxy { rules, env, ca, client: Arc::new(client), server: Arc::new(server), events: std::sync::OnceLock::new() })))
     }
 
     /// The rule for a host the box connects to (exact name match, case-insensitive).
@@ -208,6 +216,9 @@ impl CredProxy {
                         let out = requests.feed(&buf[..n]);
                         if requests.injected > 0 && !injected_logged {
                             log.line("proxy", Color::Cyan, &format!("{host}: {} added for {}", rule.header, rule.service));
+                            if let Some(events) = self.events.get() {
+                                events.emit(crate::eventbus::ElpisEvent::CredentialUsed { service: rule.service.clone(), host: host.to_owned() });
+                            }
                             injected_logged = true;
                         }
                         client.writer().write_all(&out)?;
@@ -744,7 +755,7 @@ mod tests {
             while tls.write_all(&[b'x'; 16 * 1024]).is_ok() {}
         });
 
-        let proxy = Arc::new(CredProxy { rules: vec![rule()], env: Vec::new(), ca, client: client.clone(), server });
+        let proxy = Arc::new(CredProxy { rules: vec![rule()], env: Vec::new(), ca, client: client.clone(), server, events: Default::default() });
         let (to_proxy, from_guest) = std::sync::mpsc::sync_channel(16);
         let (to_guest, from_proxy) = std::sync::mpsc::channel();
         let (done, queued) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));

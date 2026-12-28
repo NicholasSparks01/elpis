@@ -36,7 +36,7 @@ Makes a box without starting it. Exactly one source: an sbx kit, any image (run 
 
 ### `ls`
 
-Lists boxes with their state, CPUs, memory and where they came from.
+Lists boxes with their state, CPUs, memory and where they came from. The state is one of `created`, `prepared`, `starting`, `running`, `stopping`, `stopped`, `failed` or `recovery`; see [Box states](architecture.md#box-states). A failed or interrupted box shows why on the next line.
 
 ### `rm`
 
@@ -127,6 +127,14 @@ elpis-run.exe approvals BOX
 ```
 
 Lists the hosts a running box is waiting on when its policy default is `ask`. Answer with `policy --work … allow HOST` or `deny HOST`.
+
+### `events`
+
+```bash
+elpis-run.exe events BOX [-n COUNT] [-f] [--json]
+```
+
+Shows what has happened to a box: it was created, it changed state, the VM and agent started, connections were allowed, blocked or held for approval, a stored credential was added to a request, the container exited. It reads the file the box's owner writes, so it works from any process, running or not. `-n` is how many of the latest events to show (default 20), `-f` keeps printing new ones, and `--json` prints one JSON object per line. The events and their fields are described in [Events](architecture.md#events).
 
 ## Secrets
 
