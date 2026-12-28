@@ -1,0 +1,232 @@
+Windows virtio-fs: keep an inode's path right after one of its links is removed.
+
+The passthrough records one host path per inode, the name looked up last, and
+unlink left it alone. If the removed name was the recorded one and the file had
+other hard links, the guest went on using the inode through them until their
+entries timed out (5 s). In that time link and truncate failed with ENOENT or,
+if the removed name had been reused, link picked the wrong file. After an unlink
+that leaves other links, if the recorded path no longer leads to the file,
+record one that does. Links can also be outside the share, so only one in a
+directory the guest has looked up is taken.
+
+diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
+index d275f762..2b6c65aa 100644
+--- a/src/devices/src/virtio/fs/windows/passthrough.rs
++++ b/src/devices/src/virtio/fs/windows/passthrough.rs
+@@ -20,12 +20,14 @@ use libc::S_IFREG;
+ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+ use windows_sys::Wdk::Storage::FileSystem::{
+     FILE_ACCESS_INFORMATION, FILE_ALL_INFORMATION, FILE_CREATE, FILE_DIRECTORY_FILE,
+-    FILE_DISPOSITION_INFORMATION, FILE_ID_BOTH_DIR_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
++    FILE_DISPOSITION_INFORMATION, FILE_ID_BOTH_DIR_INFORMATION, FILE_INTERNAL_INFORMATION,
++    FILE_LINK_ENTRY_INFORMATION, FILE_LINKS_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+     FILE_OPEN_BY_FILE_ID, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE, FILE_OVERWRITE_IF,
+     FILE_STAT_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAccessInformation, FileAllInformation,
+-    FileAttributeTagInformation, FileDispositionInformation, FileIdBothDirectoryInformation,
+-    FileStatInformation, IO_REPARSE_TAG_LX_SYMLINK, NtCreateFile, NtQueryDirectoryFile,
+-    NtQueryInformationFile, NtSetInformationFile, NtWriteFile, RtlNtStatusToDosErrorNoTeb,
++    FileAttributeTagInformation, FileDispositionInformation, FileHardLinkInformation,
++    FileIdBothDirectoryInformation, FileInternalInformation, FileStatInformation,
++    IO_REPARSE_TAG_LX_SYMLINK, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
++    NtSetInformationFile, NtWriteFile, RtlNtStatusToDosErrorNoTeb,
+ };
+ use windows_sys::Win32::Foundation::{
+     CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+@@ -404,6 +406,59 @@ fn get_file_info_by_handle_compat(handle: HANDLE) -> io::Result<FileInfo> {
+     })
+ }
+ 
++/// A file's ID. Unlike `get_file_info_by_handle`, works with any access rights.
++fn get_file_id_by_handle(handle: HANDLE) -> io::Result<u64> {
++    let mut info = FILE_INTERNAL_INFORMATION::default();
++    match query_information(handle, &mut info, FileInternalInformation) {
++        status if status >= 0 => Ok(info.IndexNumber as u64),
++        status => Err(nt_status_to_io_error(status)),
++    }
++}
++
++/// Every hard link of a file, as its directory's file ID and its name there.
++/// Works with any access rights.
++fn get_hard_links_by_handle(handle: HANDLE) -> io::Result<Vec<(u64, OsString)>> {
++    let mut buf = vec![0u64; 128];
++    loop {
++        let size = buf.len() * mem::size_of::<u64>();
++        let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
++        let status = unsafe {
++            NtQueryInformationFile(
++                handle,
++                &mut iosb,
++                buf.as_mut_ptr().cast(),
++                size as u32,
++                FileHardLinkInformation,
++            )
++        };
++        let base = buf.as_ptr().cast::<u8>();
++        // The buffer is aligned for, and larger than, the header.
++        let header = unsafe { &*base.cast::<FILE_LINKS_INFORMATION>() };
++        if status == STATUS_BUFFER_OVERFLOW && header.BytesNeeded as usize > size {
++            let needed = header.BytesNeeded as usize;
++            buf = vec![0u64; needed.div_ceil(mem::size_of::<u64>())];
++            continue;
++        }
++        if status < 0 {
++            return Err(nt_status_to_io_error(status));
++        }
++
++        let mut links = Vec::with_capacity(header.EntriesReturned as usize);
++        let mut offset = mem::offset_of!(FILE_LINKS_INFORMATION, Entry);
++        for _ in 0..header.EntriesReturned {
++            // The kernel filled in this many entries, each wholly in the buffer.
++            links.push(unsafe {
++                let entry = base.add(offset).cast::<FILE_LINK_ENTRY_INFORMATION>();
++                let name = ptr::addr_of!((*entry).FileName).cast::<u16>();
++                let name = std::slice::from_raw_parts(name, (*entry).FileNameLength as usize);
++                offset += (*entry).NextEntryOffset as usize;
++                ((*entry).ParentFileId as u64, OsString::from_wide(name))
++            });
++        }
++        return Ok(links);
++    }
++}
++
+ fn get_volume_serial_by_handle(handle: HANDLE) -> io::Result<u32> {
+     let mut serial = 0u32;
+     let res = unsafe {
+@@ -1368,6 +1423,46 @@ impl PassthroughFs {
+         }
+     }
+ 
++    /// Bring the recorded path up to date after one of a file's hard `links`,
++    /// listed before the removal, was removed. The guest can go on using the
++    /// inode through the others.
++    fn link_removed(&self, file_index: u64, volume_serial: u32, links: &[(u64, OsString)]) {
++        let inodes = self.inodes.read().unwrap();
++        let get = |file_index| {
++            inodes.get_alt(&InodeAltKey {
++                file_index,
++                volume_serial,
++            })
++        };
++        let Some(data) = get(file_index) else {
++            return;
++        };
++        let flags = OpenFlags {
++            desired_access: FILE_READ_ATTRIBUTES,
++            create_disposition: FILE_OPEN,
++            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
++        };
++        let is_this_file = |path: &Path| {
++            open_handle(path, &flags)
++                .map(HandleGuard)
++                .and_then(|h| get_file_id_by_handle(h.as_raw()))
++                .is_ok_and(|id| id == file_index)
++        };
++        if is_this_file(&data.get_path()) {
++            return;
++        }
++        // Links may also be outside the share. Take only one in a directory
++        // the guest has looked up, which is inside it. If the guest is using
++        // another name of the file, it has looked up that name's directory.
++        if let Some(path) = links
++            .iter()
++            .filter_map(|(dir, name)| Some(get(*dir)?.get_path().join(name)))
++            .find(|path| is_this_file(path))
++        {
++            data.update_path_if_changed(&path);
++        }
++    }
++
+     fn do_lookup(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+         let name_bytes = name.to_bytes();
+         if name_bytes == b"." {
+@@ -2557,7 +2652,21 @@ impl FileSystem for PassthroughFs {
+             .map_err(win_err_to_linux)?,
+         );
+ 
+-        set_delete_disposition(child_g.as_raw()).map_err(win_err_to_linux)
++        // Failing to list the links only leaves the recorded path as it is.
++        let links = get_hard_links_by_handle(child_g.as_raw()).unwrap_or_default();
++        let file_index = get_file_id_by_handle(child_g.as_raw());
++
++        set_delete_disposition(child_g.as_raw()).map_err(win_err_to_linux)?;
++        // The name goes away when the handle is closed.
++        drop(child_g);
++
++        if links.len() > 1
++            && !parent_data.is_mount_point
++            && let Ok(file_index) = file_index
++        {
++            self.link_removed(file_index, parent_data.volume_serial, &links);
++        }
++        Ok(())
+     }
+ 
+     fn rename(
+@@ -3310,6 +3419,11 @@ mod rename_tests {
+             self.fs.link(CTX, inode, parent, &name).unwrap();
+         }
+ 
++        fn unlink(&self, parent: Inode, name: &str) {
++            let name = CString::new(name).unwrap();
++            self.fs.unlink(CTX, parent, &name).unwrap();
++        }
++
+         fn path(&self, inode: Inode) -> PathBuf {
+             let path = self.fs.inode_path(inode).unwrap();
+             path.strip_prefix(&self.dir).unwrap().to_path_buf()
+@@ -3374,4 +3488,55 @@ mod rename_tests {
+         assert_eq!((s.path(a), s.path(b)), ("b".into(), "a".into()));
+         assert_eq!((s.path(x), s.path(y)), (r"b\x".into(), r"a\y".into()));
+     }
++
++    #[test]
++    fn a_file_is_reached_by_another_link_once_one_is_unlinked() {
++        let s = Share::new("unlink");
++        fs::create_dir(s.dir.join("d")).unwrap();
++        fs::write(s.dir.join("d").join("a"), "hi").unwrap();
++        let d = s.lookup(ROOT, "d");
++        let a = s.lookup(d, "a");
++        s.link(a, ROOT, "b");
++        assert_eq!(s.path(a), Path::new("b"));
++        s.unlink(ROOT, "b");
++        // The removed name now belongs to another file, which must not be the one linked.
++        fs::write(s.dir.join("b"), "other").unwrap();
++        assert_eq!(s.path(a), Path::new(r"d\a"));
++        s.link(a, ROOT, "c");
++        assert_eq!(fs::read_to_string(s.dir.join("c")).unwrap(), "hi");
++        // Removing a name other than the recorded one changes nothing.
++        s.unlink(d, "a");
++        assert_eq!(s.path(a), Path::new("c"));
++    }
++
++    #[test]
++    fn a_link_the_guest_cannot_know_is_not_used() {
++        let (s, outside) = (Share::new("inside"), Share::new("outside"));
++        fs::write(s.dir.join("a"), "hi").unwrap();
++        fs::hard_link(s.dir.join("a"), outside.dir.join("a")).unwrap();
++        let a = s.lookup(ROOT, "a");
++        s.unlink(ROOT, "a");
++        assert_eq!(s.path(a), Path::new("a"));
++    }
++
++    #[test]
++    fn all_links_are_listed_when_they_need_a_larger_buffer() {
++        let s = Share::new("links");
++        let name = |i: usize| format!("{i:0>200}");
++        fs::write(s.dir.join(name(0)), "hi").unwrap();
++        for i in 1..20 {
++            fs::hard_link(s.dir.join(name(0)), s.dir.join(name(i))).unwrap();
++        }
++        let flags = OpenFlags {
++            desired_access: DELETE,
++            create_disposition: FILE_OPEN,
++            create_options: FILE_SYNCHRONOUS_IO_NONALERT,
++        };
++        let h = HandleGuard(open_handle(&s.dir.join(name(0)), &flags).unwrap());
++        let root = s.fs.inode_data(ROOT).unwrap().file_index;
++        let mut links = get_hard_links_by_handle(h.as_raw()).unwrap();
++        links.sort();
++        let expected: Vec<_> = (0..20).map(|i| (root, name(i).into())).collect();
++        assert_eq!(links, expected);
++    }
+ }
