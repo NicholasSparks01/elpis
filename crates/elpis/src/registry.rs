@@ -557,10 +557,13 @@ pub fn pull(reference: &str, progress: &dyn Fn(&str)) -> Result<Image> {
         let out = layers_dir().join(format!("{hex}.erofs"));
         let meta_path = out.with_extension("json");
         let label = format!("layer {}/{}", i + 1, layers.len());
-        if !(out.exists() && meta_path.exists()) {
+        let ready = || out.exists() && meta_path.exists();
+        let waiting = || progress(&format!("{label}: waiting for another pull that is already getting it"));
+        let made = crate::mkfs::make_once(&out, &ready, &waiting, || {
             let meta = convert_layer(&registry, digest, media, layer["size"].as_u64().unwrap_or(0), &out, &label, progress)?;
-            std::fs::write(&meta_path, serde_json::to_string(&meta)?)?;
-        } else {
+            Ok(std::fs::write(&meta_path, serde_json::to_string(&meta)?)?)
+        })?;
+        if !made {
             progress(&format!("{label}: cached"));
         }
         let meta: LayerMeta = serde_json::from_str(&std::fs::read_to_string(&meta_path)?).unwrap_or_default();

@@ -110,7 +110,7 @@ Subscribers can't stall a box: one that falls behind loses events (and can see h
 
 ## Images and disks
 
-`registry.rs` pulls images anonymously from OCI registries. Each layer tar is converted to an erofs image, cached by digest under `images\layers`, and shared by every box that uses it. Conversion and ext4 formatting run in a **tools VM**: the shim boots the same kernel into `elpis-mkfs` for half a second per job. A box's own state is its sparse ext4 `rwlayer.img`; templates freeze that layer into a read-only one.
+`registry.rs` pulls images anonymously from OCI registries. Each layer tar is converted to an erofs image, cached by digest under `images\layers`, and shared by every box that uses it. Each layer is made by one pull at a time (a `.lock` file beside it, held open while it is made); another pull that needs it waits and then uses the result. Conversion and ext4 formatting run in a **tools VM**: the shim boots the same kernel into `elpis-mkfs` for half a second per job. A box's own state is its sparse ext4 `rwlayer.img`; templates freeze that layer into a read-only one.
 
 ## Compatibility with Docker Sandboxes
 
