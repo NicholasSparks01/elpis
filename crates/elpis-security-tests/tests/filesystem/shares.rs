@@ -70,6 +70,25 @@ fn a_read_only_share_cannot_be_written_from_inside() {
 }
 
 #[test]
+#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+fn a_renamed_file_is_not_confused_with_what_took_its_name() {
+    let shared = temp_dir("rename");
+    let b = TestBox::create("fs-rename", "alpine:3.20", &["--workspace", &shared.to_string_lossy()]);
+    let at = guest_path(&shared);
+    // One command, so each step runs while the guest still remembers the old names (they time out after 5 s)
+    let (out, code) = b.sh(&format!(
+        "set -e; cd {at}; mkdir d; mv d kept; mkdir d; echo new > kept/new.txt; \
+         echo first > a; mv a b; echo second > a; ln b linked; \
+         echo first > c; mv c cut; echo second > c; truncate -s 0 cut"
+    ));
+    assert_eq!(code, 0, "using something just renamed failed: {out}");
+    let read = |name: &str| std::fs::read_to_string(shared.join(name)).unwrap();
+    assert!(shared.join("kept").join("new.txt").exists() && !shared.join("d").join("new.txt").exists(), "a file was made in the wrong folder");
+    assert_eq!(read("linked").trim(), "first", "the wrong file was linked");
+    assert_eq!((read("cut").as_str(), read("c").trim()), ("", "second"), "the wrong file was truncated");
+}
+
+#[test]
 fn flipping_one_share_to_read_only_leaves_the_others_alone() {
     // No VM: this is about the box's saved spec
     let work = temp_dir("spec");
