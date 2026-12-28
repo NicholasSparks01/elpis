@@ -98,6 +98,7 @@ elpis-shim passes all ten on a real box. See its [README](../crates/elpis-shim/R
 | `0003-whp-forward-apic-eoi` | WHP `ApicEoi` exits were ignored, so the userspace IOAPIC never cleared Remote-IRR and virtio-pci (level-triggered INTx) stalled after the first interrupts. |
 | `0004-windows-fs-read-at-eof` | A virtio-fs read at or past end of file returned Windows' `ERROR_HANDLE_EOF` (38) unmapped, which the guest read as `ENOSYS`; programs that read a shared file until EOF (Python, uv, Go, `docker compose`) failed with "Function not implemented". It now returns 0 bytes. |
 | `0005-windows-fs-no-stdout-in-errors` | `win_err_to_linux` printed to stdout, which panics when the shim's stdout is a closed pipe. The panic killed the single virtio-fs worker thread, so every request on every shared folder hung afterwards. A failed symlink (no symlink privilege) was enough to trigger it; it now returns `EPERM`. |
+| `0006-windows-virtiofs-guest-names` | The Windows virtio-fs passthrough joined guest file names onto host paths with `Path::join`; a name with a drive or root prefix (`C:`, `\\?\C:\...`) replaced the share root, so the guest could open host paths outside the share, and `:` addressed NTFS alternate data streams. Names are now checked to be one plain component (lookups get ENOENT, other operations EINVAL). |
 
 Also learned:
 - the guest needs ACPI even on MMIO
