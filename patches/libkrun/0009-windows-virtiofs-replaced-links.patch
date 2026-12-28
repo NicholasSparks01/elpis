@@ -1,0 +1,60 @@
+Windows virtio-fs: keep an inode's path right after a rename replaces its link.
+
+Renaming a file over one of another file's hard links takes that name away just
+as an unlink does, but the replaced file's inode kept it as its path. It then
+led to the file that had been moved there, so until the guest's entries timed
+out (5 s), linking the replaced file through its other names linked the wrong
+file. List the links of the file about to be replaced, and re-point its inode
+after the rename the way unlink does.
+
+diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
+index 2b6c65aa..944fcc3b 100644
+--- a/src/devices/src/virtio/fs/windows/passthrough.rs
++++ b/src/devices/src/virtio/fs/windows/passthrough.rs
+@@ -2716,8 +2716,26 @@ impl FileSystem for PassthroughFs {
+             return Ok(());
+         }
+ 
++        // A file replaced by the rename loses this name, but may have others.
++        let flags = OpenFlags {
++            desired_access: FILE_READ_ATTRIBUTES,
++            create_disposition: FILE_OPEN,
++            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
++        };
++        let replaced = (!new_parent.is_mount_point)
++            .then(|| open_handle(&new_path, &flags).map(HandleGuard).ok())
++            .flatten()
++            .and_then(|h| {
++                let links = get_hard_links_by_handle(h.as_raw()).ok()?;
++                Some((get_file_id_by_handle(h.as_raw()).ok()?, links))
++            })
++            .filter(|(_, links)| links.len() > 1);
++
+         fs::rename(&old_path, &new_path).map_err(win_err_to_linux)?;
+         self.paths_renamed(&new_parent, &[(&old_path, &new_path)]);
++        if let Some((file_index, links)) = replaced {
++            self.link_removed(file_index, new_parent.volume_serial, &links);
++        }
+         Ok(())
+     }
+ 
+@@ -3509,6 +3527,19 @@ mod rename_tests {
+         assert_eq!(s.path(a), Path::new("c"));
+     }
+ 
++    #[test]
++    fn a_file_is_reached_by_another_link_once_one_is_replaced() {
++        let s = Share::new("replace");
++        fs::write(s.dir.join("a"), "one").unwrap();
++        fs::write(s.dir.join("x"), "two").unwrap();
++        let (a, x) = (s.lookup(ROOT, "a"), s.lookup(ROOT, "x"));
++        s.link(a, ROOT, "b");
++        s.rename((ROOT, "x"), (ROOT, "b"), 0);
++        assert_eq!((s.path(a), s.path(x)), ("a".into(), "b".into()));
++        s.link(a, ROOT, "c");
++        assert_eq!(fs::read_to_string(s.dir.join("c")).unwrap(), "one");
++    }
++
+     #[test]
+     fn a_link_the_guest_cannot_know_is_not_used() {
+         let (s, outside) = (Share::new("inside"), Share::new("outside"));
