@@ -107,6 +107,19 @@ fn a_file_is_still_reached_after_one_of_its_links_is_removed() {
 }
 
 #[test]
+#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+fn a_file_is_not_confused_with_what_replaced_one_of_its_links() {
+    let shared = temp_dir("replace");
+    let b = TestBox::create("fs-replace", "alpine:3.20", &["--workspace", &shared.to_string_lossy()]);
+    let at = guest_path(&shared);
+    // One command, so each step runs while the guest still remembers the old names (they time out after 5 s)
+    let (out, code) = b.sh(&format!("set -e; cd {at}; echo first > a; ln a b; echo second > x; mv x b; ln a linked"));
+    assert_eq!(code, 0, "using a file after replacing one of its links failed: {out}");
+    let read = |name: &str| std::fs::read_to_string(shared.join(name)).unwrap();
+    assert_eq!((read("linked").trim(), read("b").trim()), ("first", "second"), "the wrong file was linked");
+}
+
+#[test]
 fn flipping_one_share_to_read_only_leaves_the_others_alone() {
     // No VM: this is about the box's saved spec
     let work = temp_dir("spec");
