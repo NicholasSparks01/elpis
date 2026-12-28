@@ -41,6 +41,7 @@ cargo clippy --release --locked
 | `patches/libkrun/` | Numbered patches on the pinned libkrun commit |
 | `assets/`, `scripts/make-icons.py` | The icon master (`assets/elpis-icon.png`) and the script that regenerates the GUI's icons and logo from it (needs Pillow) |
 | `docs/` | User and reference docs; keep them in step with code |
+| `scripts/make-wiki.py`, `.github/workflows/wiki.yml` | Generate the GitHub Wiki from `docs/` and publish it from `main`; never edit the wiki itself |
 
 ## Rules
 
