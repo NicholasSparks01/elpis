@@ -370,23 +370,7 @@ impl Store {
             return Ok(Some(out));
         }
         std::fs::create_dir_all(&layers)?;
-        // mkfs.erofs wants a plain tar
-        let tar = out.with_extension("tar.part");
-        let part = out.with_extension("erofs.part");
-        let result = (|| -> Result<()> {
-            let mut src = flate2::read::GzDecoder::new(std::fs::File::open(&archive).with_context(|| format!("reading {}", archive.display()))?);
-            let mut dst = std::io::BufWriter::new(std::fs::File::create(&tar)?);
-            std::io::copy(&mut src, &mut dst)?;
-            std::io::Write::flush(&mut dst)?;
-            crate::mkfs::erofs_from_tar(&tar, &part).context("converting the payload to a layer")?;
-            std::fs::rename(&part, &out)?;
-            Ok(())
-        })();
-        let _ = std::fs::remove_file(&tar);
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
+        crate::mkfs::make_once(&out, &|| out.exists(), &|| (), || convert_payload(&archive, &out))?;
         Ok(Some(out))
     }
 
@@ -408,6 +392,26 @@ impl Store {
         }
         Ok(built)
     }
+}
+
+/// The payload archive → an erofs layer at `out`, through partial files beside it.
+fn convert_payload(archive: &Path, out: &Path) -> Result<()> {
+    // mkfs.erofs wants a plain tar
+    let tar = out.with_extension("tar.part");
+    let part = out.with_extension("erofs.part");
+    let result = (|| -> Result<()> {
+        let mut src = flate2::read::GzDecoder::new(std::fs::File::open(archive).with_context(|| format!("reading {}", archive.display()))?);
+        let mut dst = std::io::BufWriter::new(std::fs::File::create(&tar)?);
+        std::io::copy(&mut src, &mut dst)?;
+        std::io::Write::flush(&mut dst)?;
+        crate::mkfs::erofs_from_tar(&tar, &part).context("converting the payload to a layer")?;
+        Ok(std::fs::rename(&part, out)?)
+    })();
+    let _ = std::fs::remove_file(&tar);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
