@@ -40,8 +40,10 @@ func run(args []string) error {
 	var cmd *exec.Cmd
 	switch args[0] {
 	case "erofs":
-		// --aufs turns OCI ".wh." whiteouts into overlayfs ones
-		cmd = exec.Command("/usr/bin/mkfs.erofs", "--tar=f", "--aufs", "--quiet", "-Enoinline_data", "/dev/vdc", "/dev/vdb")
+		// --aufs turns OCI ".wh." whiteouts into overlayfs ones. --sort=none writes file data in tar order:
+		// sorting it by path stages all of it in a temporary file, which for a block-device output goes
+		// in /tmp, our tmpfs (half of RAM), so a layer of more than ~1 GB failed with "invalid chksum"
+		cmd = exec.Command("/usr/bin/mkfs.erofs", "--tar=f", "--aufs", "--sort=none", "--quiet", "-Enoinline_data", "/dev/vdc", "/dev/vdb")
 	case "ext4":
 		label := "elpis"
 		if len(args) > 1 {
