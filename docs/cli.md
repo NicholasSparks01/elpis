@@ -24,6 +24,7 @@ Runs an agent like `sbx run`: it fetches the kit, pulls its image, makes a box f
 | `--docker-size SIZE` | Size of the box's Docker disk, for example `20g` (default `10g`) |
 | `-p`, `--publish [IP:]HOST:BOX` | Publish a port (repeatable) |
 | `--auto-stop SECONDS` | Stop the box this long after its last terminal closes; `0` keeps it running (default 30) |
+| `--network POLICY` | Network a new box starts with: `deny` (the default: only the kit's own domains), `ask` (hold each new host for your answer) or `allow` (open; see [Networking](networking.md#what-a-new-box-starts-with)) |
 
 ### `create`
 
@@ -31,7 +32,7 @@ Runs an agent like `sbx run`: it fetches the kit, pulls its image, makes a box f
 elpis-run.exe create NAME (--kit KIT | --image IMAGE | --template T | --from BOX) [options]
 ```
 
-Makes a box without starting it. Exactly one source: an sbx kit, any image (run as-is), a saved template, or a copy of another box (same layers, empty writable layer). It takes the same options as `run` (`--workspace DIR`, `--with`, `--cpus`, `--memory`, `--docker`, `--no-docker`, `--docker-size`, `-p`, `--auto-stop`).
+Makes a box without starting it. Exactly one source: an sbx kit, any image (run as-is), a saved template, or a copy of another box (same layers, empty writable layer). It takes the same options as `run` (`--workspace DIR`, `--with`, `--cpus`, `--memory`, `--docker`, `--no-docker`, `--docker-size`, `-p`, `--auto-stop`, `--network`).
 
 ### `ls`
 
@@ -113,7 +114,7 @@ Shows or changes a box's egress policy; it applies live to a running box. `--wor
 
 | Subcommand | What it does |
 |---|---|
-| `policy ls` | List the default and the rules (the default when no subcommand is given) |
+| `policy ls` | List the default and the rules (the default when no subcommand is given). Says so when the file can't be used, in which case the box is denied everything |
 | `policy allow PATTERN` | Allow a host pattern: `example.com`, `*.example.com`, `**`, `1.2.3.4`, `10.0.0.0/8`, optionally `:PORT` |
 | `policy deny PATTERN` | Deny a host pattern (deny beats allow) |
 | `policy rm ID` | Remove a rule by its id |

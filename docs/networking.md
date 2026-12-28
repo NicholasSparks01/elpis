@@ -27,7 +27,30 @@ Each box has `network-policy.json` with a default action and a list of rules. De
 
 Host access is the exception: see [Reaching the host](#reaching-the-host).
 
-New boxes default to `allow`; a kit's domains are added as allow rules, so switching the default to `deny` leaves the agent working against its own services. Changes apply live: the file is reloaded when it changes, and future connections use it (open connections are not cut).
+### What a new box starts with
+
+Nothing is open by default. Every box gets an explicit `network-policy.json` when it is made:
+
+| Box | Default | Rules |
+|---|---|---|
+| From an image (`create --image`) | `deny` | none: it is offline |
+| From a kit (`run`, `create --kit`) | `deny` | the kit's own domains |
+| From a Capsule | `deny` | exactly what you granted |
+| A kit box made in the TUI or the GUI | `ask` | the kit's own domains; anything else waits for your answer |
+| A copy (`--from`) or template | the source's | the source's rules |
+
+`--network deny|ask|allow` on `run` and `create` picks another start (not for Capsules, whose grants are their whole network): `ask` suits a shell you are watching, `allow` a trusted environment. `allow` opens the internet and your LAN; see [hardening](#recommended-hardening). Change it later with `policy default`.
+
+Changes apply live: the file is reloaded when it changes, and future connections use it (open connections are not cut).
+
+### The policy file fails closed
+
+The policy is a security boundary, so a policy that can't be trusted means **no network**, never open network:
+
+- A missing file, an unreadable one, invalid JSON, an unknown field or a bad pattern: every connection is denied. The reason is logged when the box starts and shown by `policy ls`. Boxes made before this change that never had a file are in this state: run `policy default allow` (or `ask`) to give them one.
+- Changes are refused while the file is broken, so a hand-edit isn't overwritten. Fix the file, or delete it and set a default.
+- Changes are written to a temporary file, read back and checked, then renamed over the old one. A failed write leaves the previous policy in place, in memory and on disk.
+- If the file is edited into something invalid while a box runs, the box goes deny-all at once and returns to the rules when the file is valid again.
 
 ### Patterns
 
@@ -85,9 +108,9 @@ then answer with `policy … allow HOST` or `deny HOST`. The box's next retry go
 
 ## Recommended hardening
 
-The default `allow` is convenient, not restrictive. For untrusted code:
+New boxes start locked (see [What a new box starts with](#what-a-new-box-starts-with)). If you open a box with `--network allow` or `policy default allow`, or to tighten one further:
 
-1. Set the default to `deny` (or `ask`) and allow only what the agent needs.
+1. Keep the default at `deny` (or `ask`) and allow only what the agent needs.
 2. Keep host access off, or allow single ports (`host.docker.internal:11434`) rather than the whole host.
 3. **Deny your LAN** if you keep `allow`: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`.
 4. Publish ports on loopback only (the default).
