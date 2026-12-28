@@ -27,7 +27,7 @@ The kernel takes about a minute on 32 cores; later builds reuse the cached kerne
 | [`kernel/elpis.config`](kernel/elpis.config) | Config changes on top of containerd/nerdbox's (merged with `merge_config.sh`; the build fails if one doesn't stick) |
 | [`kernel/patches/`](kernel/patches) | Kernel patches on top of containerd/nerdbox's (none yet) |
 | [`vminitd/clock`](vminitd/clock/clock.go) | The `containerd.vminitd.services.clock.v1.Clock` service, which upstream lacks and sbx's guest has. `Resync` sets the clock from the host time the shim sends (a `google.protobuf.Timestamp`), or from a virtio-rtc PTP clock when there's no time in the request. |
-| [`tools/elpis-mkfs`](tools/elpis-mkfs/main.go) | PID 1 of the tools VM: `mkfs.erofs --tar=f --aufs` on a layer tar, or `mke2fs -t ext4 -j`, then a result line on the console and power-off |
+| [`tools/elpis-mkfs`](tools/elpis-mkfs/main.go) | PID 1 of the tools VM: `mkfs.erofs --tar=f --aufs --sort=none` on a layer tar, or `mke2fs -t ext4 -j`, then a result line on the console and power-off |
 
 Plugins in `vminitd/` are copied into the source tree as `plugins/elpis/<name>` and imported into `cmd/vminitd`.
 
