@@ -74,7 +74,7 @@ Edit `bundle\config.json` and `rootfs.json` only while the box is stopped.
 }
 ```
 
-`default` is `allow`, `deny` or `ask`; rule actions are `allow` or `deny`. Patterns are described in [Networking](networking.md#patterns). The file is reloaded when it changes; prefer `elpis-run policy` to editing it by hand.
+`default` is `allow`, `deny` or `ask`; a file that is missing, can't be read or isn't valid means every connection is denied (see [Networking](networking.md#the-policy-file-fails-closed)); rule actions are `allow` or `deny`. Patterns are described in [Networking](networking.md#patterns). The file is reloaded when it changes; prefer `elpis-run policy` to editing it by hand.
 
 ## Annotations
 

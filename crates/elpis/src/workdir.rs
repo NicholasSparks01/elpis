@@ -17,7 +17,7 @@
 use crate::boxfile::{BoxFile, Volume, shell_quote};
 use crate::capsule::{Capsule, Grants, Lock};
 use crate::kits::Kit;
-use crate::policy::{Action, Policy};
+use crate::policy::{Action, NetProfile, Policy};
 use crate::registry::Image;
 use crate::session::debug_root;
 use anyhow::{Context, Result, bail};
@@ -189,11 +189,14 @@ pub struct NewBox {
     pub docker_size: Option<u64>,
     /// Ports to publish to Windows on every start
     pub ports: Vec<crate::boxfile::PortMap>,
+    /// How much network the box starts with: None is `Locked` (deny, plus a kit's domains). A Capsule's grants
+    /// are its whole network whatever this says.
+    pub network: Option<NetProfile>,
 }
 
 impl NewBox {
     pub fn new(name: impl Into<String>, source: Source) -> NewBox {
-        NewBox { name: name.into(), source, workspace: None, cpus: None, memory_mb: None, docker: None, docker_size: None, ports: Vec::new() }
+        NewBox { name: name.into(), source, workspace: None, cpus: None, memory_mb: None, docker: None, docker_size: None, ports: Vec::new(), network: None }
     }
 }
 
@@ -227,11 +230,11 @@ pub fn create_box(new: NewBox) -> Result<PathBuf> {
     std::fs::create_dir_all(work.join("bundle"))?;
     let made = (|| -> Result<()> {
         match &new.source {
-            Source::Copy(from) => fill_from_copy(&work, &new, from),
+            Source::Copy(from) => fill_from_copy(&work, &new, from).and_then(|()| inherit_policy(&work, new.network)),
             Source::Image(image) => fill_from_image(&work, &new, image, None, None),
             Source::Kit(kit, image) => fill_from_image(&work, &new, image, Some(kit), None),
             Source::Capsule(c) => fill_from_image(&work, &new, &c.image, None, Some(c)),
-            Source::Template(name) => fill_from_template(&work, &new, name),
+            Source::Template(name) => fill_from_template(&work, &new, name).and_then(|()| inherit_policy(&work, new.network)),
         }?;
         make_ext4(&work.join("rwlayer.img"), LAYER_SIZE, "rwlayer")?;
         finish_disks(&work, &new)
@@ -372,18 +375,18 @@ fn fill_from_image(work: &Path, new: &NewBox, image: &Image, kit: Option<&Kit>, 
     };
     file.save(work)?;
 
-    // The kit's domains become allow rules; flip the default to deny to enforce just those
+    // The policy is written explicitly, so what the box can reach doesn't depend on a default. Nothing is open
+    // unless asked for: an image gets nothing, a kit gets its own domains, and a Capsule's grants are the whole
+    // of its network (a --network choice can't widen that)
+    let profile = if capsule.is_some() { NetProfile::Locked } else { new.network.unwrap_or(NetProfile::Locked) };
+    let policy = Policy::initialize(work, profile)?;
     if let Some(kit) = kit {
-        let policy = Policy::load(work);
         for pattern in &kit.permissions.network.allow {
-            let _ = policy.add(pattern, Action::Allow);
+            policy.add(pattern, Action::Allow).with_context(|| format!("the kit asks for network access to {pattern}"))?;
         }
     }
-    // A Capsule's grants are the whole of its network access: deny by default, allow what was granted. Host
-    // access is a rule that names the host, as policy.rs requires.
+    // Host access is a rule that names the host, as policy.rs requires.
     if let Some(c) = capsule {
-        let policy = Policy::load(work);
-        policy.set_default(Action::Deny)?;
         for pattern in &c.grants.network {
             policy.add(pattern, Action::Allow).with_context(|| format!("granting network access to {pattern}"))?;
         }
@@ -473,7 +476,8 @@ fn finish_disks(work: &Path, new: &NewBox) -> Result<()> {
     // Pulls inside the box go through its policy too
     if wanted {
         let policy = Policy::load(work);
-        if !policy.snapshot().rules.is_empty() {
+        let snapshot = policy.snapshot();
+        if snapshot.default != Action::Allow || !snapshot.rules.is_empty() {
             for host in ["registry-1.docker.io", "auth.docker.io", "production.cloudfront.docker.com", "docker.io"] {
                 let _ = policy.add(host, Action::Allow);
             }
@@ -645,6 +649,15 @@ fn extra_disks(work: &Path) -> Vec<PathBuf> {
     disks
 }
 
+/// A copy or a box from a template keeps its source's policy; one without a policy (made before boxes always had
+/// one) or an explicit choice gets a written one.
+fn inherit_policy(work: &Path, network: Option<NetProfile>) -> Result<()> {
+    if network.is_some() || !Policy::path_for(work).exists() {
+        Policy::initialize(work, network.unwrap_or(NetProfile::Locked))?;
+    }
+    Ok(())
+}
+
 fn fill_from_template(work: &Path, new: &NewBox, name: &str) -> Result<()> {
     let dir = templates_root().join(name);
     if !dir.join("template.json").exists() {
@@ -767,6 +780,53 @@ mod tests {
         let lock = Lock::load(&work).unwrap();
         assert_eq!((lock.capsule.as_str(), lock.digest.as_str()), ("myteam/tool@1.0.0", "sha256:abc"));
         assert_eq!(lock.granted, c.grants);
+    }
+
+    #[test]
+    fn a_box_from_an_image_starts_offline_with_a_written_policy() {
+        let work = temp_box("offline");
+        let c = launch("", Grants::default());
+        fill_from_image(&work, &new_box(&work, None), &c.image, None, None).unwrap();
+        assert!(Policy::path_for(&work).exists(), "the policy is written, not implied");
+        let policy = Policy::load(&work);
+        assert!(policy.fault().is_none());
+        let snapshot = policy.snapshot();
+        assert_eq!(snapshot.default, Action::Deny);
+        assert!(snapshot.rules.is_empty());
+    }
+
+    #[test]
+    fn a_network_choice_applies_to_images_but_never_widens_a_capsule() {
+        let c = launch("", Grants { network: vec!["api.example.com".into()], host_access: false });
+        for (profile, want) in [(NetProfile::Interactive, Action::Ask), (NetProfile::Open, Action::Allow)] {
+            let work = temp_box(&format!("choice-{want}"));
+            let new = NewBox { network: Some(profile), ..new_box(&work, None) };
+            fill_from_image(&work, &new, &c.image, None, None).unwrap();
+            assert_eq!(Policy::load(&work).snapshot().default, want);
+        }
+        let work = temp_box("choice-capsule");
+        let new = NewBox { network: Some(NetProfile::Open), ..new_box(&work, None) };
+        fill_from_image(&work, &new, &c.image, None, Some(&c)).unwrap();
+        let policy = Policy::load(&work).snapshot();
+        assert_eq!(policy.default, Action::Deny);
+        assert_eq!(policy.rules.len(), 1);
+    }
+
+    #[test]
+    fn a_copy_or_template_box_keeps_its_policy_unless_told_otherwise() {
+        let work = temp_box("inherit");
+        // The source had no policy file: locked, not open
+        inherit_policy(&work, None).unwrap();
+        assert_eq!(Policy::load(&work).snapshot().default, Action::Deny);
+        // The source's own policy stays
+        Policy::initialize(&work, NetProfile::Interactive).unwrap().add("api.example.com", Action::Allow).unwrap();
+        inherit_policy(&work, None).unwrap();
+        let kept = Policy::load(&work).snapshot();
+        assert_eq!((kept.default, kept.rules.len()), (Action::Ask, 1));
+        // An explicit choice replaces it
+        inherit_policy(&work, Some(NetProfile::Open)).unwrap();
+        let chosen = Policy::load(&work).snapshot();
+        assert_eq!((chosen.default, chosen.rules.len()), (Action::Allow, 0));
     }
 
     #[test]

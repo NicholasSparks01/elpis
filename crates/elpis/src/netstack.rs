@@ -308,6 +308,11 @@ pub fn probe(config_path: &Path, work: &Path, log: &Log, proxy: Option<Arc<crate
     let policy = Policy::load(work);
     let snapshot = policy.snapshot();
     log.line("net", Color::Blue, &format!("policy: default {}, {} rule(s) from {}", snapshot.default, snapshot.rules.len(), Policy::path_for(work).display()));
+    if let Some(fault) = policy.fault() {
+        log.line("net", Color::Red, &format!("policy file unusable ({fault}): every connection is denied until it is fixed"));
+    } else if !Policy::path_for(work).exists() {
+        log.line("net", Color::Yellow, &format!("no policy file: every connection is denied. Allow some with `elpis-run policy --work {} default allow` (or `ask`)", work.display()));
+    }
     let (stop, stats2, gw, log2, policy2) = (stopped.clone(), stats.clone(), gw_mac_bytes(&gw_mac), log.clone(), policy.clone());
     let (inbound_tx, inbound_rx) = channel::<Inbound>();
     std::thread::spawn(move || {

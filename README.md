@@ -77,6 +77,8 @@ Ways to make a box:
 | A template | `create NAME --template T` | **Templates** tab, Enter |
 | A copy of a box | `create NAME --from BOX` | `a` |
 
+A new box starts with no network beyond its kit's own domains (`ask` for a kit box made in the TUI or GUI). `--network ask` or `--network allow` on `run` and `create` picks another start; see [Networking](docs/networking.md#what-a-new-box-starts-with).
+
 Never point two running VMs at the same `rwlayer.img`.
 
 ## The TUI

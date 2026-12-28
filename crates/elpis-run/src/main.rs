@@ -118,6 +118,9 @@ struct AgentArgs {
     /// Stop the box this many seconds after its last terminal closes; 0 keeps it running [default: 30]
     #[arg(long, value_name = "SECONDS")]
     auto_stop: Option<u64>,
+    /// Network a new box starts with: deny (only a kit's own domains; the default), ask (hold each new host for an answer) or allow (open)
+    #[arg(long, value_name = "POLICY", value_parser = ["deny", "ask", "allow"])]
+    network: Option<String>,
 }
 
 #[derive(Args)]
@@ -161,6 +164,9 @@ struct CreateArgs {
     /// Stop the box this many seconds after its last terminal closes; 0 keeps it running [default: 30]
     #[arg(long, value_name = "SECONDS")]
     auto_stop: Option<u64>,
+    /// Network a new box starts with: deny (only a kit's own domains; the default), ask (hold each new host for an answer) or allow (open)
+    #[arg(long, value_name = "POLICY", value_parser = ["deny", "ask", "allow"])]
+    network: Option<String>,
 }
 
 #[derive(Args)]
@@ -564,6 +570,9 @@ fn policy(args: PolicyArgs) -> Result<i32> {
     }
     let file = policy.snapshot();
     println!("{}  (default {})", Policy::path_for(&work).display(), file.default);
+    if let Some(fault) = policy.fault() {
+        println!("  this policy can't be used ({fault}); the box is denied everything until it is fixed or deleted");
+    }
     for r in &file.rules {
         println!("  {:>3}  {:<5}  {:<40}  added {}", r.id, r.action, r.pattern, r.created);
     }
@@ -631,7 +640,16 @@ async fn create(args: CreateArgs) -> Result<PathBuf> {
     };
     let docker_size = args.docker_size.as_deref().map(workdir::parse_size).transpose()?;
     let ports = args.publish.iter().map(|p| PortMap::parse(p)).collect::<Result<Vec<_>>>()?;
-    let new = NewBox { workspace, cpus: args.cpus, memory_mb: args.memory, docker, docker_size, ports, ..NewBox::new(args.name.clone(), source) };
+    let network = args
+        .network
+        .as_deref()
+        .map(|n| match n {
+            "ask" => elpis::policy::Action::Ask,
+            "allow" => elpis::policy::Action::Allow,
+            _ => elpis::policy::Action::Deny,
+        })
+        .map(elpis::policy::NetProfile::from);
+    let new = NewBox { workspace, cpus: args.cpus, memory_mb: args.memory, docker, docker_size, ports, network, ..NewBox::new(args.name.clone(), source) };
     let work = tokio::task::spawn_blocking(move || workdir::create_box(new)).await??;
     if let Some(secs) = args.auto_stop {
         let mut file = BoxFile::load_or_default(&work);
@@ -680,6 +698,7 @@ async fn run_agent(args: AgentArgs, log: &Log) -> Result<i32> {
                 docker_size: args.docker_size.clone(),
                 publish: args.publish.clone(),
                 auto_stop: args.auto_stop,
+                network: args.network.clone(),
             })
             .await?
         }
