@@ -1,6 +1,8 @@
 //! A running elpis VM and container, driven the way containerd drives the shim.
 
+use crate::eventbus::{ElpisEvent, EventBus};
 use crate::exec::Execs;
+use crate::lifecycle::{BoxState, Lifecycle};
 use crate::log::{Color, Log};
 use crate::pb::{self, Fields, Pb};
 use crate::ttrpc::Client;
@@ -132,17 +134,39 @@ pub struct Session {
     activity: Arc<crate::events::Activity>,
     _ports: Vec<Listener>,
     net: Option<Arc<crate::netstack::NetProbe>>,
+    events: Arc<EventBus>,
+    lifecycle: Arc<Lifecycle>,
 }
 
 impl Session {
-    /// Boots the VM and starts the container. On failure everything started so far is torn down.
+    /// Boots the VM and starts the container. On failure everything started so far is torn down, and the box's
+    /// lifecycle record says why ([`BoxState::Failed`]). Prefer [`crate::backend::start`], which returns the
+    /// backend-neutral [`crate::backend::RunningBox`].
     pub async fn start(config: Config, log: Log) -> Result<Session> {
         let work = std::path::absolute(&config.work)?;
         let config = Config { work, ..config };
-        let (bundle, spec, rootfs) = (config.bundle(), config.spec(), config.work.join("rootfs.json"));
+        let (spec, rootfs) = (config.spec(), config.work.join("rootfs.json"));
         if !spec.exists() || !rootfs.exists() {
             bail!("missing {} or {}; make the box with `elpis-run create` or `run`", spec.display(), rootfs.display());
         }
+        // Claim the box: refuses one that is already running, and cleans up after one that was interrupted
+        std::fs::create_dir_all(config.work.join("state"))?;
+        let events = Arc::new(EventBus::for_box(&config.work));
+        let lifecycle = Arc::new(Lifecycle::begin_start(&config.work, events.clone())?);
+        match Self::boot(config, log, events, lifecycle.clone()).await {
+            Ok(session) => {
+                lifecycle.set(BoxState::Running, None);
+                Ok(session)
+            }
+            Err(e) => {
+                lifecycle.fail(&format!("{e:#}"));
+                Err(e)
+            }
+        }
+    }
+
+    async fn boot(config: Config, log: Log, events: Arc<EventBus>, lifecycle: Arc<Lifecycle>) -> Result<Session> {
+        let (bundle, spec, rootfs) = (config.bundle(), config.spec(), config.work.join("rootfs.json"));
         for dir in [bundle.join("rootfs"), bundle.join("work"), config.work.join("state")] {
             std::fs::create_dir_all(dir)?;
         }
@@ -156,7 +180,7 @@ impl Session {
 
         // Host ports: a Windows unix socket per port, relayed to 127.0.0.1:PORT. sbx's shim reaches them through
         // a shared folder (Sailor's uds-forward); elpis-shim through containerd/nerdbox socket forwarding
-        let krun = is_elpis_shim(&config.shim);
+        let krun = crate::backend::Flavor::of(&config.shim) == crate::backend::Flavor::Libkrun;
         let mut ports = Vec::new();
         let dir = config.work.join("sockets");
         if !config.host_ports.is_empty() {
@@ -182,12 +206,13 @@ impl Session {
         };
         crate::credproxy::apply_env(&spec, &config.work, proxy.as_deref())?;
         if let Some(p) = &proxy {
+            p.set_events(events.clone());
             log.line("proxy", Color::Cyan, &format!("credential proxy on for {}", p.services().join(", ")));
         }
 
         // Networking: inject the NIC annotations and bring up the host datapath before the shim launches
         let net = if config.network {
-            Some(Arc::new(crate::netstack::probe(&spec, &config.work, &log, proxy.clone())?))
+            Some(Arc::new(crate::netstack::probe(&spec, &config.work, &log, proxy.clone(), events.clone())?))
         } else {
             crate::netstack::remove_annotations(&spec)?;
             None
@@ -221,6 +246,8 @@ impl Session {
             activity,
             _ports: ports,
             net,
+            events,
+            lifecycle,
         };
         if let Err(e) = session.create_and_start(&rootfs).await {
             session.log.line("run", Color::Red, &format!("{e:#}"));
@@ -271,8 +298,10 @@ impl Session {
             Color::White,
             &format!("Create: done in {} ms, container init pid {} (inside the VM)", clock.elapsed().as_millis(), created.u(1)),
         );
+        self.events.emit(ElpisEvent::VmStarted { boot_ms: clock.elapsed().as_millis() as u64 });
         let started = self.call("Start", self.id_only(), Duration::from_secs(60)).await?;
         self.log.line("run", Color::White, &format!("Start: running, pid {}", started.u(1)));
+        self.events.emit(ElpisEvent::AgentStarted);
         let connect = self.call("Connect", self.id_only(), Duration::from_secs(10)).await?;
         self.shim_pid = Some(connect.u(1) as u32);
         self.log.line(
@@ -341,6 +370,16 @@ impl Session {
         self.execs.clone()
     }
 
+    /// Structured events about this box (state changes, network decisions, credential use, exit).
+    pub fn events(&self) -> Arc<EventBus> {
+        self.events.clone()
+    }
+
+    /// Where the box is in its lifecycle.
+    pub fn state(&self) -> BoxState {
+        self.lifecycle.state()
+    }
+
     pub fn has_exited(&self) -> bool {
         self.exit_status.is_some() || self.wait.as_ref().is_some_and(JoinHandle::is_finished)
     }
@@ -355,12 +394,14 @@ impl Session {
         self.wait = None;
         let status = pb::parse(&result??)?.u(1);
         self.exit_status = Some(status);
+        self.events.emit(ElpisEvent::BoxExited { status });
         self.log.line("run", Color::White, &format!("container exited with status {status}"));
         Ok(status)
     }
 
     /// Stops the container (SIGTERM, then SIGKILL after 10 s) and shuts the VM and shim down.
     pub async fn stop(mut self) {
+        self.lifecycle.set(BoxState::Stopping, None);
         if !self.has_exited() {
             let id = self.config.id.clone();
             let kill = move |signal: u64| Pb::new().str(1, &id).u64(3, signal).bool(4, true).into_vec();
@@ -375,6 +416,7 @@ impl Session {
             }
         }
         self.teardown().await;
+        self.lifecycle.set(BoxState::Stopped, None);
     }
 
     /// Clean up the way containerd does: Delete, Shutdown, then make sure the shim process is gone.

@@ -11,6 +11,7 @@
 //! [`workdir::create_box`] from an sbx kit ([`kits`]), a pulled image ([`registry`]) or a template.
 
 pub mod b64;
+pub mod backend;
 pub mod boxfile;
 pub mod capsule;
 pub mod capsuleremote;
@@ -20,10 +21,12 @@ pub mod capsulestore;
 pub mod console;
 pub mod credproxy;
 pub mod dnsmap;
+pub mod eventbus;
 pub mod events;
 pub mod exec;
 pub mod hostports;
 pub mod kits;
+pub mod lifecycle;
 pub mod log;
 pub mod mkfs;
 pub mod netstack;

@@ -23,6 +23,8 @@ cargo clippy --release --locked
 | Where | What |
 |---|---|
 | `crates/elpis/src/session.rs` | Shim launch, Create/Start/Wait/stop; `debug_root()` (data folder), shim selection |
+| `crates/elpis/src/backend.rs` | `RuntimeBackend` / `RunningBox`: the seam the front ends start and drive boxes through (`Session` implements it); add a new way of running boxes here |
+| `crates/elpis/src/lifecycle.rs`, `eventbus.rs` | Box state model (`state\lifecycle.json`, recovery of interrupted runs) and structured events (`state\events.jsonl`, `elpis-run events`) |
 | `crates/elpis/src/netstack.rs` | smoltcp gateway: NAT, DNS, published ports, ask-mode holds, per-host stats |
 | `crates/elpis/src/policy.rs` | Egress policy; host (172.17.0.0) access is opt-in |
 | `crates/elpis/src/credproxy.rs`, `secrets.rs` | TLS-intercepting API-key proxy; Windows Credential Manager (`elpis/SERVICE`) |
