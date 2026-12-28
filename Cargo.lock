@@ -979,6 +979,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "elpis-security-tests"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "elpis",
+ "flate2",
+ "serde_json",
+ "serde_yaml",
+ "tar",
+ "tokio",
+]
+
+[[package]]
 name = "elpis-shim"
 version = "0.2.0"
 dependencies = [
