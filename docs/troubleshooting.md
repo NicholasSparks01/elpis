@@ -4,7 +4,7 @@
 
 | Log | Where |
 |---|---|
-| Engine, network and shim, together | The terminal running `elpis-run`, or the TUI's **Logs** tab |
+| Engine, network and shim, together | The terminal running `elpis`, or the TUI's **Logs** tab |
 | The shim | `BOX\bundle\vm\shim.log` |
 | libkrun and the guest console (kernel boot, vminitd) | `BOX\bundle\vm\krun.log`; set `ELPIS_KRUN_LOG=debug` for more |
 | Every forwarded Task call | set `ELPIS_SHIM_DEBUG=1` |
@@ -43,9 +43,9 @@
 
 **Nothing resolves.** Check the **Network activity** tab or the log for `dns` lines. If your host's resolver is unusual (VPN split DNS), set `ELPIS_DNS` to a reachable server.
 
-**A host is blocked.** The log shows `TCP blocked HOST (…)` with the rule or default that decided it. Check `elpis-run policy --work BOXDIR ls`. Deny rules win over allow rules.
+**A host is blocked.** The log shows `TCP blocked HOST (…)` with the rule or default that decided it. Check `elpis policy --work BOXDIR ls`. Deny rules win over allow rules.
 
-**Connections hang.** With the default set to `ask`, connections no rule covers wait for an answer: check the TUI prompt or `elpis-run approvals BOX`.
+**Connections hang.** With the default set to `ask`, connections no rule covers wait for an answer: check the TUI prompt or `elpis approvals BOX`.
 
 **`host.docker.internal` doesn't connect.** Host access is opt-in: add `policy … allow host.docker.internal:PORT` (the log shows `host access is opt-in` when this is why). The service must also listen on Windows `127.0.0.1` or all interfaces.
 
@@ -53,11 +53,11 @@
 
 ## Credentials
 
-**The API returns "invalid key" / 401.** Check with `elpis-run secret ls BOX` that a key is stored and that the box is granted it (`secret grant BOX SERVICE`), then restart the box (secrets apply at start). Each injected request logs a `proxy` line (`HOST: HEADER added for SERVICE`); if none appears for the API host, the request isn't going to a domain the kit lists.
+**The API returns "invalid key" / 401.** Check with `elpis secret ls BOX` that a key is stored and that the box is granted it (`secret grant BOX SERVICE`), then restart the box (secrets apply at start). Each injected request logs a `proxy` line (`HOST: HEADER added for SERVICE`); if none appears for the API host, the request isn't going to a domain the kit lists.
 
-**The agent asks to sign in although another box is signed in.** Check `elpis-run secret ls BOX`: the service must show `signed in` and be granted to this box, on all its hosts. Grant it with `secret grant BOX SERVICE` and restart the box. If `secret ls` says the sign-in can't be read, or the box's log says the provider refused the refresh, sign in again inside a box that is allowed the service.
+**The agent asks to sign in although another box is signed in.** Check `elpis secret ls BOX`: the service must show `signed in` and be granted to this box, on all its hosts. Grant it with `secret grant BOX SERVICE` and restart the box. If `secret ls` says the sign-in can't be read, or the box's log says the provider refused the refresh, sign in again inside a box that is allowed the service.
 
-**Signing in fails with "elpis: …".** Elpis withheld the provider's answer, and the message says why. For "a sign-in to another account is already kept", run `elpis-run secret logout SERVICE` first. If Elpis can't read the provider's answer, `secret revoke BOX SERVICE` and restart the box to sign in without Elpis; the tokens then live in the box.
+**Signing in fails with "elpis: …".** Elpis withheld the provider's answer, and the message says why. For "a sign-in to another account is already kept", run `elpis secret logout SERVICE` first. If Elpis can't read the provider's answer, `secret revoke BOX SERVICE` and restart the box to sign in without Elpis; the tokens then live in the box.
 
 **TLS errors from the agent.** The program doesn't trust the box's system store or `NODE_EXTRA_CA_CERTS`. Point its own CA setting at `/usr/local/share/ca-certificates/elpis-proxy.crt`.
 

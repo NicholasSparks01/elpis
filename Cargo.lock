@@ -479,12 +479,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "elpis-run"
+name = "elpis-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
  "elpis",
+ "elpis-testdir",
+ "ratatui",
  "serde_json",
  "tokio",
  "windows-sys 0.59.0",
@@ -522,17 +524,6 @@ dependencies = [
 [[package]]
 name = "elpis-testdir"
 version = "0.2.0"
-
-[[package]]
-name = "elpis-tui"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "elpis",
- "elpis-testdir",
- "ratatui",
- "tokio",
-]
 
 [[package]]
 name = "env_filter"

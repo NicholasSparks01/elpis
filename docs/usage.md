@@ -1,6 +1,6 @@
 # Usage
 
-Every command below is `elpis-run.exe`. `elpis-run help COMMAND` prints the full options for any of them.
+Everything below is done with one program, `elpis`. `elpis help COMMAND` prints the full options for any command.
 
 ## Boxes
 
@@ -31,7 +31,7 @@ Options shared by `create` and `run`:
 ## Agents
 
 ```bash
-elpis-run.exe run AGENT [FOLDER]
+elpis run AGENT [FOLDER]
 ```
 
 `AGENT` is a kit name (`opencode`, `claude`, `codex`, …; `kits` lists them), a kit reference such as `sbx/opencode-kit:1.0.0`, or an existing box. `FOLDER` defaults to the current folder and is shared at its Linux-style path (`C:\code\app` → `/c/code/app`). The box is named `AGENT-FOLDER` unless you pass `--name`; running the same command again reuses it. `--shell` opens a shell instead of the agent.
@@ -50,11 +50,11 @@ Kits and agent images are published by Docker under `docker.io/sbx`. Elpis downl
 ## Exec and terminals
 
 ```bash
-elpis-run.exe exec BOX -- ls -la
+elpis exec BOX -- ls -la
 ```
 
 ```bash
-elpis-run.exe exec BOX -it -u root -- bash
+elpis exec BOX -it -u root -- bash
 ```
 
 `exec` joins a running box, whoever started it, or starts the box just for the command. Output passes through untouched and the exit code is the command's, or 125 if it couldn't run and 127 if it wasn't found.
@@ -71,11 +71,11 @@ elpis-run.exe exec BOX -it -u root -- bash
 ## Published ports
 
 ```bash
-elpis-run.exe run opencode C:\code\app -p 3000 -p 8080:80
+elpis run opencode C:\code\app -p 3000 -p 8080:80
 ```
 
 ```bash
-elpis-run.exe ports opencode-app -p 5173 --unpublish 3000
+elpis ports opencode-app -p 5173 --unpublish 3000
 ```
 
 A published port is a Windows listener that forwards each TCP connection into the box. It binds to loopback unless you give an address (`0.0.0.0:8080:80` exposes it to your network; think before doing that). It reaches a server in the box and a `docker run -p` container in it alike. Ports are saved in `box.json`; on a running box, changes from the TUI apply at once.
@@ -83,11 +83,11 @@ A published port is a Windows listener that forwards each TCP connection into th
 ## Templates
 
 ```bash
-elpis-run.exe template save BOX NAME
+elpis template save BOX NAME
 ```
 
 ```bash
-elpis-run.exe create NEWBOX --template NAME
+elpis create NEWBOX --template NAME
 ```
 
 A template freezes a stopped box's writable layer as a read-only layer on top of its image, keeping everything installed, configured or signed in. It's a sparse copy, typically tens of MB. Templates stack, and one a box still uses can't be removed (`template rm`). `template ls` lists them.
@@ -99,8 +99,8 @@ A template freezes a stopped box's writable layer as a read-only layer on top of
 A **Capsule** is a portable description of an agent: image, start command, files, and what it asks for (network, credentials). It is not a VM snapshot, so it carries no tokens or state. You build one from a folder, run it after deciding what to grant it, and share it through any OCI registry, with signatures that others choose whether to trust.
 
 ```bash
-elpis-run.exe capsule build my-agent
-elpis-run.exe capsule run myteam/my-agent
+elpis capsule build my-agent
+elpis capsule run myteam/my-agent
 ```
 
 The full guide is [Capsules](capsules.md): building, running and what you grant, registries, signing and trust, search and fork. [Capsule manifest](capsule-manifest.md) is the reference for `capsule.yaml`, and every command is in the [CLI reference](cli.md#capsules).
@@ -112,17 +112,17 @@ Agent images built on `sbx/shell-docker-image` ask for a Docker engine, and Elpi
 ## The TUI
 
 ```bash
-elpis-tui.exe
+elpis
 ```
 
-A full-screen dashboard: a card per box (status, uptime, CPU, memory, network counts) and, for the selected box, tabs for network activity, network rules, files, ports and logs, plus the agent catalog, Capsules and templates. Start and stop boxes, open terminals, make new boxes and run Capsules from the keyboard or the mouse. VMs started from the TUI run inside its process, so quitting stops them. Every key and tab is in [The terminal dashboard](tui.md).
+With no command, `elpis` opens a full-screen dashboard: a card per box (status, uptime, CPU, memory, network counts) and, for the selected box, tabs for network activity, network rules, files, ports and logs, plus the agent catalog, Capsules and templates. Start and stop boxes, open terminals, make new boxes and run Capsules from the keyboard or the mouse. VMs started from the TUI run inside its process, so quitting stops them. Every key and tab is in [The terminal dashboard](tui.md).
 
 ## Low-level CLI
 
-Without a subcommand, `elpis-run` boots one work folder in the foreground, which is useful for debugging:
+`elpis boot` boots one work folder in the foreground, which is useful for debugging:
 
 ```bash
-elpis-run.exe --work %USERPROFILE%\elpis\mybox --net --shim-log warn --exec "uname -a" --then-stop
+elpis boot --work %USERPROFILE%\elpis\mybox --net --shim-log warn --exec "uname -a" --then-stop
 ```
 
 | Option | Meaning |
@@ -135,6 +135,6 @@ elpis-run.exe --work %USERPROFILE%\elpis\mybox --net --shim-log warn --exec "una
 | `--host-port PORT` | Older alternative to `--net`: reach Windows `127.0.0.1:PORT` through a forwarded socket |
 | `--debug`, `--shim-log all\|warn\|off` | Shim verbosity |
 
-`elpis-run attach --address PIPE --work DIR --id ID --ns NS --tty CMD` joins a VM someone else started; the TUI uses it for terminals.
+`elpis attach --address PIPE --work DIR --id ID --ns NS --tty CMD` joins a VM someone else started; the TUI uses it for terminals.
 
 In Windows PowerShell 5.1, double quotes inside an argument are stripped on the way to a program; wrap commands in single quotes.

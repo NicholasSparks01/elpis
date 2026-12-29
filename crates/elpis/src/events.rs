@@ -2,7 +2,7 @@
 //! a Windows AF_UNIX socket. Each event is logged; anything else is answered "unimplemented".
 //!
 //! The events also tell us about terminal sessions, including ones other programs open with
-//! `elpis-run attach`: the shim reports every exec's start and exit here, whoever asked for it.
+//! `elpis attach`: the shim reports every exec's start and exit here, whoever asked for it.
 //! [`Activity`] counts them, which is what auto-stop goes by.
 
 use crate::log::{Color, Log};
@@ -67,7 +67,7 @@ impl Activity {
     }
 }
 
-/// TTY execs are terminal sessions: "tty-3" from the owner, "attach1234-tty-1" from `elpis-run attach`.
+/// TTY execs are terminal sessions: "tty-3" from the owner, "attach1234-tty-1" from `elpis attach`.
 fn is_session(exec_id: &str) -> bool {
     exec_id == "tty" || exec_id.starts_with("tty-") || exec_id.contains("-tty-")
 }

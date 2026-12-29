@@ -119,7 +119,7 @@ fn the_engine_refuses_to_boot_a_second_vm_on_a_running_box() {
 #[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
 fn a_vm_killed_while_writing_comes_back_clean() {
     let b = TestBox::create("killed", "alpine:3.20", &[]);
-    // The owner is an `elpis-run exec` that writes to the writable layer in a loop until it is killed
+    // The owner is an `elpis exec` that writes to the writable layer in a loop until it is killed
     let mut owner = vm::command()
         .args(["exec", &b.name, "--", "sh", "-c", "i=0; while :; do dd if=/dev/urandom of=/churn$((i%4)) bs=64k count=128 conv=fsync 2>/dev/null; i=$((i+1)); done"])
         .stdout(Stdio::null())

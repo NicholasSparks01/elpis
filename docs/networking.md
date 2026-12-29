@@ -78,15 +78,15 @@ TCP carries no hostname, so Elpis infers it from the DNS answers the box receive
 ### Commands
 
 ```bash
-elpis-run.exe policy --work %USERPROFILE%\elpis\BOX ls
+elpis policy --work %USERPROFILE%\elpis\BOX ls
 ```
 
 ```bash
-elpis-run.exe policy --work %USERPROFILE%\elpis\BOX default deny
+elpis policy --work %USERPROFILE%\elpis\BOX default deny
 ```
 
 ```bash
-elpis-run.exe policy --work %USERPROFILE%\elpis\BOX allow "**.github.com"
+elpis policy --work %USERPROFILE%\elpis\BOX allow "**.github.com"
 ```
 
 `deny PATTERN` and `rm ID` complete the set. In the TUI, the **Network rules** tab does the same (`n`, `d`, `D`), and the **Network activity** tab shows every host the box contacted with `b`/`w` to block or allow it.
@@ -98,7 +98,7 @@ Services on Windows `127.0.0.1` (a local model server, a database, your dev tool
 To let a box reach Ollama:
 
 ```bash
-elpis-run.exe policy --work %USERPROFILE%\elpis\BOX allow host.docker.internal:11434
+elpis policy --work %USERPROFILE%\elpis\BOX allow host.docker.internal:11434
 ```
 
 Give the port: without one, the box can reach every service listening on the host's loopback.
@@ -125,7 +125,7 @@ CPU and memory per box are the box's own settings (`--cpus`, `--memory`); disk u
 With the default set to `ask`, a TCP connection no rule covers is held: the stack doesn't answer the box's SYN, the guest retries, and meanwhile the host is listed as waiting. The TUI pops up a prompt (allow always, allow once, deny always, not now); from the CLI:
 
 ```bash
-elpis-run.exe approvals BOX
+elpis approvals BOX
 ```
 
 then answer with `policy … allow HOST` or `deny HOST`. The box's next retry goes through or is refused. Unanswered requests expire; UDP isn't held, so for UDP an unanswered ask is a deny.

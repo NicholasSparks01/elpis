@@ -107,7 +107,7 @@ pub fn create_key(name: &str) -> Result<String> {
     check_key_name(name)?;
     let service = format!("{KEY_SERVICE_PREFIX}{name}");
     if crate::secrets::get(&service).is_some() {
-        bail!("a signing key named {name} already exists; pick another name, or remove it with `elpis-run secret rm {service}`");
+        bail!("a signing key named {name} already exists; pick another name, or remove it with `elpis secret rm {service}`");
     }
     let (pkcs8, public) = generate()?;
     crate::secrets::set(&service, &b64::encode(&pkcs8))?;
@@ -117,7 +117,7 @@ pub fn create_key(name: &str) -> Result<String> {
 /// The private key named `name`, from Credential Manager.
 pub fn load_key(name: &str) -> Result<Vec<u8>> {
     check_key_name(name)?;
-    let stored = crate::secrets::get(&format!("{KEY_SERVICE_PREFIX}{name}")).with_context(|| format!("no signing key named {name}; `elpis-run capsule keygen {name}` makes one"))?;
+    let stored = crate::secrets::get(&format!("{KEY_SERVICE_PREFIX}{name}")).with_context(|| format!("no signing key named {name}; `elpis capsule keygen {name}` makes one"))?;
     b64::decode(stored.trim()).context("the stored signing key is damaged")
 }
 
@@ -360,11 +360,11 @@ impl Trust {
     /// the policy requires a signature from a trusted key, there is none, and `allow_unsigned` isn't set.
     pub fn admit(&self, report: &Report, allow_unsigned: bool) -> Result<()> {
         if !report.intact() {
-            bail!("{0} failed its integrity check; run `elpis-run capsule verify {0}` for details", report.reference);
+            bail!("{0} failed its integrity check; run `elpis capsule verify {0}` for details", report.reference);
         }
         if self.require_signed && !report.is_trusted() && !allow_unsigned {
             bail!(
-                "{} is not signed by a key you trust ({}), and your policy requires that. Trust its signer (`elpis-run capsule trust add`), turn the requirement off (`elpis-run capsule trust require off`), or run it with `elpis-run capsule run … --allow-unsigned`",
+                "{} is not signed by a key you trust ({}), and your policy requires that. Trust its signer (`elpis capsule trust add`), turn the requirement off (`elpis capsule trust require off`), or run it with `elpis capsule run … --allow-unsigned`",
                 report.reference,
                 report.verdict()
             );

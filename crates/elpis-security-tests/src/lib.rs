@@ -52,8 +52,8 @@ pub mod vm {
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
     }
 
-    pub fn elpis_run() -> PathBuf {
-        let exe = target_dir().join("elpis-run.exe");
+    pub fn elpis() -> PathBuf {
+        let exe = target_dir().join("elpis.exe");
         assert!(exe.exists(), "{} not found: run `cargo build --release` first (or set ELPIS_TARGET_DIR)", exe.display());
         exe
     }
@@ -77,14 +77,14 @@ pub mod vm {
     }
 
     pub fn command() -> Command {
-        let mut c = Command::new(elpis_run());
+        let mut c = Command::new(elpis());
         c.env("ELPIS_HOME", home());
         c
     }
 
-    /// Runs `elpis-run ARGS` to completion.
+    /// Runs `elpis ARGS` to completion.
     pub fn run(args: &[&str]) -> Output {
-        command().args(args).output().expect("running elpis-run")
+        command().args(args).output().expect("running elpis")
     }
 
     pub fn text(out: &Output) -> String {

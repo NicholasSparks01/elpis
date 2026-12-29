@@ -45,8 +45,8 @@ spec:
 The image must be pinned by digest, so a release can't change under the people who use it (`docker buildx imagetools inspect alpine:3.20` shows a digest). Names are `NAMESPACE/NAME` in lowercase letters, digits and hyphens; versions are `MAJOR.MINOR.PATCH`.
 
 ```bash
-elpis-run.exe capsule build my-agent
-elpis-run.exe capsule run myteam/my-agent
+elpis capsule build my-agent
+elpis capsule run myteam/my-agent
 ```
 
 `run` shows that the Capsule wants to reach `example.com`, asks whether to grant it, creates the box and opens the agent.
@@ -103,7 +103,7 @@ Any OCI registry holds Capsules (Docker Hub, GitHub Container Registry, a privat
 For a private registry, or any push, store a login. It goes only to that registry:
 
 ```bash
-elpis-run.exe secret set registry.ghcr.io
+elpis secret set registry.ghcr.io
 ```
 
 The service is `registry.HOST` (here for `ghcr.io`) and the value is `user:password` (a token works as the password). In a host with a port, write the `:` as `_`: `registry.localhost_5000`. Registries on `localhost` are reached over plain HTTP; everything else needs HTTPS.
@@ -117,9 +117,9 @@ A **signature** says that the holder of a key vouched for a Capsule's exact cont
 To sign:
 
 ```bash
-elpis-run.exe capsule keygen alice
-elpis-run.exe capsule sign myteam/my-agent@0.1.0 --key alice
-elpis-run.exe capsule push myteam/my-agent@0.1.0 registry.example.com/team
+elpis capsule keygen alice
+elpis capsule sign myteam/my-agent@0.1.0 --key alice
+elpis capsule push myteam/my-agent@0.1.0 registry.example.com/team
 ```
 
 `keygen` makes an Ed25519 key. The private half stays in Windows Credential Manager (`elpis/capsule-key.alice`) and is never printed; the public half (`ed25519:…`) is what you share. `push` publishes your signatures with the Capsule (sign after pushing, then push again, and the signature goes up). A Capsule built outside git is signed without a source record, and `sign` says so.
@@ -127,7 +127,7 @@ elpis-run.exe capsule push myteam/my-agent@0.1.0 registry.example.com/team
 To decide whose signatures count, you keep a **trust list**:
 
 ```bash
-elpis-run.exe capsule trust add alice ed25519:… --namespace myteam
+elpis capsule trust add alice ed25519:… --namespace myteam
 ```
 
 A key is trusted **for the namespaces you name, and no others** (`--namespace` is required; `'*'` means all). A key trusted for `myteam` can't vouch for `othercorp`. Signatures that arrive from a registry are checked cryptographically when you pull, but they earn no trust by being there.

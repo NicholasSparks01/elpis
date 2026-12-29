@@ -523,7 +523,7 @@ fn keep(spec: &OAuthSpec, service: &str, store: &dyn TokenStore, refresh: bool, 
     // A box could sign in to someone else's account; every other box's work would then go there
     let other = |h: &Tokens| h.account != account && !(refresh && (h.account.is_none() || account.is_none()));
     if held.is_some_and(other) {
-        bail!("a sign-in to another {service} account is already kept; to replace it, first run: elpis-run secret logout {service}");
+        bail!("a sign-in to another {service} account is already kept; to replace it, first run: elpis secret logout {service}");
     }
     let renewed = held.filter(|_| refresh);
     let new_refresh = json["refresh_token"].as_str().map(str::to_owned);

@@ -28,7 +28,7 @@ cargo build --release
 
 `fetch-libkrun.sh` clones libkrun at a pinned commit into `third_party/libkrun` and applies the patches in `patches/libkrun/`. Run it again after pulling a change to the pin or the patches; it is safe to repeat.
 
-The binaries land in `target\release\`: `elpis-run.exe` (CLI), `elpis-tui.exe` and `elpis-shim.exe`. Keep them together: the TUI starts `elpis-run.exe` for terminals, and every program looks for `elpis-shim.exe` and the guest beside itself.
+The binaries land in `target\release\`: `elpis.exe`, the program you run, and `elpis-shim.exe`, which holds each box's VM. Keep them together: `elpis` looks for the shim and the guest beside itself. Add the folder to your `PATH` to type just `elpis`, as the rest of the documentation does.
 
 ## 3. Build the guest
 
@@ -43,13 +43,13 @@ Once the guest is installed, Elpis is self-contained: `elpis-shim` is the defaul
 ## 4. Run an agent
 
 ```bash
-target/release/elpis-run.exe kits
+target/release/elpis.exe kits
 ```
 
 lists the agents you can run. Then pick one and a project folder:
 
 ```bash
-target/release/elpis-run.exe run opencode C:\code\myproject
+target/release/elpis.exe run opencode C:\code\myproject
 ```
 
 The first run pulls the kit and its image, converts the image layers for the VM (cached afterwards), creates the box `opencode-myproject`, boots it, runs the kit's setup, and opens the agent in your terminal. Your folder appears inside the box at `/c/code/myproject`. Leave the agent and the box stops; run the same command again to come back to it.
@@ -57,7 +57,7 @@ The first run pulls the kit and its image, converts the image layers for the VM 
 To give the agent an API key without putting the key in the box:
 
 ```bash
-target/release/elpis-run.exe secret set anthropic
+target/release/elpis.exe secret set anthropic
 ```
 
 The next `run` asks whether the box may use it. With a subscription instead of a key, say yes when `run` asks to keep the sign-in on this computer, then sign in inside the agent. See [Credentials](credentials.md).
@@ -65,14 +65,14 @@ The next `run` asks whether the box may use it. With a subscription instead of a
 ## 5. Try the dashboard
 
 ```bash
-target/release/elpis-tui.exe
+target/release/elpis.exe
 ```
 
-The TUI shows every box with its CPU, RAM and network activity, and lets you start, stop, open terminals, edit network rules and create boxes from agents or templates. See [Usage](usage.md#the-tui).
+With no command, `elpis` opens the dashboard (TUI). It shows every box with its CPU, RAM and network activity, and lets you start, stop, open terminals, edit network rules and create boxes from agents or templates. See [Usage](usage.md#the-tui).
 
 ## Where things live
 
-Everything Elpis creates is in `%USERPROFILE%\elpis` (or `ELPIS_HOME`): one folder per box, plus `images\`, `kits\`, `templates\` and `proxy\`. Deleting a box with `elpis-run rm NAME` removes its folder. See [Configuration](configuration.md#the-data-folder).
+Everything Elpis creates is in `%USERPROFILE%\elpis` (or `ELPIS_HOME`): one folder per box, plus `images\`, `kits\`, `templates\` and `proxy\`. Deleting a box with `elpis rm NAME` removes its folder. See [Configuration](configuration.md#the-data-folder).
 
 ## Next
 

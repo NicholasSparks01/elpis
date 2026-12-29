@@ -1,6 +1,6 @@
 # Command-line reference
 
-Every command is `elpis-run.exe`. `elpis-run.exe help COMMAND` prints the full options for any of them, and `elpis-run.exe --version` prints the version. This page lists every command; the [usage guide](usage.md) shows how they fit together.
+The program is `elpis`. With no command it opens the [dashboard](tui.md). `elpis help COMMAND` prints the full options for any command, and `elpis --version` prints the version. This page lists every command; the [usage guide](usage.md) shows how they fit together.
 
 Options written `[IP:]HOST:BOX` describe a published port: a Windows port forwarded into the box. Without an IP it listens on loopback only.
 
@@ -9,7 +9,7 @@ Options written `[IP:]HOST:BOX` describe a published port: a Windows port forwar
 ### `run`
 
 ```bash
-elpis-run.exe run AGENT [WORKSPACE] [options]
+elpis run AGENT [WORKSPACE] [options]
 ```
 
 Runs an agent like `sbx run`: it fetches the kit, pulls its image, makes a box for `WORKSPACE` (default: the current folder), starts it and opens the agent in your terminal. If a box with that name already exists it is reused. `AGENT` is a kit name (`opencode`, `claude`, `codex`, …), a kit reference such as `sbx/opencode-kit:1.0.0`, or an existing box's name.
@@ -29,7 +29,7 @@ Runs an agent like `sbx run`: it fetches the kit, pulls its image, makes a box f
 ### `create`
 
 ```bash
-elpis-run.exe create NAME (--kit KIT | --image IMAGE | --template T | --from BOX) [options]
+elpis create NAME (--kit KIT | --image IMAGE | --template T | --from BOX) [options]
 ```
 
 Makes a box without starting it. Exactly one source: an sbx kit, any image (run as-is), a saved template, or a copy of another box (same layers, empty writable layer). It takes the same options as `run` (`--workspace DIR`, `--with`, `--cpus`, `--memory`, `--docker`, `--no-docker`, `--docker-size`, `-p`, `--auto-stop`, `--network`, `--secret`).
@@ -41,7 +41,7 @@ Lists boxes with their state, CPUs, memory and where they came from. The state i
 ### `rm`
 
 ```bash
-elpis-run.exe rm NAME
+elpis rm NAME
 ```
 
 Deletes a stopped box and its writable layer. Shared Windows folders and templates are kept.
@@ -49,7 +49,7 @@ Deletes a stopped box and its writable layer. Shared Windows folders and templat
 ### `exec`
 
 ```bash
-elpis-run.exe exec BOX [-i] [-t] [-u USER] [-w DIR] [-e KEY=VALUE] COMMAND...
+elpis exec BOX [-i] [-t] [-u USER] [-w DIR] [-e KEY=VALUE] COMMAND...
 ```
 
 Runs a command in a box, starting the box for it if it isn't running. `-t` gives a terminal session and `-i` keeps stdin open (only with `-t`); `-u` is a user name from the image or `UID[:GID]`; `-e` is repeatable. Output is passed through. Exit codes: the command's own, 125 when it couldn't be run, 127 when it wasn't found.
@@ -57,7 +57,7 @@ Runs a command in a box, starting the box for it if it isn't running. `-t` gives
 ### `ports`
 
 ```bash
-elpis-run.exe ports BOX [-p [IP:]HOST:BOX] [--unpublish HOST_PORT]
+elpis ports BOX [-p [IP:]HOST:BOX] [--unpublish HOST_PORT]
 ```
 
 Lists, adds (`-p`) or removes (`--unpublish`) a box's published ports. They are saved with the box and applied when it starts.
@@ -75,7 +75,7 @@ Lists the kits published under `docker.io/sbx`, agents first.
 ### `pull`
 
 ```bash
-elpis-run.exe pull WHAT [--image]
+elpis pull WHAT [--image]
 ```
 
 Pulls a kit's image (or, with `--image`, any image reference) and converts its layers for the VM, without making a box.
@@ -87,7 +87,7 @@ Lists pulled images.
 ### `rmi`
 
 ```bash
-elpis-run.exe rmi REFERENCE
+elpis rmi REFERENCE
 ```
 
 Removes a pulled image and any layers nothing else uses.
@@ -107,7 +107,7 @@ A template freezes a stopped box's writable layer so new boxes start with everyt
 ### `policy`
 
 ```bash
-elpis-run.exe policy --work FOLDER [ls | allow PATTERN | deny PATTERN | rm ID | default ACTION]
+elpis policy --work FOLDER [ls | allow PATTERN | deny PATTERN | rm ID | default ACTION]
 ```
 
 Shows or changes a box's egress policy; it applies live to a running box. `--work` is the box's folder under your data folder. See [Networking and policy](networking.md) for the pattern syntax.
@@ -123,7 +123,7 @@ Shows or changes a box's egress policy; it applies live to a running box. `--wor
 ### `approvals`
 
 ```bash
-elpis-run.exe approvals BOX
+elpis approvals BOX
 ```
 
 Lists the hosts a running box is waiting on when its policy default is `ask`. Answer with `policy --work … allow HOST` or `deny HOST`.
@@ -131,7 +131,7 @@ Lists the hosts a running box is waiting on when its policy default is `ask`. An
 ### `events`
 
 ```bash
-elpis-run.exe events BOX [-n COUNT] [-f] [--json]
+elpis events BOX [-n COUNT] [-f] [--json]
 ```
 
 Shows what has happened to a box: it was created, it changed state, the VM and agent started, connections were allowed, blocked or held for approval, a stored key or sign-in was added to a request, the container exited. It reads the file the box's owner writes, so it works from any process, running or not. `-n` is how many of the latest events to show (default 20), `-f` keeps printing new ones, and `--json` prints one JSON object per line. The events and their fields are described in [Events](architecture.md#events).
@@ -175,10 +175,12 @@ Keys for the credential proxy and for registries are kept in Windows Credential 
 
 ## Low-level mode
 
-Without a subcommand, `elpis-run` boots one work folder in the foreground, which is useful for debugging:
+### `boot`
+
+Boots one work folder in the foreground, which is useful for debugging:
 
 ```bash
-elpis-run.exe --work %USERPROFILE%\elpis\mybox --net --shim-log warn --exec "uname -a" --then-stop
+elpis boot --work %USERPROFILE%\elpis\mybox --net --shim-log warn --exec "uname -a" --then-stop
 ```
 
 | Option | Meaning |

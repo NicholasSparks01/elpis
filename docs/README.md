@@ -5,7 +5,7 @@
 | [Getting started](getting-started.md) | Build Elpis, build the guest, and run your first agent |
 | [Usage](usage.md) | Day-to-day work: boxes, agents, exec, ports, templates, Docker inside |
 | [The terminal dashboard](tui.md) | Use the TUI: every key, tab and popup |
-| [Command-line reference](cli.md) | Look up any `elpis-run` command and its options |
+| [Command-line reference](cli.md) | Look up any `elpis` command and its options |
 | [Capsules](capsules.md) | Build, run, share, sign and verify portable agents |
 | [Networking and policy](networking.md) | Understand the box's network, write egress rules, use "ask" mode |
 | [Credentials](credentials.md) | Give an agent an API key without the key entering the box |

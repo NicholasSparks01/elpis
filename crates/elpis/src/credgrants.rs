@@ -275,7 +275,7 @@ pub fn withheld(work: &Path) -> Vec<String> {
     let name = work.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let line = |o: Offer| {
         let (what, service) = (o.holding(), &o.service);
-        let how = format!("use its Keys tab or: elpis-run secret grant {name} {service}");
+        let how = format!("use its Keys tab or: elpis secret grant {name} {service}");
         match &o.standing {
             Standing::Undecided if o.held() => Some(format!("{name} may not use your {service} {what}; to let it, {how}")),
             Standing::Undecided if o.can_sign_in => Some(format!("a {service} sign-in made in {name} stays in the box; to keep it on this computer instead, first {how}")),

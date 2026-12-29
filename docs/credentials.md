@@ -5,13 +5,13 @@ Agents need an API key or a signed-in subscription, but a key or token inside a 
 ## API keys
 
 ```bash
-elpis-run.exe secret set anthropic
+elpis secret set anthropic
 ```
 
 Type the key at the hidden prompt, or pipe it on stdin. Then start (or restart) the box; secrets apply to boxes started after they're set. A stored key isn't used by any box until you let that box use it:
 
 ```bash
-elpis-run.exe secret grant mybox anthropic
+elpis secret grant mybox anthropic
 ```
 
 | Command | Does |
@@ -30,7 +30,7 @@ Keys are stored in **Windows Credential Manager** as generic credentials named `
 
 Some agents can use a subscription (such as a Claude or ChatGPT plan) in place of an API key. If the box's kit describes how that sign-in works, Elpis can keep it on the host:
 
-1. Let the box use the service: say yes when `run` asks, or use the dashboard's Keys tab or `elpis-run secret grant mybox SERVICE`. Do this **before** signing in, and restart the box if it's running.
+1. Let the box use the service: say yes when `run` asks, or use the dashboard's Keys tab or `elpis secret grant mybox SERVICE`. Do this **before** signing in, and restart the box if it's running.
 2. Sign in inside the box, the way the agent asks you to.
 
 The real tokens stay on Windows. The agent gets placeholders, saves those, and works as usual; Elpis refreshes the tokens when they run out. Every other box you allow the service starts signed in.
@@ -47,7 +47,7 @@ Tokens are kept in `proxy\sign-ins\` in the data folder, encrypted for your Wind
 
 A box starts with no keys and no sign-ins. You give it one service at a time, in any of these ways; what follows is the same for keys and sign-ins:
 
-- **`elpis-run run`** asks, the first time it opens a box whose kit can use a key you have stored, or can sign in. Your answer is remembered either way. With no console to ask at, the answer is no.
+- **`elpis run`** asks, the first time it opens a box whose kit can use a key you have stored, or can sign in. Your answer is remembered either way. With no console to ask at, the answer is no.
 - **`--secret SERVICE`** on `run` or `create`, or `secret grant`, at any time.
 - **The Keys tab** in the [dashboard](tui.md#keys), which opens after you make a box that could use one.
 
