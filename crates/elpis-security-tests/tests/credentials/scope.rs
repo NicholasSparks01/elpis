@@ -47,19 +47,26 @@ fn proxy() -> Arc<CredProxy> {
     proxy_for(KIT, grants).expect("a proxy for the stored services")
 }
 
+fn secret(service: &str) -> Option<String> {
+    match service {
+        "anthropic" => Some(SECRET_A.to_owned()),
+        "github" => Some(SECRET_B.to_owned()),
+        "registry.ghcr.io" | "capsule-key.me" => Some(HOSTS_OWN.to_owned()),
+        _ => None, // "unstored" has no secret
+    }
+}
+
 fn proxy_for(kit: &str, grants: Arc<Grants>) -> Option<Arc<CredProxy>> {
     static HOME: std::sync::Once = std::sync::Once::new();
     HOME.call_once(|| {
         // SAFETY: set once, before any test thread reads it, in a test binary that never changes it again
         unsafe { std::env::set_var("ELPIS_HOME", temp_dir("home")) };
+        // Makes the CA, so that tests running together don't read each other's half-written one
+        let grants = Grants::load(&temp_dir("ca"));
+        grants.grant(GRANTED[0].0, &[GRANTED[0].1.to_owned()]).unwrap();
+        CredProxy::for_kit(&serde_yaml::from_str(KIT).unwrap(), grants, secret).unwrap().expect("a proxy, and with it the CA");
     });
     let kit: Kit = serde_yaml::from_str(kit).unwrap();
-    let secret = |service: &str| match service {
-        "anthropic" => Some(SECRET_A.to_owned()),
-        "github" => Some(SECRET_B.to_owned()),
-        "registry.ghcr.io" | "capsule-key.me" => Some(HOSTS_OWN.to_owned()),
-        _ => None, // "unstored" has no secret
-    };
     CredProxy::for_kit(&kit, grants, secret).unwrap()
 }
 
@@ -193,5 +200,63 @@ fn a_kit_cannot_ask_for_the_hosts_own_logins_or_signing_keys() {
         let text = serde_json::json!({ "grants": [{ "service": service, "domains": ["api.anthropic.com"] }] }).to_string();
         std::fs::write(Grants::path_for(&dir), text).unwrap();
         assert!(proxy_for(&kit, Grants::load(&dir)).is_none(), "{service} was handed to a box");
+    }
+}
+
+/// A request inside a request: `head` announces a body in some odd way, and the body looks like a request of its own.
+/// If the proxy misses the body, it adds the key to it, and a service that stores bodies gives the key to the box.
+#[test]
+fn a_key_is_never_written_into_a_body_the_server_might_see() {
+    let p = proxy();
+    let inner = "GET / HTTP/1.1\r\nHost: api.github.com\r\n\r\n";
+    let n = inner.len();
+    let refused = [
+        format!("X-A: b\nContent-Length: {n}\r\n"),
+        format!("X-A: b\rContent-Length: {n}\r\n"),
+        format!("Content-Length: {n}, {n}\r\n"),
+        format!("Content-Length: {n}\r\nContent-Length: 0\r\n"),
+        format!("Content-Length: +{n}\r\n"),
+        format!("Content-Length: 0x{n:x}\r\n"),
+        "Content-Length:\r\n".to_owned(),
+        format!("Content-Length : {n}\r\n"),
+        format!("X-A: b\r\n Content-Length: {n}\r\n"),
+        format!("Content-Length: {n}\r\nTransfer-Encoding: chunked\r\n"),
+        "Transfer-Encoding: xchunked\r\n".to_owned(),
+        "Transfer-Encoding: chunked, identity\r\n".to_owned(),
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n".to_owned(),
+        "Transfer-Encoding:\x0bchunked\r\n".to_owned(),
+        "Host: other.test\r\n".to_owned(),
+        "no colon\r\n".to_owned(),
+    ];
+    for fields in &refused {
+        let request = format!("POST /gists HTTP/1.1\r\nHost: api.github.com\r\n{fields}\r\n{inner}");
+        let (sent, why) = p.rewritten("api.github.com", request.as_bytes()).unwrap();
+        assert!(why.is_some() && sent.is_empty(), "{fields:?} was sent on:\n{}", String::from_utf8_lossy(&sent));
+    }
+    // Chunk sizes a server may read differently: whatever is sent before the refusal, the inner request gets no key
+    for body in [format!("+5\r\nhello\r\n0\r\n\r\n{inner}"), format!("0;\nx\r\n\r\n{inner}"), format!("5\r\nhelloXX0\r\n\r\n{inner}"), format!("\r\n\r\n{inner}"), format!("0\r\nX: \n\r\n\r\n{inner}")] {
+        let request = format!("POST /gists HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+        let (sent, why) = p.rewritten("api.github.com", request.as_bytes()).unwrap();
+        let sent = String::from_utf8_lossy(&sent).into_owned();
+        assert!(why.is_some() && sent.matches(SECRET_B).count() == 1, "{body:?}:\n{sent}");
+    }
+    // Control: said plainly, the body is a body and the request after it is a request
+    let request = format!("POST /gists HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: {n}\r\n\r\n{inner}{inner}");
+    let (sent, why) = p.rewritten("api.github.com", request.as_bytes()).unwrap();
+    let sent = String::from_utf8_lossy(&sent).into_owned();
+    assert!(why.is_none() && sent.contains(&format!("\r\n\r\n{inner}GET / HTTP/1.1")) && sent.matches(SECRET_B).count() == 2, "{sent}");
+}
+
+#[test]
+fn a_request_for_another_site_on_the_connection_gets_no_key() {
+    let p = proxy();
+    for request in [
+        "GET https://tenant.other.test/ HTTP/1.1\r\nHost: api.github.com\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: tenant.other.test\r\n\r\n",
+        "CONNECT tenant.other.test:443 HTTP/1.1\r\nHost: api.github.com\r\n\r\n",
+        "GET / HTTP/1.1\r\n\r\n",
+    ] {
+        let (sent, _) = p.rewritten("api.github.com", request.as_bytes()).unwrap();
+        assert!(!String::from_utf8_lossy(&sent).contains(SECRET_B), "{request:?}");
     }
 }
