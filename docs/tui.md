@@ -70,11 +70,11 @@ The Windows folders shared into the box, and whether each is read-write or read-
 
 ### Keys
 
-The services the box's kit can use an API key for, whether you have stored one (`elpis-run secret set SERVICE`), whether this box may use it, and the only hosts it is sent to. This tab opens after you make a box that could use a key you have stored. See [Credentials](credentials.md#which-boxes-may-use-a-key).
+The services the box's kit can use an API key or a subscription sign-in for, which of them you have, whether this box may use it, and the only hosts it is sent to. Store a key with `elpis-run secret set SERVICE`; sign in inside the box after allowing it. This tab opens after you make a box that could use one. See [Credentials](credentials.md#which-boxes-may-use-a-key).
 
 | Key | What it does |
 |---|---|
-| `space` | Let the box use the selected key (applies the next time it starts), or take it away (applies at its next request) |
+| `space` | Let the box use the selected key or sign-in (applies the next time it starts), or take it away (applies at its next request) |
 
 ### Ports
 

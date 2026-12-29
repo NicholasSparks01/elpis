@@ -743,14 +743,14 @@ impl App {
                     self.refresh_boxes(Some(&name));
                     self.refresh_store();
                     self.focus = Focus::Boxes;
-                    // A kit box starts without your stored keys; say so where they're given
-                    let keys: Vec<String> = self.current().map(|b| credgrants::offers(&b.work.path)).unwrap_or_default().into_iter().filter(|o| o.stored).map(|o| o.service).collect();
+                    // A kit box starts without your keys and sign-ins; say so where they're given
+                    let keys: Vec<String> = self.current().map(|b| credgrants::offers(&b.work.path)).unwrap_or_default().into_iter().filter(|o| o.held() || o.can_sign_in).map(|o| format!("{} {}", o.service, o.holding())).collect();
                     if keys.is_empty() {
                         self.say(format!("created {name}: press s to start it, then o for the agent"), GOOD);
                     } else {
                         self.set_tab(Tab::Keys);
                         self.focus = Focus::Main;
-                        self.say(format!("created {name}: press space to let it use your stored {} key, then s to start it", keys.join(", ")), GOOD);
+                        self.say(format!("created {name}: press space to let it use your {}, then s to start it", keys.join(", ")), GOOD);
                     }
                 }
                 AppEvent::Created(Err(e)) => {
@@ -998,12 +998,12 @@ impl App {
         let service = &offer.service;
         if offer.standing == KeyStanding::Granted {
             match credgrants::Grants::load(&path).revoke(service) {
-                Ok(_) => self.say(format!("the box may no longer use your {service} key, from its next request"), WARN),
+                Ok(_) => self.say(format!("the box may no longer use {service}, from its next request"), WARN),
                 Err(e) => self.say(format!("{e:#}"), BAD),
             }
         } else {
             match credgrants::grant(&path, service) {
-                Ok(hosts) => self.say(format!("the box may use your {service} key on {} — applies on next start", hosts.join(", ")), GOOD),
+                Ok(hosts) => self.say(format!("the box may use your {service} {} on {} — applies on next start", offer.holding(), hosts.join(", ")), GOOD),
                 Err(e) => self.say(format!("{e:#}"), BAD),
             }
         }
@@ -1729,14 +1729,14 @@ impl App {
 
     fn draw_keys(&mut self, f: &mut Frame, area: Rect, border: Style) {
         let Some(path) = self.current().map(|b| b.work.path.clone()) else { return };
-        let title = Line::from(vec![" Keys ".into(), " stored API keys this box may use · space changes ".fg(DIM)]);
+        let title = Line::from(vec![" Keys ".into(), " keys and sign-ins this box may use · space changes ".fg(DIM)]);
         let fault = credgrants::Grants::load(&path).fault();
         let offers = credgrants::offers(&path);
         if fault.is_some() || offers.is_empty() {
             self.rows = 0;
             let text = match fault {
                 Some(why) => Line::from(format!("{} can't be used ({why}). The box gets no keys until it is fixed or deleted.", credgrants::Grants::path_for(&path).display())).fg(BAD),
-                None => Line::from("This box has no use for stored keys: only boxes made from a kit that lists some do.").fg(DIM),
+                None => Line::from("This box has no use for keys or sign-ins: only boxes made from a kit that lists some do.").fg(DIM),
             };
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Self::table_block(title, border)), area);
             return;
@@ -1749,16 +1749,21 @@ impl App {
                     KeyStanding::Partly(new) => Cell::from(format!("not yet on {}", new.join(", "))).fg(WARN),
                     KeyStanding::Declined | KeyStanding::Undecided => Cell::from("may not").fg(DIM),
                 };
-                let stored = if o.stored { Cell::from("stored") } else { Cell::from("none stored").fg(DIM) };
+                let stored = match (o.stored, o.signed_in) {
+                    (true, _) => Cell::from("key stored"),
+                    (false, true) => Cell::from("signed in"),
+                    (false, false) if o.can_sign_in => Cell::from("not signed in").fg(DIM),
+                    (false, false) => Cell::from("none stored").fg(DIM),
+                };
                 Row::new(vec![Cell::from(o.service.clone()).bold(), stored, may, Cell::from(o.sent_to().join(", ")).fg(DIM)])
             })
             .collect();
         self.render_table(
             f,
             area,
-            vec!["Service", "Key", "This box", "Sent only to"],
+            vec!["Service", "You have", "This box", "Sent only to"],
             rows,
-            vec![Constraint::Length(16), Constraint::Length(12), Constraint::Min(16), Constraint::Min(24)],
+            vec![Constraint::Length(16), Constraint::Length(14), Constraint::Fill(1), Constraint::Fill(2)],
             Self::table_block(title, border),
         );
     }
@@ -2272,14 +2277,14 @@ mod tests {
         std::fs::write(work.join("rootfs.json"), "[]").unwrap();
         BoxFile { source: "kit keykit".into(), kit: Some("keykit".into()), ..Default::default() }.save(&work).unwrap();
         std::fs::create_dir_all(home().join("kits")).unwrap();
-        let kit = "name: keykit\ncredentials:\n- service: example\n  apiKey:\n    name: K\n    inject:\n    - domain: api.example.com\n      header: x\n";
+        let kit = "name: keykit\ncredentials:\n- service: example\n  apiKey:\n    name: K\n    inject:\n    - domain: api.example.com\n      header: x\n  oauth:\n    tokenEndpoint: {host: auth.example.com, path: /token}\n    sentinels: {accessToken: A, refreshToken: R}\n";
         std::fs::write(home().join("kits").join("keykit.yaml"), kit).unwrap();
         app.refresh_boxes(Some("keybox"));
         press(&mut app, KeyCode::Char('5'));
         assert!(app.tab == Tab::Keys);
         app.focus = Focus::Main;
         let screen = render(&mut app, 120, 30);
-        assert!(screen.contains("may not") && screen.contains("api.example.com"), "{screen}");
+        assert!(screen.contains("may not") && screen.contains("api.example.com, auth.exa") && screen.contains("not signed in"), "{screen}");
         press(&mut app, KeyCode::Char(' '));
         assert!(credgrants::Grants::load(&work).allows("example", "api.example.com"));
         assert!(render(&mut app, 120, 30).contains("may use it"));

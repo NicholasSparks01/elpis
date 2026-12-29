@@ -1,6 +1,7 @@
 use elpis::credgrants::Grants;
 use elpis::credproxy::{CredProxy, guest_env, guest_setup_script};
 use elpis::kits::Kit;
+use elpis::oauth::FileStore;
 use elpis_security_tests::temp_dir;
 use std::sync::Arc;
 
@@ -47,27 +48,25 @@ fn proxy() -> Arc<CredProxy> {
     proxy_for(KIT, grants).expect("a proxy for the stored services")
 }
 
-fn secret(service: &str) -> Option<String> {
-    match service {
-        "anthropic" => Some(SECRET_A.to_owned()),
-        "github" => Some(SECRET_B.to_owned()),
-        "registry.ghcr.io" | "capsule-key.me" => Some(HOSTS_OWN.to_owned()),
-        _ => None, // "unstored" has no secret
-    }
-}
-
-fn proxy_for(kit: &str, grants: Arc<Grants>) -> Option<Arc<CredProxy>> {
+/// Points this test binary's data folder away from the real one.
+pub fn own_home() {
     static HOME: std::sync::Once = std::sync::Once::new();
     HOME.call_once(|| {
         // SAFETY: set once, before any test thread reads it, in a test binary that never changes it again
         unsafe { std::env::set_var("ELPIS_HOME", temp_dir("home")) };
-        // Makes the CA, so that tests running together don't read each other's half-written one
-        let grants = Grants::load(&temp_dir("ca"));
-        grants.grant(GRANTED[0].0, &[GRANTED[0].1.to_owned()]).unwrap();
-        CredProxy::for_kit(&serde_yaml::from_str(KIT).unwrap(), grants, secret).unwrap().expect("a proxy, and with it the CA");
     });
+}
+
+fn proxy_for(kit: &str, grants: Arc<Grants>) -> Option<Arc<CredProxy>> {
+    own_home();
     let kit: Kit = serde_yaml::from_str(kit).unwrap();
-    CredProxy::for_kit(&kit, grants, secret).unwrap()
+    let secret = |service: &str| match service {
+        "anthropic" => Some(SECRET_A.to_owned()),
+        "github" => Some(SECRET_B.to_owned()),
+        "registry.ghcr.io" | "capsule-key.me" => Some(HOSTS_OWN.to_owned()),
+        _ => None, // "unstored" has no secret
+    };
+    CredProxy::for_kit(&kit, grants, secret, Arc::new(FileStore::in_data_folder())).unwrap()
 }
 
 #[test]

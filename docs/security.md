@@ -8,7 +8,7 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 
 **Trusted:** the Windows host and your account, the Elpis binaries, the guest kernel and rootfs you built, libkrun, WHP, and the images and kits you chose to run (their content is untrusted at runtime but you chose the supply).
 
-**Goal:** hostile code in a box can't read or change host files beyond what you shared, can't reach network destinations the policy forbids, and can't obtain the API keys the proxy holds.
+**Goal:** hostile code in a box can't read or change host files beyond what you shared, can't reach network destinations the policy forbids, and can't obtain the API keys and sign-in tokens the proxy holds.
 
 ## Boundaries
 
@@ -18,7 +18,7 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 | **VMM process** | libkrun runs inside `elpis-shim.exe`, a normal user-mode process with your account's rights. Its device emulation (virtio-blk, -fs, -net, -vsock) is the main attack surface reachable from the guest. |
 | **Files** | The box sees only its own disks and the folders you share. Shares are read-write unless you mark them read-only (TUI filesystem rules). Shares give the box whatever access your account has to that folder. |
 | **Network** | The box has no raw network access; the host stack makes each connection for it after a policy check ([Networking](networking.md)). |
-| **Credentials** | Keys stay in Credential Manager and are added outside the box, only for boxes you granted them to ([Credentials](credentials.md)). |
+| **Credentials** | Keys stay in Credential Manager and sign-in tokens in an encrypted file. Both are added outside the box, only for boxes you granted them to ([Credentials](credentials.md)). |
 | **Container in the VM** | crun runs the agent as a container inside the VM, a second, weaker layer. Docker inside the box is fully inside the VM. |
 
 ## Things to know
@@ -28,9 +28,10 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 - **Host services are opt-in.** Services on Windows `127.0.0.1` are reachable only through a rule that names the host (`host.docker.internal[:PORT]`); allow single ports.
 - **Shared folders are the agent's to change.** A read-write workspace means the agent can modify or delete anything in it, including `.git` hooks and scripts that you later run on the host. Review changes before running them outside the box, or share read-only.
 - **Granted keys are usable from the box.** A box starts with none and gets each by your [grant](credentials.md#which-boxes-may-use-a-key), for the hosts its kit listed then. The box can't read a key, but it can make authenticated requests to those hosts with it, and nothing narrows what those requests may do (a key's scope is whatever the key itself allows; use a key with the least privilege you can). The proxy adds a key only when the box's TLS server name and the request's `Host` header are the credential's domain. Versions before grants gave a stored key to every box whose kit asked for its service, and would have given a kit a registry login or Capsule signing key it named as one.
+- **So are granted sign-ins.** The tokens of a [subscription sign-in](credentials.md#subscription-sign-ins) made in a box that is allowed the service stay on Windows, but the box can use the account within what the sign-in allows, which with some providers may include creating an API key. One sign-in serves every box allowed the service. A sign-in made in any other box is stored in that box, like anything else the agent writes.
 - **The proxy CA key is on disk.** `%USERPROFILE%\elpis\proxy\ca.key.pem` is trusted by every box for intercepted domains. Protect it like any credential.
 - **Published ports** listen on loopback by default. Binding to `0.0.0.0` exposes the box's service to your network.
-- **Templates and box folders hold whatever the box held**, including tokens from signing in inside an agent.
+- **Templates and box folders hold whatever the box held**, including tokens from signing in inside an agent, unless Elpis keeps that sign-in.
 - **Shared-folder file names are restricted.** The shim refuses names containing `:`, `\` or control characters, or carrying a drive or path prefix, so a box can't step outside a share or into NTFS alternate data streams. Shims built before libkrun patch 0006 did not: a box could pass a host path such as `C:` or `\\?\C:\...` as a single file name and reach files outside the share. Rebuild if you run an older shim.
 - **Elpis's own processes run as you.** They are not sandboxed; a vulnerability in the shim's device emulation or in the engine's handling of guest data (network frames, ttrpc messages, stream data) would run code with your rights. Keep the build current.
 - **Images and kits from registries** are pulled over TLS and verified by digest, but their content is only as trustworthy as their publisher.

@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod log;
 pub mod mkfs;
 pub mod netstack;
+pub mod oauth;
 pub mod pb;
 pub mod policy;
 pub mod registry;

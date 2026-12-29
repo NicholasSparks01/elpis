@@ -134,19 +134,20 @@ Lists the hosts a running box is waiting on when its policy default is `ask`. An
 elpis-run.exe events BOX [-n COUNT] [-f] [--json]
 ```
 
-Shows what has happened to a box: it was created, it changed state, the VM and agent started, connections were allowed, blocked or held for approval, a stored credential was added to a request, the container exited. It reads the file the box's owner writes, so it works from any process, running or not. `-n` is how many of the latest events to show (default 20), `-f` keeps printing new ones, and `--json` prints one JSON object per line. The events and their fields are described in [Events](architecture.md#events).
+Shows what has happened to a box: it was created, it changed state, the VM and agent started, connections were allowed, blocked or held for approval, a stored key or sign-in was added to a request, the container exited. It reads the file the box's owner writes, so it works from any process, running or not. `-n` is how many of the latest events to show (default 20), `-f` keeps printing new ones, and `--json` prints one JSON object per line. The events and their fields are described in [Events](architecture.md#events).
 
 ## Secrets
 
-Keys for the credential proxy and for registries are kept in Windows Credential Manager. See [Credentials](credentials.md).
+Keys for the credential proxy and for registries are kept in Windows Credential Manager; subscription sign-ins made in boxes in an encrypted file. See [Credentials](credentials.md).
 
 | Command | What it does |
 |---|---|
 | `secret set SERVICE [--value V]` | Store the secret for a service (`anthropic`, `openai`, `github`, …). Reads stdin, or prompts without echo; `--value` is visible in shell history |
-| `secret ls [BOX]` | List the services that have a secret; with a box, the keys its kit can use and whether the box may |
-| `secret grant BOX SERVICE…` | Let a box use the stored key for each service, on the hosts its kit lists. Applies when the box next starts |
+| `secret ls [BOX]` | List the services that have a secret, and the sign-ins kept; with a box, the keys and sign-ins its kit can use and whether the box may |
+| `secret grant BOX SERVICE…` | Let a box use the stored key or sign-in for each service, on the hosts its kit lists. Applies when the box next starts |
 | `secret revoke BOX SERVICE…` | Stop a box using it. Applies at its next request, even while it runs |
 | `secret rm SERVICE` | Remove a service's secret |
+| `secret logout SERVICE` | Forget a [subscription sign-in](credentials.md#subscription-sign-ins). Boxes stop using it at their next request; it isn't ended at the provider |
 
 ## Capsules
 

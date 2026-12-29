@@ -40,10 +40,10 @@ Set these in the environment of the program you run (`elpis-run`, `elpis-tui`, `
 | `templates\` | Saved templates |
 | `capsules\NAMESPACE\NAME\VERSION\` | Built Capsules: `capsule.yaml` as written, `payload.tar.gz`, `build.json` with the digests and git provenance, and `signatures\KEYID.json` |
 | `capsules\.layers\` | Payloads converted to erofs layers by `capsule run`, shared by boxes from the same build |
-| `proxy\` | The credential proxy's CA (`ca.pem`, `ca.key.pem`) |
+| `proxy\` | The credential proxy's CA (`ca.pem`, `ca.key.pem`), and `sign-ins\`: the tokens of [subscription sign-ins](credentials.md#subscription-sign-ins), encrypted for your Windows account |
 | `capsule-trust.json` | Your Capsule signing policy: trusted public keys with their namespaces, and whether `capsule run` requires a signature. A file that can't be read, or lacks `requireSigned` or `keys`, is an error rather than a reset policy, so fix or delete it |
 
-Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at the new place.
+Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at the new place. On another computer or Windows account the sign-ins can't be decrypted, so sign in again there.
 
 ## A box folder
 
@@ -54,7 +54,7 @@ Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at t
 | `rwlayer.img` | The writable layer: sparse ext4 with a journal |
 | `box.json` | Where the box came from (kit, image, template), the agent command, workspace, Docker, ports, auto-stop, kit setup steps |
 | `network-policy.json` | Egress policy (created on first use) |
-| `credential-grants.json` | Which stored keys the box may use, and on which hosts ([Credentials](credentials.md#which-boxes-may-use-a-key)). No file means none; one that can't be read means none until it's fixed or deleted |
+| `credential-grants.json` | Which stored keys and sign-ins the box may use, and on which hosts ([Credentials](credentials.md#which-boxes-may-use-a-key)). No file means none; one that can't be read means none until it's fixed or deleted |
 | `capsule.lock` | Boxes made by `capsule run`: the Capsule and digest, what it requested, and what was granted |
 | `docker.img` | Docker's disk at `/var/lib/docker`, for boxes with Docker |
 | `vol-N.img` | Sized volumes a kit asks for |

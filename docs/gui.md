@@ -61,7 +61,7 @@ An unanswered request is dropped after two minutes.
 
 ### Keys
 
-**Keys** lists the services the box's kit can use an API key for, whether you have stored one (`elpis-run secret set SERVICE`), whether this box may use it, and the only hosts it is sent to. **Let it use this key** applies the next time the box starts; **Take away** applies at the box's next request, even while it runs. After you make a box from an agent or a template, a dialog asks about each stored key it could use; closing it leaves the box without the key. See [Credentials](credentials.md#which-boxes-may-use-a-key).
+**Keys** lists the services the box's kit can use an API key or a subscription sign-in for, which of them you have, whether this box may use it, and the only hosts it is sent to. Store a key with `elpis-run secret set SERVICE`; sign in inside the box after allowing it. **Let it use this** applies the next time the box starts; **Take away** applies at the box's next request, even while it runs. After you make a box from an agent or a template, a dialog asks about each key it could use, and whether to keep its sign-in on Windows; closing it leaves the box without. See [Credentials](credentials.md#which-boxes-may-use-a-key).
 
 ### Making and removing boxes
 

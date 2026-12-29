@@ -327,38 +327,39 @@ async function fillFiles(id, list) {
 
 function buildKeys() {
   return [h('div', { class: 'formline' },
-    h('span', { class: 'note', text: 'API keys stored on Windows that this box may use. The box never sees a key, but anything in it can make requests with it to the hosts listed.' }),
+    h('span', { class: 'note', text: 'API keys and sign-ins kept on Windows that this box may use. The box never sees them, but anything in it can make requests with them to the hosts listed.' }),
     helpBtn(() => helpTopic('credentials#which-boxes-may-use-a-key'), 'Help with keys'))];
 }
 
 async function fillKeys(id, list) {
   const keys = await invoke('keys_list', { id });
   if (id !== current) return;
-  if (!keys.length) { setList(list, [emptyState('No use for keys', h('div', { text: 'Only boxes made from a kit that lists some can use stored keys.' }))], '[]'); return; }
+  if (!keys.length) { setList(list, [emptyState('No use for keys', h('div', { text: 'Only boxes made from a kit that lists some can use stored keys and sign-ins.' }))], '[]'); return; }
   const may = (k) => k.standing === 'granted' ? h('b', { class: 'allow', text: 'may use it' })
     : k.standing === 'partly' ? h('span', { class: 'ask', text: 'not yet on ' + k.notOn.join(', ') })
     : h('span', { class: 'dimtext', text: 'may not' });
   const set = (k, allow) => act(invoke('key_set', { id, service: k.service, allow }), refreshPane);
-  setList(list, [table([th('Service'), th('Key'), th('This box'), th('Sent only to'), th('')], keys.map((k) => h('tr', null,
+  setList(list, [table([th('Service'), th('You have'), th('This box'), th('Sent only to'), th('')], keys.map((k) => h('tr', null,
     h('td', null, h('b', { text: k.service })),
-    h('td', { class: k.stored ? '' : 'dimtext', text: k.stored ? 'stored' : 'none stored', title: k.stored ? '' : 'Store one with: elpis-run secret set ' + k.service }),
+    h('td', { class: k.stored || k.signedIn ? '' : 'dimtext', text: [k.stored && 'key stored', k.signedIn && 'signed in'].filter(Boolean).join(', ') || (k.canSignIn ? 'not signed in' : 'no key stored'),
+      title: k.stored || k.signedIn ? '' : (k.canSignIn ? 'Let the box use it, then sign in inside the box. ' : '') + 'Store a key with: elpis-run secret set ' + k.service }),
     h('td', null, may(k)),
     h('td', { class: 'dimtext', text: k.hosts.join(', ') }),
     h('td', { class: 'act' },
-      k.standing !== 'granted' && h('button', { class: 'small', text: k.standing === 'partly' ? 'Allow there too' : 'Let it use this key', onclick: () => set(k, true) }),
+      k.standing !== 'granted' && h('button', { class: 'small', text: k.standing === 'partly' ? 'Allow there too' : 'Let it use this', onclick: () => set(k, true) }),
       (k.standing === 'granted' || k.standing === 'partly') && h('button', { class: 'small danger', text: 'Take away', onclick: () => set(k, false) })))))], JSON.stringify(keys));
 }
 
-/** After making a box: ask about each stored key its kit has a use for. Closing the question decides nothing (which is no). */
+/** After making a box: ask about each key or sign-in its kit has a use for. Closing the question decides nothing (which is no). */
 async function askAboutKeys(id) {
   let keys;
   try { keys = await invoke('keys_list', { id }); } catch { return; }
-  for (const k of keys.filter((k) => k.stored && k.standing === 'undecided')) {
-    await new Promise((resolve) => dialog(`Use your ${k.service} key?`, h('div', null,
-      h('div', null, h('b', { text: id }), ' can use your stored ', h('b', { text: k.service }), ' key.'),
-      h('div', { class: 'note', style: 'margin-top:6px', text: `The box never sees it, but anything in the box can make requests with it to ${k.hosts.join(', ')}. You can change this on the box's Keys tab.` })), [
+  for (const k of keys.filter((k) => k.question)) {
+    await new Promise((resolve) => dialog(k.stored || k.signedIn ? `Use your ${k.service} ${k.what}?` : `Keep your ${k.service} sign-in on this computer?`, h('div', null,
+      h('div', { text: k.question }),
+      h('div', { class: 'note', style: 'margin-top:6px', text: 'You can change this on the box\'s Keys tab.' })), [
       { label: 'Don\'t allow', onClick: async () => { await invoke('key_set', { id, service: k.service, allow: false }); } },
-      { label: 'Let it use the key', primary: true, onClick: async () => { toast(await invoke('key_set', { id, service: k.service, allow: true }), 'ok'); } },
+      { label: 'Allow', primary: true, onClick: async () => { toast(await invoke('key_set', { id, service: k.service, allow: true }), 'ok'); } },
     ], { onClose: resolve }));
   }
 }

@@ -591,15 +591,16 @@ fn open_flow(
     let done = Arc::new(AtomicBool::new(blocked));
     if !blocked {
         let (wdone, wlog, whost, wqueued) = (done.clone(), log.clone(), host.clone(), queued.clone());
-        // HTTPS to an address the box looked up under a name the kit injects a credential for: the proxy takes the
-        // flow, and refuses it if the box then asks for a different name (the address may be shared)
+        // HTTPS to an address the box looked up under names we add a credential for: the proxy takes the flow, and
+        // goes by which of them the box then asks for (the address may be shared)
         let intercept = proxy
             .filter(|_| dst.port() == 443 && !crate::policy::is_private(dst.ip()))
-            .and_then(|p| names.iter().find(|name| p.rule_for(name).is_some()).cloned().map(|name| (p.clone(), name)));
+            .map(|p| (p.clone(), names.iter().filter(|name| p.intercepts(name)).cloned().collect::<Vec<_>>()))
+            .filter(|(_, names)| !names.is_empty());
         match intercept {
-            Some((p, name)) => {
+            Some((p, names)) => {
                 log.line("proxy", Color::Cyan, &format!("TCP {host} through the credential proxy"));
-                std::thread::spawn(move || p.intercept(real, name, to_real_rx, from_real_tx, wdone, wqueued, wlog));
+                std::thread::spawn(move || p.intercept(real, names, to_real_rx, from_real_tx, wdone, wqueued, wlog));
             }
             None => {
                 std::thread::spawn(move || worker(real, to_real_rx, from_real_tx, wdone, wqueued, whost, wlog));
@@ -647,8 +648,8 @@ fn dial_guest(
     let (from_real_tx, from_real_rx) = channel::<Vec<u8>>();
     let queued = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicBool::new(false));
-    let (wdone, wlog, whost, wqueued) = (done.clone(), log.clone(), conn.label.clone(), queued.clone());
-    std::thread::spawn(move || bridge(conn.stream, to_real_rx, from_real_tx, wdone, wqueued, whost, wlog));
+    let (wdone, wqueued) = (done.clone(), queued.clone());
+    std::thread::spawn(move || bridge(conn.stream, to_real_rx, from_real_tx, wdone, wqueued));
     flows.insert(
         (GATEWAY_V4, local_port, GUEST_V4, conn.guest_port),
         Flow {
@@ -760,11 +761,11 @@ fn worker(dst: SocketAddr, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u
             return;
         }
     };
-    bridge(stream, from_guest, to_guest, done, queued, host, log);
+    bridge(stream, from_guest, to_guest, done, queued);
 }
 
 /// Pump bytes between a real Windows TCP stream and a flow's channels until either side closes.
-fn bridge(stream: TcpStream, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, queued: Arc<AtomicUsize>, _host: String, _log: Log) {
+pub(crate) fn bridge(stream: TcpStream, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, queued: Arc<AtomicUsize>) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let mut stream = stream;
     let mut buf = [0u8; 32 * 1024];

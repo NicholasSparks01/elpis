@@ -6,8 +6,8 @@
 //! write, and commands to run once (`setup.install`) or on every boot (`setup.startup`). `kind: sandbox`
 //! kits are agents; `kind: mixin` kits add tools to one (`--with neovim`).
 //!
-//! Not carried over: sbx's credential injection (its proxy adds API keys to matching HTTPS requests; here
-//! the agent signs in or reads keys from the environment itself) and MCP gateways.
+//! What a kit's `credentials` ask for is handled by [`crate::credproxy`] and [`crate::oauth`]. Not carried over: MCP
+//! gateways.
 
 use crate::boxfile::{SetupCommand, SetupFile};
 use crate::registry::{Reference, Registry};
@@ -126,6 +126,41 @@ pub struct FileSpec {
 pub struct CredentialSpec {
     pub service: String,
     pub api_key: Option<ApiKeySpec>,
+    /// Subscription sign-in, handled by the proxy (see [`crate::oauth`])
+    pub oauth: Option<OAuthSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OAuthSpec {
+    pub token_endpoint: TokenEndpointSpec,
+    /// Hosts the access token is sent to (as a bearer), beyond the API key's inject domains
+    pub resource_hosts: Vec<String>,
+    pub sentinels: SentinelsSpec,
+    pub credential_file: Option<CredentialFileSpec>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenEndpointSpec {
+    pub host: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SentinelsSpec {
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+/// The agent's own credential file, rendered with the sentinels: from a Go-template string or a structure.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CredentialFileSpec {
+    pub path: String,
+    pub template: String,
+    pub structure: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

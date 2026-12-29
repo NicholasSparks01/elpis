@@ -29,7 +29,7 @@ cargo clippy --release --locked
 | `crates/elpis/src/lifecycle.rs`, `eventbus.rs` | Box state model (`state\lifecycle.json`, recovery of interrupted runs) and structured events (`state\events.jsonl`, `elpis-run events`) |
 | `crates/elpis/src/netstack.rs` | smoltcp gateway: NAT, DNS, published ports, ask-mode holds, per-host stats |
 | `crates/elpis/src/policy.rs` | Egress policy; host (172.17.0.0) access is opt-in |
-| `crates/elpis/src/credproxy.rs`, `credgrants.rs`, `secrets.rs` | TLS-intercepting API-key proxy; which boxes may use which stored key (`credential-grants.json`); Windows Credential Manager (`elpis/SERVICE`) |
+| `crates/elpis/src/credproxy.rs`, `oauth.rs`, `credgrants.rs`, `secrets.rs` | TLS-intercepting proxy for API keys and subscription sign-ins; sign-in tokens (kept under `proxy\sign-ins`, swapped for placeholders); which boxes may use which (`credential-grants.json`); Windows Credential Manager (`elpis/SERVICE`) |
 | `crates/elpis/src/workdir.rs`, `boxfile.rs`, `kits.rs`, `registry.rs`, `mkfs.rs` | Boxes, templates, kit setup, image pulls, erofs/ext4 creation |
 | `crates/elpis/src/ttrpc.rs`, `pb.rs`, `events.rs`, `exec.rs`, `stdio.rs` | ttrpc client, protobuf, event socket, exec/TTY, stdio pipes |
 | `crates/elpis/src/capsule*.rs`, `b64.rs` | Capsules: manifest and validation (`capsule.rs`), local store, fork (`capsulestore.rs`), Ed25519 signing, trust and `verify` (`capsulesign.rs`), push/pull/search over OCI (`capsuleremote.rs`), making a box from one (`capsulerun.rs`); design in `docs/capsule-manifest.md` |
@@ -49,7 +49,7 @@ cargo clippy --release --locked
 - **Names.** "nerdbox" means upstream containerd/nerdbox only: `io.containerd.nerdbox.*` annotations, `nerdbox.services.*`, `containerd-shim-nerdbox-v1`, sbx's `nerdbox-kernel`/`nerdbox-rootfs` files. Everything of ours is `elpis` / `ELPIS_*`.
 - **Attribution.** Code ported from containerd/nerdbox or libkrun says so in a comment and is covered in `NOTICE`.
 - **libkrun changes** are new or updated patches in `patches/libkrun/` with a description of the problem; keep them small and upstreamable.
-- **Security-sensitive areas:** `netstack.rs`, `policy.rs`, `credproxy.rs`, `credgrants.rs`, `secrets.rs`, the shim's device setup, the libkrun patches. Prefer secure defaults, add tests, and update `docs/security.md` when behaviour changes.
+- **Security-sensitive areas:** `netstack.rs`, `policy.rs`, `credproxy.rs`, `oauth.rs`, `credgrants.rs`, `secrets.rs`, the shim's device setup, the libkrun patches. Prefer secure defaults, add tests, and update `docs/security.md` when behaviour changes.
 - **Docs move with code.** A changed command, option, default, file or env var updates `README.md` / `docs/` in the same change.
 - **The docs are the in-app Help.** `docs/*.md` are embedded in the GUI's Help window (`crates/elpis-gui/src/help.rs`, `ui/help.js`). A new doc must be added to `PAGES` there (a test fails until it is), every link between docs must resolve to a real heading (tested), a new `elpis-run` command must appear in `docs/cli.md` (tested), and a new Help topic used by the GUI must exist (tested). Raw HTML in a doc is shown as text, so don't use it.
 - No personal data (names, e-mails, user paths, box names) in code, docs or tests. Use `C:\Users\me\...`, `mybox`.

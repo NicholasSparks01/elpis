@@ -220,17 +220,19 @@ enum SecretAction {
         #[arg(long)]
         value: Option<String>,
     },
-    /// List the services with a secret stored; with BOX, the keys its kit can use and whether it may
+    /// List the services with a secret stored or a sign-in kept; with BOX, those its kit can use and whether it may
     Ls { r#box: Option<String> },
     /// Remove a service's secret
     Rm { service: String },
-    /// Let a box use the stored key for each SERVICE, on the hosts its kit lists (applies when it next starts)
+    /// Forget a subscription sign-in made in a box (it isn't ended at the provider; do that on their site)
+    Logout { service: String },
+    /// Let a box use the stored key or sign-in for each SERVICE, on the hosts its kit lists (applies when it next starts)
     Grant {
         r#box: String,
         #[arg(required = true)]
         service: Vec<String>,
     },
-    /// Stop a box using the key for each SERVICE (applies at its next request, even while it runs)
+    /// Stop a box using the key or sign-in for each SERVICE (applies at its next request, even while it runs)
     Revoke {
         r#box: String,
         #[arg(required = true)]
@@ -996,12 +998,23 @@ fn secret(action: SecretAction) -> Result<i32> {
         SecretAction::Revoke { r#box, service } => {
             let grants = elpis::credgrants::Grants::load(&box_path(&r#box)?);
             for s in &service {
-                println!("{}", if grants.revoke(s)? { format!("{} may no longer use your {s} key", r#box) } else { format!("{} wasn't granted {s}", r#box) });
+                println!("{}", if grants.revoke(s)? { format!("{} may no longer use {s}", r#box) } else { format!("{} wasn't granted {s}", r#box) });
             }
         }
         SecretAction::Ls { r#box: None } => {
             for s in elpis::secrets::list() {
                 println!("{s}");
+            }
+            let sign_ins = elpis::oauth::FileStore::in_data_folder();
+            for s in sign_ins.list() {
+                println!("{s:<16} {}", sign_ins.describe(&s));
+            }
+        }
+        SecretAction::Logout { service } => {
+            if elpis::oauth::FileStore::in_data_folder().forget(&service)? {
+                println!("forgot the {service} sign-in; boxes stop using it at their next request");
+            } else {
+                println!("no {service} sign-in is kept");
             }
         }
         SecretAction::Rm { service } => {
@@ -1020,9 +1033,12 @@ fn grant_keys(work: &Path, services: &[String]) -> Result<()> {
     let name = work.file_name().unwrap_or_default().to_string_lossy();
     for s in services {
         let hosts = elpis::credgrants::grant(work, s)?;
-        println!("{name} may use your {s} key, sent only to {}", hosts.join(", "));
-        if elpis::secrets::get(s).is_none() {
-            println!("  no {s} key is stored yet: elpis-run secret set {s}");
+        let offer = elpis::credgrants::offers(work).into_iter().find(|o| o.service.eq_ignore_ascii_case(s));
+        println!("{name} may use your {s} {}, sent only to {}", offer.as_ref().map_or("key", |o| o.holding()), hosts.join(", "));
+        match offer {
+            Some(o) if !o.held() && o.can_sign_in => println!("  nothing is kept for {s} yet: sign in inside {name}, or store a key: elpis-run secret set {s}"),
+            Some(o) if !o.held() => println!("  no {s} key is stored yet: elpis-run secret set {s}"),
+            _ => {}
         }
     }
     if elpis::session::running(work).is_some() {
@@ -1048,7 +1064,14 @@ fn box_keys(name: &str) -> Result<()> {
             Standing::Partly(new) => format!("granted, sent only to {}; its kit now also wants {}", o.sent_to().join(", "), new.join(", ")),
             Standing::Declined | Standing::Undecided => format!("not granted (would be sent only to {})", o.sent_to().join(", ")),
         };
-        println!("  {:<16} {:<13} {may}", o.service, if o.stored { "key stored" } else { "no key stored" });
+        let held = match (o.stored, o.signed_in) {
+            (true, true) => "key stored, signed in",
+            (true, false) => "key stored",
+            (false, true) => "signed in",
+            (false, false) if o.can_sign_in => "no key or sign-in",
+            (false, false) => "no key stored",
+        };
+        println!("  {:<16} {held:<21} {may}", o.service);
     }
     Ok(())
 }
@@ -1056,14 +1079,14 @@ fn box_keys(name: &str) -> Result<()> {
 /// Before `run` opens a box: ask, once per service, whether it may use a stored key its kit has a use for.
 /// Nobody to ask (no console) leaves it undecided, which is no.
 fn ask_about_keys(work: &Path) -> Result<()> {
-    use elpis::credgrants::{Grants, Standing, grant, offers};
+    use elpis::credgrants::{Grants, grant, offers};
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || Grants::load(work).fault().is_some() {
         return Ok(());
     }
     let name = work.file_name().unwrap_or_default().to_string_lossy();
-    for o in offers(work).iter().filter(|o| o.stored && o.standing == Standing::Undecided) {
-        println!("{name} can use your stored {} key. The box never sees it, but anything in it can make requests with it to {}.", o.service, o.domains.join(", "));
+    for o in offers(work).iter().filter(|o| o.to_decide()) {
+        println!("{}", o.question(&name));
         if confirm(&format!("Let {name} use it?"))? {
             grant(work, &o.service)?;
         } else {

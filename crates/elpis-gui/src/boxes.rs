@@ -414,17 +414,24 @@ pub fn fs_toggle(id: String, target: String) -> Res<String> {
 #[serde(rename_all = "camelCase")]
 pub struct KeyDto {
     pub service: String,
-    /// Where the key is sent, or would be
+    /// Where the key or sign-in is sent, or would be
     pub hosts: Vec<String>,
     pub stored: bool,
+    pub signed_in: bool,
+    pub can_sign_in: bool,
+    /// What there is to use: "key", "sign-in", "key and sign-in" or "key or sign-in"
+    pub what: &'static str,
+    /// What to ask about it after making the box, if it's to be asked
+    pub question: Option<String>,
     /// "granted", "partly", "declined" or "undecided"
     pub standing: &'static str,
     /// Hosts the kit wants the key sent to that the grant doesn't cover
     pub not_on: Vec<String>,
 }
 
-fn key_dto(o: elpis::credgrants::Offer) -> KeyDto {
+fn key_dto(id: &str, o: elpis::credgrants::Offer) -> KeyDto {
     use elpis::credgrants::Standing;
+    let (what, question) = (o.holding(), o.to_decide().then(|| o.question(id)));
     let hosts = o.sent_to();
     let (standing, not_on) = match o.standing {
         Standing::Granted => ("granted", Vec::new()),
@@ -432,10 +439,10 @@ fn key_dto(o: elpis::credgrants::Offer) -> KeyDto {
         Standing::Declined => ("declined", Vec::new()),
         Standing::Undecided => ("undecided", Vec::new()),
     };
-    KeyDto { service: o.service, hosts, stored: o.stored, standing, not_on }
+    KeyDto { service: o.service, hosts, stored: o.stored, signed_in: o.signed_in, can_sign_in: o.can_sign_in, what, question, standing, not_on }
 }
 
-/// The stored keys this box's kit can use, and whether the box may.
+/// The keys and sign-ins this box's kit can use, and whether the box may.
 #[tauri::command]
 pub fn keys_list(id: String) -> Res<Vec<KeyDto>> {
     let work = work_of(&id)?;
@@ -443,19 +450,19 @@ pub fn keys_list(id: String) -> Res<Vec<KeyDto>> {
     if let Some(fault) = grants.fault() {
         return Err(format!("{} can't be used ({fault}). The box gets no keys until it is fixed or deleted.", elpis::credgrants::Grants::path_for(&work).display()));
     }
-    Ok(elpis::credgrants::offers(&work).into_iter().map(key_dto).collect())
+    Ok(elpis::credgrants::offers(&work).into_iter().map(|o| key_dto(&id, o)).collect())
 }
 
-/// Let a box use a stored key, or stop it.
+/// Let a box use a stored key or sign-in, or stop it.
 #[tauri::command]
 pub fn key_set(id: String, service: String, allow: bool) -> Res<String> {
     let work = work_of(&id)?;
     if allow {
         let hosts = elpis::credgrants::grant(&work, &service).map_err(err)?;
-        return Ok(format!("{id} may use your {service} key on {} — applies on next start", hosts.join(", ")));
+        return Ok(format!("{id} may use {service} on {} — applies on next start", hosts.join(", ")));
     }
     elpis::credgrants::Grants::load(&work).revoke(&service).map_err(err)?;
-    Ok(format!("{id} may not use your {service} key"))
+    Ok(format!("{id} may not use {service}"))
 }
 
 // ---------------------------------------------------------------- auto-stop
@@ -796,11 +803,12 @@ mod tests {
     #[test]
     fn a_key_says_where_it_may_not_go() {
         use elpis::credgrants::{Offer, Standing};
-        let offer = |standing| Offer { service: "anthropic".into(), domains: vec!["api.anthropic.com".into(), "new.test".into()], stored: true, standing };
-        let partly = key_dto(offer(Standing::Partly(vec!["new.test".into()])));
+        let offer = |standing| Offer { service: "anthropic".into(), domains: vec!["api.anthropic.com".into(), "new.test".into()], stored: true, can_sign_in: true, signed_in: false, standing };
+        let partly = key_dto("mybox", offer(Standing::Partly(vec!["new.test".into()])));
         assert_eq!((partly.standing, partly.not_on.as_slice()), ("partly", ["new.test".to_owned()].as_slice()));
         assert_eq!(partly.hosts, ["api.anthropic.com"]);
-        assert_eq!(key_dto(offer(Standing::Undecided)).standing, "undecided");
+        assert_eq!(key_dto("mybox", offer(Standing::Undecided)).standing, "undecided");
+        assert!(key_dto("mybox", offer(Standing::Undecided)).question.is_some_and(|q| q.contains("mybox")) && partly.question.is_none());
     }
 
     #[test]

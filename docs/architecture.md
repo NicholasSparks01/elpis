@@ -93,7 +93,7 @@ Besides the text log, each running box reports structured events: `elpis::eventb
 | `vm_started` | `boot_ms` | The VM booted and the container exists |
 | `agent_started` | | The container's init process is running |
 | `network_allowed`, `network_blocked`, `network_asked` | `destination` (`host`, `rule`) | The policy let a connection through, refused it, or is holding it for an answer |
-| `credential_used` | `service`, `host` | The credential proxy added a stored key to a connection (never the key) |
+| `credential_used` | `service`, `host` | The credential proxy added a stored key or sign-in to a connection (never the key or token itself) |
 | `box_exited` | `status` | The container's init process exited |
 
 Subscribers can't stall a box: one that falls behind loses events (and can see how many), and the file rotates at 4 MB to `events.jsonl.1`. Events name destinations, services and states; they never carry keys, request contents or file contents.

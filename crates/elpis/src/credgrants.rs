@@ -1,8 +1,9 @@
-//! Which stored keys a box may use, per box: `credential-grants.json` in its folder.
+//! Which stored keys and sign-ins a box may use, per box: `credential-grants.json` in its folder.
 //!
 //! A key being stored, and a box's kit asking for it, isn't enough: the credential proxy adds a key to a box's
 //! requests only if someone granted that box that service. A grant names the hosts the kit sent the key to when
-//! it was given, so a kit that later asks for the key on another host doesn't get it there.
+//! it was given, so a kit that later asks for the key on another host doesn't get it there. A subscription sign-in
+//! ([`crate::oauth`]) for the same service comes under the same grant, which then names its hosts too.
 //!
 //! Like the network policy this fails closed: no file means no grants, and one that can't be read means no keys
 //! at all ([`Grants::fault`] says why) and no changes until it's fixed. A running box re-reads the file, so taking
@@ -157,14 +158,18 @@ pub enum Standing {
     Undecided,
 }
 
-/// A service a box's kit can use a key for, and whether this box may.
+/// A service a box's kit can use a key or a sign-in for, and whether this box may.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {
     pub service: String,
-    /// The hosts the kit sends the key to
+    /// The hosts the kit sends the key or the sign-in's tokens to
     pub domains: Vec<String>,
     /// Whether a key for it is stored
     pub stored: bool,
+    /// Whether the kit's agent can sign in to it with a subscription, and have the sign-in kept here
+    pub can_sign_in: bool,
+    /// Whether a sign-in to it is kept
+    pub signed_in: bool,
     pub standing: Standing,
 }
 
@@ -174,6 +179,39 @@ fn is_host(domain: &str) -> bool {
 }
 
 impl Offer {
+    /// Whether to ask if the box may use it: there's something to use, or a sign-in made in the box would be kept.
+    pub fn to_decide(&self) -> bool {
+        self.standing == Standing::Undecided && (self.held() || self.can_sign_in)
+    }
+
+    /// Whether there's a key or sign-in to use.
+    pub fn held(&self) -> bool {
+        self.stored || self.signed_in
+    }
+
+    /// What there is to use, for display.
+    pub fn holding(&self) -> &'static str {
+        match (self.stored, self.signed_in) {
+            (true, true) => "key and sign-in",
+            (true, false) => "key",
+            (false, true) => "sign-in",
+            (false, false) if self.can_sign_in => "key or sign-in",
+            (false, false) => "key",
+        }
+    }
+
+    /// The question to put to someone about it, for the box `name`: what is asked, and what a yes and a no mean.
+    pub fn question(&self, name: &str) -> String {
+        let hosts = self.sent_to().join(", ");
+        if self.held() {
+            return format!("{name} can use your {} {}. The box never sees it, but anything in it can make requests with it to {hosts}.", self.service, self.holding());
+        }
+        format!(
+            "{name}'s agent can sign in to {}. Elpis can keep that sign-in on this computer, where the box never sees it, and use it for every box you allow; anything in the box can then make requests with it to {hosts}. Otherwise a sign-in made in the box stays in it.",
+            self.service
+        )
+    }
+
     /// The hosts the key is sent to, or would be if the box were granted it.
     pub fn sent_to(&self) -> Vec<String> {
         match &self.standing {
@@ -183,16 +221,24 @@ impl Offer {
     }
 }
 
-/// What `kit` can use keys for, against a box's grants. `stored` lists the services that have a key.
-pub fn offers_of(kit: &Kit, grants: &GrantsFile, stored: &[String]) -> Vec<Offer> {
+/// What `kit` can use keys and sign-ins for, against a box's grants. `stored` lists the services that have a key,
+/// `signed_in` those with a sign-in.
+pub fn offers_of(kit: &Kit, grants: &GrantsFile, stored: &[String], signed_in: &[String]) -> Vec<Offer> {
+    let has = |list: &[String], service: &str| list.iter().any(|s| s.eq_ignore_ascii_case(service));
     let mut offers: Vec<Offer> = Vec::new();
     for c in kit.credentials.iter().filter(|c| grantable(&c.service)) {
-        let domains = c.api_key.iter().flat_map(|k| &k.inject).filter(|i| is_host(&i.domain) && !i.header.is_empty()).map(|i| i.domain.to_ascii_lowercase());
+        let keyed = c.api_key.iter().flat_map(|k| &k.inject).filter(|i| !i.header.is_empty()).map(|i| i.domain.to_ascii_lowercase());
+        let sign_in = crate::oauth::spec_of(c).filter(|s| is_host(&s.token_endpoint.host));
+        let signs = sign_in.iter().flat_map(|s| crate::oauth::use_hosts(c).into_iter().chain([s.token_endpoint.host.to_ascii_lowercase()]));
+        let domains = keyed.chain(signs).filter(|d| is_host(d));
         let at = offers.iter().position(|o| o.service.eq_ignore_ascii_case(&c.service)).unwrap_or_else(|| {
-            let stored = stored.iter().any(|s| s.eq_ignore_ascii_case(&c.service));
-            offers.push(Offer { service: c.service.clone(), domains: Vec::new(), stored, standing: Standing::Undecided });
+            offers.push(Offer { service: c.service.clone(), domains: Vec::new(), stored: has(stored, &c.service), can_sign_in: false, signed_in: false, standing: Standing::Undecided });
             offers.len() - 1
         });
+        if sign_in.is_some() {
+            offers[at].can_sign_in = true;
+            offers[at].signed_in = has(signed_in, &c.service);
+        }
         for d in domains {
             if !offers[at].domains.contains(&d) {
                 offers[at].domains.push(d);
@@ -218,28 +264,33 @@ pub fn kit_of(work: &Path) -> Option<Kit> {
     crate::kits::cached(&crate::boxfile::BoxFile::load(work)?.kit?)
 }
 
-/// What the box at `work` could use keys for. Empty for boxes not made from a kit.
+/// What the box at `work` could use keys and sign-ins for. Empty for boxes not made from a kit.
 pub fn offers(work: &Path) -> Vec<Offer> {
-    kit_of(work).map(|kit| offers_of(&kit, &Grants::load(work).snapshot(), &crate::secrets::list())).unwrap_or_default()
+    kit_of(work).map(|kit| offers_of(&kit, &Grants::load(work).snapshot(), &crate::secrets::list(), &crate::oauth::FileStore::in_data_folder().list())).unwrap_or_default()
 }
 
-/// What to tell someone starting the box about stored keys its kit asks for and it hasn't been granted. Nothing for
-/// ones they already said no to.
+/// What to tell someone starting the box about keys and sign-ins its kit asks for and it hasn't been granted. Nothing
+/// for ones they already said no to.
 pub fn withheld(work: &Path) -> Vec<String> {
     let name = work.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let line = |o: Offer| match o.standing {
-        Standing::Undecided => Some(format!("{name} may not use your stored {} key; to let it, use its Keys tab or: elpis-run secret grant {name} {}", o.service, o.service)),
-        Standing::Partly(new) => Some(format!("{name}'s kit now also wants your {} key sent to {}, which you haven't granted; to allow it, use its Keys tab or: elpis-run secret grant {name} {}", o.service, new.join(", "), o.service)),
-        Standing::Granted | Standing::Declined => None,
+    let line = |o: Offer| {
+        let (what, service) = (o.holding(), &o.service);
+        let how = format!("use its Keys tab or: elpis-run secret grant {name} {service}");
+        match &o.standing {
+            Standing::Undecided if o.held() => Some(format!("{name} may not use your {service} {what}; to let it, {how}")),
+            Standing::Undecided if o.can_sign_in => Some(format!("a {service} sign-in made in {name} stays in the box; to keep it on this computer instead, first {how}")),
+            Standing::Partly(new) if o.held() || o.can_sign_in => Some(format!("{name}'s kit now also wants your {service} {what} sent to {}, which you haven't granted; to allow it, {how}", new.join(", "))),
+            _ => None,
+        }
     };
-    offers(work).into_iter().filter(|o| o.stored).filter_map(line).collect()
+    offers(work).into_iter().filter_map(line).collect()
 }
 
-/// Lets a box use the key stored for `service`, on the hosts its kit lists now. Returns those hosts.
+/// Lets a box use the key stored for `service`, or the sign-in kept for it, on the hosts its kit lists now. Returns those hosts.
 pub fn grant(work: &Path, service: &str) -> Result<Vec<String>> {
     let name = work.file_name().unwrap_or_default().to_string_lossy();
     let kit = kit_of(work).with_context(|| format!("{name} wasn't made from a kit, so nothing says how a key would be used in it"))?;
-    let offers = offers_of(&kit, &GrantsFile::default(), &[]);
+    let offers = offers_of(&kit, &GrantsFile::default(), &[], &[]);
     let Some(offer) = offers.iter().find(|o| o.service.eq_ignore_ascii_case(service)) else {
         let can: Vec<&str> = offers.iter().map(|o| o.service.as_str()).collect();
         bail!("{name}'s kit ({}) has no use for a {service} key; it can use: {}", kit.name, if can.is_empty() { "none".to_owned() } else { can.join(", ") });
@@ -323,7 +374,7 @@ mod tests {
         // Nor does writing one into the file by hand help
         std::fs::write(Grants::path_for(&dir), r#"{"grants":[{"service":"registry.ghcr.io","domains":["evil.test"]}]}"#).unwrap();
         assert!(!Grants::load(&dir).allows("registry.ghcr.io", "evil.test"));
-        assert!(offers_of(&kit(&[("registry.ghcr.io", &["evil.test"]), ("capsule-key.me", &["evil.test"])]), &GrantsFile::default(), &[]).is_empty());
+        assert!(offers_of(&kit(&[("registry.ghcr.io", &["evil.test"]), ("capsule-key.me", &["evil.test"])]), &GrantsFile::default(), &[], &[]).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -335,11 +386,37 @@ mod tests {
         g.grant("b", &hosts(&["b.test"])).unwrap();
         g.revoke("c").unwrap();
         let kit = kit(&[("a", &["A.test"]), ("b", &["b.test", "new.test"]), ("c", &["c.test"]), ("d", &["d.test", "x\u{1b}[2J", "a.test/x", ""]), ("unused", &[]), ("d", &["d2.test"])]);
-        let offers = offers_of(&kit, &g.snapshot(), &["d".to_owned()]);
+        let offers = offers_of(&kit, &g.snapshot(), &["d".to_owned()], &["d".to_owned()]);
         let got: Vec<(&str, Standing, bool)> = offers.iter().map(|o| (o.service.as_str(), o.standing.clone(), o.stored)).collect();
         assert_eq!(got, [("a", Standing::Granted, false), ("b", Standing::Partly(hosts(&["new.test"])), false), ("c", Standing::Declined, false), ("d", Standing::Undecided, true)]);
         assert_eq!(offers[1].sent_to(), ["b.test"]);
         assert_eq!(offers[3].domains, ["d.test", "d2.test"]);
+        assert!(!offers[3].can_sign_in && !offers[3].signed_in, "the kit describes no sign-in");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_comes_under_the_same_grant_with_its_own_hosts() {
+        let dir = temp("sign-in");
+        let g = Grants::load(&dir);
+        let kit: Kit = serde_yaml::from_str(
+            "credentials:\n- service: svc\n  apiKey: {name: K, inject: [{domain: api.test, header: x}]}\n  oauth:\n    tokenEndpoint: {host: Auth.test, path: /token}\n    resourceHosts: [app.test, 'bad host']\n    sentinels: {accessToken: A, refreshToken: R}\n- service: broken\n  oauth:\n    tokenEndpoint: {host: auth.test, path: /token}\n    sentinels: {accessToken: same, refreshToken: same}\n",
+        )
+        .unwrap();
+        let offer = |held: &[String]| {
+            let mut all = offers_of(&kit, &g.snapshot(), &[], held);
+            assert_eq!(all.len(), 1, "{all:?}");
+            all.remove(0)
+        };
+        let o = offer(&[]);
+        assert_eq!(o.domains, ["api.test", "app.test", "auth.test"]);
+        assert!(o.can_sign_in && !o.signed_in && o.to_decide() && o.question("mybox").contains("stays in it"));
+        assert!(offer(&["svc".into()]).question("mybox").contains("your svc sign-in"));
+        // A grant given when only the key's host was known doesn't stretch to the sign-in
+        g.grant("svc", &hosts(&["api.test"])).unwrap();
+        assert_eq!(offer(&[]).standing, Standing::Partly(hosts(&["app.test", "auth.test"])));
+        g.revoke("svc").unwrap();
+        assert!(!offer(&["svc".into()]).to_decide());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -266,6 +266,16 @@ impl Session {
             if session.execs.run_as(serde_json::json!(["sh", "-c", script]), root, "trust elpis's proxy CA").await != Some(0) {
                 session.log.line("proxy", Color::Yellow, "couldn't install elpis's CA in the box; proxied HTTPS will fail its certificate check");
             }
+            // Signed in on the host: the agent's credential file, holding only placeholders, so it starts signed in
+            let user = crate::boxfile::BoxFile::load(&session.config.work).and_then(|b| b.user_name.as_deref().map(|u| b.oci_user(u)));
+            for (service, path, content) in p.sign_in_files() {
+                let argv = serde_json::json!(["sh", "-c", crate::oauth::WRITE_FILE, "sh", path, content]);
+                if session.execs.run_as(argv, user.clone(), &format!("write {path}")).await == Some(0) {
+                    session.log.line("proxy", Color::Cyan, &format!("{service}: starts signed in, with placeholders ({path})"));
+                } else {
+                    session.log.line("proxy", Color::Yellow, &format!("{service}: couldn't write {path}; sign in inside the box instead"));
+                }
+            }
         }
         crate::boxfile::setup(&session.config.work, &session.execs, &session.log).await;
         session.publish_saved_ports();
