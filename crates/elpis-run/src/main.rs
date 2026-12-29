@@ -134,6 +134,9 @@ struct AgentArgs {
     /// Network a new box starts with: deny (only a kit's own domains; the default), ask (hold each new host for an answer) or allow (open)
     #[arg(long, value_name = "POLICY", value_parser = ["deny", "ask", "allow"])]
     network: Option<String>,
+    /// Let the box use your stored key for SERVICE, on the hosts its kit lists (repeatable; see `secret`)
+    #[arg(long, value_name = "SERVICE")]
+    secret: Vec<String>,
 }
 
 #[derive(Args)]
@@ -180,6 +183,9 @@ struct CreateArgs {
     /// Network a new box starts with: deny (only a kit's own domains; the default), ask (hold each new host for an answer) or allow (open)
     #[arg(long, value_name = "POLICY", value_parser = ["deny", "ask", "allow"])]
     network: Option<String>,
+    /// Let the box use your stored key for SERVICE, on the hosts its kit lists (repeatable; see `secret`)
+    #[arg(long, value_name = "SERVICE")]
+    secret: Vec<String>,
 }
 
 #[derive(Args)]
@@ -214,10 +220,22 @@ enum SecretAction {
         #[arg(long)]
         value: Option<String>,
     },
-    /// List the services with a secret stored
-    Ls,
+    /// List the services with a secret stored; with BOX, the keys its kit can use and whether it may
+    Ls { r#box: Option<String> },
     /// Remove a service's secret
     Rm { service: String },
+    /// Let a box use the stored key for each SERVICE, on the hosts its kit lists (applies when it next starts)
+    Grant {
+        r#box: String,
+        #[arg(required = true)]
+        service: Vec<String>,
+    },
+    /// Stop a box using the key for each SERVICE (applies at its next request, even while it runs)
+    Revoke {
+        r#box: String,
+        #[arg(required = true)]
+        service: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -663,7 +681,7 @@ async fn create(args: CreateArgs) -> Result<PathBuf> {
             _ => elpis::policy::Action::Deny,
         })
         .map(elpis::policy::NetProfile::from);
-    let new = NewBox { workspace, cpus: args.cpus, memory_mb: args.memory, docker, docker_size, ports, network, ..NewBox::new(args.name.clone(), source) };
+    let new = NewBox { workspace, cpus: args.cpus, memory_mb: args.memory, docker, docker_size, ports, network, credentials: args.secret, ..NewBox::new(args.name.clone(), source) };
     let work = tokio::task::spawn_blocking(move || workdir::create_box(new)).await??;
     if let Some(secs) = args.auto_stop {
         let mut file = BoxFile::load_or_default(&work);
@@ -713,6 +731,7 @@ async fn run_agent(args: AgentArgs, log: &Log) -> Result<i32> {
                 publish: args.publish.clone(),
                 auto_stop: args.auto_stop,
                 network: args.network.clone(),
+                secret: args.secret.clone(),
             })
             .await?
         }
@@ -724,6 +743,10 @@ async fn run_agent(args: AgentArgs, log: &Log) -> Result<i32> {
         let new: Vec<String> = args.publish.iter().filter(|p| PortMap::parse(p).is_ok_and(|p| !saved.contains(&p))).cloned().collect();
         ports(&name, &new, &[])?;
     }
+    if !created && !args.secret.is_empty() {
+        grant_keys(&work, &args.secret)?;
+    }
+    ask_about_keys(&work)?;
     start_and_open(&work, args.shell, log).await
 }
 
@@ -950,7 +973,7 @@ fn describe_event(e: &elpis::eventbus::Event) -> String {
 }
 
 /// `sbx secret`: API keys for the credential proxy, kept in Windows Credential Manager. Boxes made from a kit
-/// get each stored service's key added to their HTTPS requests; the box itself only sees `proxy-managed`.
+/// get the keys they were granted added to their HTTPS requests; the box itself only sees `proxy-managed`.
 fn secret(action: SecretAction) -> Result<i32> {
     match action {
         SecretAction::Set { service, value } => {
@@ -963,9 +986,20 @@ fn secret(action: SecretAction) -> Result<i32> {
                 anyhow::bail!("empty secret; nothing stored");
             }
             elpis::secrets::set(&service, value)?;
-            println!("stored the {service} secret; boxes started from now on use it");
+            println!("stored the {service} secret");
+            if elpis::credgrants::grantable(&service) {
+                println!("a box uses it only if you let it: elpis-run secret grant BOX {service}");
+            }
         }
-        SecretAction::Ls => {
+        SecretAction::Ls { r#box: Some(name) } => box_keys(&name)?,
+        SecretAction::Grant { r#box, service } => grant_keys(&box_path(&r#box)?, &service)?,
+        SecretAction::Revoke { r#box, service } => {
+            let grants = elpis::credgrants::Grants::load(&box_path(&r#box)?);
+            for s in &service {
+                println!("{}", if grants.revoke(s)? { format!("{} may no longer use your {s} key", r#box) } else { format!("{} wasn't granted {s}", r#box) });
+            }
+        }
+        SecretAction::Ls { r#box: None } => {
             for s in elpis::secrets::list() {
                 println!("{s}");
             }
@@ -979,6 +1013,65 @@ fn secret(action: SecretAction) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `secret grant`: let a box use stored keys, saying where each may go.
+fn grant_keys(work: &Path, services: &[String]) -> Result<()> {
+    let name = work.file_name().unwrap_or_default().to_string_lossy();
+    for s in services {
+        let hosts = elpis::credgrants::grant(work, s)?;
+        println!("{name} may use your {s} key, sent only to {}", hosts.join(", "));
+        if elpis::secrets::get(s).is_none() {
+            println!("  no {s} key is stored yet: elpis-run secret set {s}");
+        }
+    }
+    if elpis::session::running(work).is_some() {
+        println!("  {name} is running; this applies when it next starts");
+    }
+    Ok(())
+}
+
+/// `secret ls BOX`: what the box's kit can use keys for, and whether the box may.
+fn box_keys(name: &str) -> Result<()> {
+    use elpis::credgrants::{Grants, Standing, offers};
+    let work = box_path(name)?;
+    if let Some(fault) = Grants::load(&work).fault() {
+        println!("  {} can't be used ({fault}); the box gets no keys until it is fixed or deleted", Grants::path_for(&work).display());
+    }
+    let offers = offers(&work);
+    if offers.is_empty() {
+        println!("  {name} has no use for stored keys (only boxes made from a kit that lists some do)");
+    }
+    for o in offers {
+        let may = match &o.standing {
+            Standing::Granted => format!("granted, sent only to {}", o.sent_to().join(", ")),
+            Standing::Partly(new) => format!("granted, sent only to {}; its kit now also wants {}", o.sent_to().join(", "), new.join(", ")),
+            Standing::Declined | Standing::Undecided => format!("not granted (would be sent only to {})", o.sent_to().join(", ")),
+        };
+        println!("  {:<16} {:<13} {may}", o.service, if o.stored { "key stored" } else { "no key stored" });
+    }
+    Ok(())
+}
+
+/// Before `run` opens a box: ask, once per service, whether it may use a stored key its kit has a use for.
+/// Nobody to ask (no console) leaves it undecided, which is no.
+fn ask_about_keys(work: &Path) -> Result<()> {
+    use elpis::credgrants::{Grants, Standing, grant, offers};
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || Grants::load(work).fault().is_some() {
+        return Ok(());
+    }
+    let name = work.file_name().unwrap_or_default().to_string_lossy();
+    for o in offers(work).iter().filter(|o| o.stored && o.standing == Standing::Undecided) {
+        println!("{name} can use your stored {} key. The box never sees it, but anything in it can make requests with it to {}.", o.service, o.domains.join(", "));
+        if confirm(&format!("Let {name} use it?"))? {
+            grant(work, &o.service)?;
+        } else {
+            Grants::load(work).revoke(&o.service)?;
+            println!("not granted; change it later with: elpis-run secret grant {name} {}", o.service);
+        }
+    }
+    Ok(())
 }
 
 /// A line from stdin; when stdin is the console, prompted for with typing hidden.

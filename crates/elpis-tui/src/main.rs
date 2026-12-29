@@ -14,6 +14,7 @@ use elpis::capsule::{Capsule, Grants, display_safe};
 use elpis::capsulerun::{self, Prepared};
 use elpis::capsulesign::{Report, Standing};
 use elpis::capsulestore::{Built, Store as CapsuleStore};
+use elpis::credgrants::{self, Standing as KeyStanding};
 use elpis::events::Activity;
 use elpis::netstack::{HostStat, NetProbe, NetStats};
 use elpis::policy::{Action, Policy};
@@ -103,16 +104,18 @@ enum Tab {
     Files,
     Logs,
     Ports,
+    Keys,
     Kits,
     Capsules,
     Templates,
 }
 
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Activity, "Network activity"),
     (Tab::Rules, "Network rules"),
     (Tab::Files, "Files"),
     (Tab::Ports, "Ports"),
+    (Tab::Keys, "Keys"),
     (Tab::Logs, "Logs"),
     (Tab::Kits, "Agents"),
     (Tab::Capsules, "Capsules"),
@@ -122,7 +125,7 @@ const TABS: [(Tab, &str); 8] = [
 impl Tab {
     /// Tabs about the selected box (the others are global).
     fn per_box(self) -> bool {
-        matches!(self, Tab::Activity | Tab::Rules | Tab::Files | Tab::Ports | Tab::Logs)
+        matches!(self, Tab::Activity | Tab::Rules | Tab::Files | Tab::Ports | Tab::Keys | Tab::Logs)
     }
 }
 
@@ -740,7 +743,15 @@ impl App {
                     self.refresh_boxes(Some(&name));
                     self.refresh_store();
                     self.focus = Focus::Boxes;
-                    self.say(format!("created {name}: press s to start it, then o for the agent"), GOOD);
+                    // A kit box starts without your stored keys; say so where they're given
+                    let keys: Vec<String> = self.current().map(|b| credgrants::offers(&b.work.path)).unwrap_or_default().into_iter().filter(|o| o.stored).map(|o| o.service).collect();
+                    if keys.is_empty() {
+                        self.say(format!("created {name}: press s to start it, then o for the agent"), GOOD);
+                    } else {
+                        self.set_tab(Tab::Keys);
+                        self.focus = Focus::Main;
+                        self.say(format!("created {name}: press space to let it use your stored {} key, then s to start it", keys.join(", ")), GOOD);
+                    }
                 }
                 AppEvent::Created(Err(e)) => {
                     self.job = None;
@@ -979,6 +990,25 @@ impl App {
         }
     }
 
+    /// Let the box use the selected stored key, or take it away.
+    fn toggle_key(&mut self) {
+        let Some(i) = self.table.selected() else { return };
+        let Some(path) = self.current().map(|b| b.work.path.clone()) else { return };
+        let Some(offer) = credgrants::offers(&path).into_iter().nth(i) else { return };
+        let service = &offer.service;
+        if offer.standing == KeyStanding::Granted {
+            match credgrants::Grants::load(&path).revoke(service) {
+                Ok(_) => self.say(format!("the box may no longer use your {service} key, from its next request"), WARN),
+                Err(e) => self.say(format!("{e:#}"), BAD),
+            }
+        } else {
+            match credgrants::grant(&path, service) {
+                Ok(hosts) => self.say(format!("the box may use your {service} key on {} — applies on next start", hosts.join(", ")), GOOD),
+                Err(e) => self.say(format!("{e:#}"), BAD),
+            }
+        }
+    }
+
     // ------------------------------------------------------------ input
 
     fn select_box(&mut self, i: usize) {
@@ -1160,7 +1190,7 @@ impl App {
                 let i = TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
                 self.set_tab(TABS[(i + TABS.len() - 1) % TABS.len()].0);
             }
-            KeyCode::Char(c @ '1'..='8') => self.set_tab(TABS[(c as u8 - b'1') as usize].0),
+            KeyCode::Char(c @ '1'..='9') => self.set_tab(TABS[(c as u8 - b'1') as usize].0),
             KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Boxes,
             KeyCode::Right | KeyCode::Char('l') => self.focus = Focus::Main,
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
@@ -1236,6 +1266,7 @@ impl App {
             KeyCode::Char('n') if self.tab == Tab::Ports => self.mode = Mode::NewPort(String::new()),
             KeyCode::Char('d') | KeyCode::Delete if self.tab == Tab::Ports => self.remove_port(),
             KeyCode::Char(' ') | KeyCode::Char('m') if self.tab == Tab::Files => self.toggle_fs(),
+            KeyCode::Char(' ') if self.tab == Tab::Keys => self.toggle_key(),
             KeyCode::Char('r') => {
                 let name = self.current().map(|b| b.work.name.clone());
                 self.refresh_boxes(name.as_deref());
@@ -1320,7 +1351,7 @@ impl App {
 
         if self.boxes.is_empty() {
             f.render_widget(
-                Paragraph::new("No boxes yet.\nOpen Agents (5), pick one, and press Enter.").fg(DIM).wrap(Wrap { trim: true }),
+                Paragraph::new("No boxes yet.\nOpen Agents (7), pick one, and press Enter.").fg(DIM).wrap(Wrap { trim: true }),
                 list,
             );
         }
@@ -1488,6 +1519,7 @@ impl App {
             Tab::Files => self.draw_files(f, content, border),
             Tab::Logs => self.draw_logs(f, content, border),
             Tab::Ports => self.draw_ports(f, content, border),
+            Tab::Keys => self.draw_keys(f, content, border),
             Tab::Kits => self.draw_kits(f, content, border),
             Tab::Capsules => self.draw_capsules(f, content, border),
             Tab::Templates => self.draw_templates(f, content, border),
@@ -1695,6 +1727,42 @@ impl App {
         );
     }
 
+    fn draw_keys(&mut self, f: &mut Frame, area: Rect, border: Style) {
+        let Some(path) = self.current().map(|b| b.work.path.clone()) else { return };
+        let title = Line::from(vec![" Keys ".into(), " stored API keys this box may use · space changes ".fg(DIM)]);
+        let fault = credgrants::Grants::load(&path).fault();
+        let offers = credgrants::offers(&path);
+        if fault.is_some() || offers.is_empty() {
+            self.rows = 0;
+            let text = match fault {
+                Some(why) => Line::from(format!("{} can't be used ({why}). The box gets no keys until it is fixed or deleted.", credgrants::Grants::path_for(&path).display())).fg(BAD),
+                None => Line::from("This box has no use for stored keys: only boxes made from a kit that lists some do.").fg(DIM),
+            };
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Self::table_block(title, border)), area);
+            return;
+        }
+        let rows: Vec<Row> = offers
+            .iter()
+            .map(|o| {
+                let may = match &o.standing {
+                    KeyStanding::Granted => Cell::from("may use it").fg(GOOD).bold(),
+                    KeyStanding::Partly(new) => Cell::from(format!("not yet on {}", new.join(", "))).fg(WARN),
+                    KeyStanding::Declined | KeyStanding::Undecided => Cell::from("may not").fg(DIM),
+                };
+                let stored = if o.stored { Cell::from("stored") } else { Cell::from("none stored").fg(DIM) };
+                Row::new(vec![Cell::from(o.service.clone()).bold(), stored, may, Cell::from(o.sent_to().join(", ")).fg(DIM)])
+            })
+            .collect();
+        self.render_table(
+            f,
+            area,
+            vec!["Service", "Key", "This box", "Sent only to"],
+            rows,
+            vec![Constraint::Length(16), Constraint::Length(12), Constraint::Min(16), Constraint::Min(24)],
+            Self::table_block(title, border),
+        );
+    }
+
     fn draw_kits(&mut self, f: &mut Frame, area: Rect, border: Style) {
         let title = Line::from(vec![" Agents and kits ".into(), " docker.io/sbx · Enter new box · p pull · R refresh ".fg(DIM)]);
         if self.catalog.is_empty() {
@@ -1826,6 +1894,7 @@ impl App {
             Tab::Rules => &[("s", "start"), ("x", "stop"), ("n", "new rule"), ("d", "delete"), ("D", "default allow/ask/deny"), ("tab", "tabs"), ("q", "quit")],
             Tab::Files => &[("s", "start"), ("x", "stop"), ("space", "read/write"), ("X", "delete box"), ("tab", "tabs"), ("q", "quit")],
             Tab::Ports => &[("s", "start"), ("x", "stop"), ("n", "publish"), ("d", "remove"), ("tab", "tabs"), ("q", "quit")],
+            Tab::Keys => &[("s", "start"), ("x", "stop"), ("space", "let the box use it / stop"), ("tab", "tabs"), ("q", "quit")],
             Tab::Logs => &[("s", "start"), ("x", "stop"), ("o", "agent"), ("t", "shell"), ("A", "auto-stop"), ("X", "delete box"), ("tab", "tabs"), ("q", "quit")],
             Tab::Kits => &[("enter", "new box"), ("p", "pull"), ("R", "refresh"), ("a", "copy box"), ("tab", "tabs"), ("q", "quit")],
             Tab::Capsules => &[("enter", "run"), ("v", "verify"), ("d", "remove"), ("R", "rescan"), ("[ ]", "scroll"), ("tab", "tabs"), ("q", "quit")],
@@ -2185,12 +2254,39 @@ mod tests {
     fn tabs_are_numbered_and_capsules_is_one_of_them() {
         let _g = lock();
         let (mut app, _rt) = app();
-        press(&mut app, KeyCode::Char('7'));
-        assert!(app.tab == Tab::Capsules && app.focus == Focus::Main);
         press(&mut app, KeyCode::Char('8'));
+        assert!(app.tab == Tab::Capsules && app.focus == Focus::Main);
+        press(&mut app, KeyCode::Char('9'));
         assert!(app.tab == Tab::Templates);
         let screen = render(&mut app, 120, 30);
         assert!(screen.contains("Capsules") && screen.contains("Templates"), "{screen}");
+    }
+
+    #[test]
+    fn the_keys_tab_gives_a_key_and_takes_it_away() {
+        let _g = lock();
+        let (mut app, _rt) = app();
+        let work = home().join("keybox");
+        std::fs::create_dir_all(work.join("bundle")).unwrap();
+        std::fs::write(work.join("bundle").join("config.json"), "{}").unwrap();
+        std::fs::write(work.join("rootfs.json"), "[]").unwrap();
+        BoxFile { source: "kit keykit".into(), kit: Some("keykit".into()), ..Default::default() }.save(&work).unwrap();
+        std::fs::create_dir_all(home().join("kits")).unwrap();
+        let kit = "name: keykit\ncredentials:\n- service: example\n  apiKey:\n    name: K\n    inject:\n    - domain: api.example.com\n      header: x\n";
+        std::fs::write(home().join("kits").join("keykit.yaml"), kit).unwrap();
+        app.refresh_boxes(Some("keybox"));
+        press(&mut app, KeyCode::Char('5'));
+        assert!(app.tab == Tab::Keys);
+        app.focus = Focus::Main;
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("may not") && screen.contains("api.example.com"), "{screen}");
+        press(&mut app, KeyCode::Char(' '));
+        assert!(credgrants::Grants::load(&work).allows("example", "api.example.com"));
+        assert!(render(&mut app, 120, 30).contains("may use it"));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(!credgrants::Grants::load(&work).allows("example", "api.example.com"));
+        std::fs::remove_dir_all(&work).unwrap();
+        app.refresh_boxes(None);
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub struct Decision {
 }
 
 /// The file's modified time and length: a change in either means it was rewritten
-type Stamp = Option<(SystemTime, u64)>;
+pub(crate) type Stamp = Option<(SystemTime, u64)>;
 
 struct State {
     file: PolicyFile,
@@ -280,7 +280,7 @@ impl Policy {
     }
 }
 
-fn stamp(path: &Path) -> Stamp {
+pub(crate) fn stamp(path: &Path) -> Stamp {
     std::fs::metadata(path).and_then(|m| m.modified().map(|t| (t, m.len()))).ok()
 }
 
@@ -313,7 +313,7 @@ fn rule_error(rule: &Rule) -> Option<anyhow::Error> {
 
 /// Writes next to the file, reads the copy back to check it parses to the same policy, then renames it over
 /// the old file, so a reader (another process, a crash) sees the old policy or the new one and never half of one.
-fn write_atomic(path: &Path, file: &PolicyFile) -> Result<()> {
+pub(crate) fn write_atomic<T: Serialize + serde::de::DeserializeOwned>(path: &Path, file: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(file)?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let result = (|| -> Result<()> {
@@ -321,9 +321,9 @@ fn write_atomic(path: &Path, file: &PolicyFile) -> Result<()> {
         std::io::Write::write_all(&mut f, text.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        let back: PolicyFile = serde_json::from_str(&std::fs::read_to_string(&tmp)?).context("the policy written to disk doesn't read back")?;
+        let back: T = serde_json::from_str(&std::fs::read_to_string(&tmp)?).context("what was written to disk doesn't read back")?;
         if serde_json::to_string_pretty(&back)? != text {
-            bail!("the policy written to disk doesn't match what was saved");
+            bail!("what was written to disk doesn't match what was saved");
         }
         std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
     })();

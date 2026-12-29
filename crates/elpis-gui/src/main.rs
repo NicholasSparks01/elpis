@@ -317,6 +317,8 @@ fn main() {
             boxes::port_remove,
             boxes::fs_list,
             boxes::fs_toggle,
+            boxes::keys_list,
+            boxes::key_set,
             boxes::auto_stop_toggle,
             boxes::kit_catalog,
             boxes::kit_pull,

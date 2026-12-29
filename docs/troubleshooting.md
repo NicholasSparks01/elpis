@@ -53,7 +53,7 @@
 
 ## Credentials
 
-**The API returns "invalid key" / 401.** Check `elpis-run secret ls`, then restart the box (secrets apply at start). Each injected request logs a `proxy` line (`HOST: HEADER added for SERVICE`); if none appears for the API host, the request isn't going to a domain the kit lists.
+**The API returns "invalid key" / 401.** Check with `elpis-run secret ls BOX` that a key is stored and that the box is granted it (`secret grant BOX SERVICE`), then restart the box (secrets apply at start). Each injected request logs a `proxy` line (`HOST: HEADER added for SERVICE`); if none appears for the API host, the request isn't going to a domain the kit lists.
 
 **TLS errors from the agent.** The program doesn't trust the box's system store or `NODE_EXTRA_CA_CERTS`. Point its own CA setting at `/usr/local/share/ca-certificates/elpis-proxy.crt`.
 

@@ -61,7 +61,7 @@ To give the agent an API key without putting the key in the box:
 target/release/elpis-run.exe secret set anthropic
 ```
 
-See [Credentials](credentials.md).
+The next `run` asks whether the box may use it. See [Credentials](credentials.md).
 
 ## 5. Try the dashboard
 

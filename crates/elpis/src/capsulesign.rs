@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 pub const STATEMENT_KIND: &str = "elpis.capsule.signature/v1";
 /// Prefixed to every signed message, so a signature made here can't be replayed as something else
 const DOMAIN: &[u8] = b"elpis-capsule-signature-v1\n";
-const KEY_SERVICE_PREFIX: &str = "capsule-key.";
+pub(crate) const KEY_SERVICE_PREFIX: &str = "capsule-key.";
 const PUBLIC_KEY_PREFIX: &str = "ed25519:";
 
 /// What a signer vouches for. Serialized once, at signing; verifiers parse the stored text.

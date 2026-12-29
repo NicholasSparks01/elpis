@@ -15,7 +15,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn check_service(service: &str) -> Result<()> {
+pub(crate) fn check_service(service: &str) -> Result<()> {
     if service.is_empty() || !service.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
         bail!("service names are letters, digits, '-', '_' and '.' (got {service:?})");
     }

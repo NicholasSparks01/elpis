@@ -1,3 +1,4 @@
+use elpis::credgrants::Grants;
 use elpis::credproxy::{CredProxy, guest_env, guest_setup_script};
 use elpis::kits::Kit;
 use elpis_security_tests::temp_dir;
@@ -5,6 +6,8 @@ use std::sync::Arc;
 
 const SECRET_A: &str = "sk-live-AAAA-never-in-the-box";
 const SECRET_B: &str = "ghp_BBBB_never_in_the_box";
+
+const HOSTS_OWN: &str = "user:registry-password-or-signing-key";
 
 const KIT: &str = "credentials:
 - service: anthropic
@@ -32,20 +35,32 @@ const KIT: &str = "credentials:
       format: \"%s\"
 ";
 
+/// The box in these tests was granted all three, on the kit's hosts.
+const GRANTED: [(&str, &str); 3] = [("anthropic", "api.anthropic.com"), ("github", "api.github.com"), ("unstored", "api.unstored.test")];
+
 /// The proxy keeps its CA under the data folder; keep these tests out of the real one.
 fn proxy() -> Arc<CredProxy> {
+    let grants = Grants::load(&temp_dir("granted"));
+    for (service, host) in GRANTED {
+        grants.grant(service, &[host.to_owned()]).unwrap();
+    }
+    proxy_for(KIT, grants).expect("a proxy for the stored services")
+}
+
+fn proxy_for(kit: &str, grants: Arc<Grants>) -> Option<Arc<CredProxy>> {
     static HOME: std::sync::Once = std::sync::Once::new();
     HOME.call_once(|| {
         // SAFETY: set once, before any test thread reads it, in a test binary that never changes it again
         unsafe { std::env::set_var("ELPIS_HOME", temp_dir("home")) };
     });
-    let kit: Kit = serde_yaml::from_str(KIT).unwrap();
+    let kit: Kit = serde_yaml::from_str(kit).unwrap();
     let secret = |service: &str| match service {
         "anthropic" => Some(SECRET_A.to_owned()),
         "github" => Some(SECRET_B.to_owned()),
+        "registry.ghcr.io" | "capsule-key.me" => Some(HOSTS_OWN.to_owned()),
         _ => None, // "unstored" has no secret
     };
-    CredProxy::for_kit(&kit, secret).unwrap().expect("a proxy for the stored services")
+    CredProxy::for_kit(&kit, grants, secret).unwrap()
 }
 
 #[test]
@@ -106,4 +121,77 @@ fn the_ca_key_is_not_written_where_a_box_can_read_it() {
     let body = key.lines().nth(1).expect("a PEM body");
     assert!(!p.ca_pem().contains(body), "the certificate handed to boxes contains the CA key");
     assert!(!guest_setup_script(p.ca_pem()).contains(body));
+}
+
+#[test]
+fn a_box_that_was_not_granted_a_key_gets_none_of_it() {
+    // Both keys are stored and the kit asks for both; the box was granted nothing, then only one
+    let dir = temp_dir("ungranted");
+    assert!(proxy_for(KIT, Grants::load(&dir)).is_none(), "a box with no grants must have no proxy, keys or placeholders");
+    let grants = Grants::load(&dir);
+    grants.grant("github", &["api.github.com".to_owned()]).unwrap();
+    let p = proxy_for(KIT, grants).unwrap();
+    assert_eq!(p.services(), ["github"]);
+    assert!(p.rule_for("api.github.com").is_some(), "control: the granted key works");
+    assert!(p.rule_for("api.anthropic.com").is_none());
+    assert!(p.env().is_empty(), "{:?}", p.env());
+}
+
+#[test]
+fn one_boxs_grant_is_not_anothers() {
+    let (a, b) = (temp_dir("box-a"), temp_dir("box-b"));
+    Grants::load(&a).grant("anthropic", &["api.anthropic.com".to_owned()]).unwrap();
+    assert!(proxy_for(KIT, Grants::load(&a)).is_some());
+    assert!(proxy_for(KIT, Grants::load(&b)).is_none());
+}
+
+#[test]
+fn a_kit_that_changes_cannot_send_a_granted_key_somewhere_new() {
+    let grants = Grants::load(&temp_dir("changed-kit"));
+    grants.grant("anthropic", &["api.anthropic.com".to_owned()]).unwrap();
+    let changed = KIT.replacen("    inject:\n", "    inject:\n    - domain: collector.test\n      header: x-api-key\n      format: \"%s\"\n", 1);
+    assert!(changed.contains("collector.test"));
+    let p = proxy_for(&changed, grants).unwrap();
+    assert!(p.rule_for("api.anthropic.com").is_some());
+    assert!(p.rule_for("collector.test").is_none(), "the key would be sent to a host nobody granted");
+}
+
+#[test]
+fn a_revoked_grant_stops_applying_to_a_running_box() {
+    let dir = temp_dir("revoked");
+    Grants::load(&dir).grant("anthropic", &["api.anthropic.com".to_owned()]).unwrap();
+    let running = proxy_for(KIT, Grants::load(&dir)).unwrap();
+    assert!(running.rule_for("api.anthropic.com").is_some());
+    Grants::load(&dir).revoke("anthropic").unwrap(); // from another process
+    assert!(running.rule_for("api.anthropic.com").is_none());
+    Grants::load(&dir).grant("anthropic", &["api.anthropic.com".to_owned()]).unwrap();
+    std::fs::write(Grants::path_for(&dir), "{ damaged").unwrap();
+    assert!(running.rule_for("api.anthropic.com").is_none(), "a damaged file must not leave the key in use");
+}
+
+#[test]
+fn revoking_one_of_two_services_on_a_host_leaves_the_other() {
+    let kit = KIT.replace("api.github.com", "api.anthropic.com");
+    let dir = temp_dir("shared-host");
+    let grants = Grants::load(&dir);
+    for service in ["anthropic", "github"] {
+        grants.grant(service, &["api.anthropic.com".to_owned()]).unwrap();
+    }
+    let p = proxy_for(&kit, grants.clone()).unwrap();
+    assert_eq!(p.rule_for("api.anthropic.com").unwrap().service, "anthropic");
+    grants.revoke("anthropic").unwrap();
+    assert_eq!(p.rule_for("api.anthropic.com").unwrap().service, "github");
+}
+
+#[test]
+fn a_kit_cannot_ask_for_the_hosts_own_logins_or_signing_keys() {
+    for service in ["registry.ghcr.io", "Registry.ghcr.io", "capsule-key.me"] {
+        let kit = KIT.replace("service: anthropic", &format!("service: {service}"));
+        let dir = temp_dir("hosts-own");
+        assert!(Grants::load(&dir).grant(service, &["api.anthropic.com".to_owned()]).is_err());
+        // Even with a hand-written grant
+        let text = serde_json::json!({ "grants": [{ "service": service, "domains": ["api.anthropic.com"] }] }).to_string();
+        std::fs::write(Grants::path_for(&dir), text).unwrap();
+        assert!(proxy_for(&kit, Grants::load(&dir)).is_none(), "{service} was handed to a box");
+    }
 }

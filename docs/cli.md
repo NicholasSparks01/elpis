@@ -32,7 +32,7 @@ Runs an agent like `sbx run`: it fetches the kit, pulls its image, makes a box f
 elpis-run.exe create NAME (--kit KIT | --image IMAGE | --template T | --from BOX) [options]
 ```
 
-Makes a box without starting it. Exactly one source: an sbx kit, any image (run as-is), a saved template, or a copy of another box (same layers, empty writable layer). It takes the same options as `run` (`--workspace DIR`, `--with`, `--cpus`, `--memory`, `--docker`, `--no-docker`, `--docker-size`, `-p`, `--auto-stop`, `--network`).
+Makes a box without starting it. Exactly one source: an sbx kit, any image (run as-is), a saved template, or a copy of another box (same layers, empty writable layer). It takes the same options as `run` (`--workspace DIR`, `--with`, `--cpus`, `--memory`, `--docker`, `--no-docker`, `--docker-size`, `-p`, `--auto-stop`, `--network`, `--secret`).
 
 ### `ls`
 
@@ -143,7 +143,9 @@ Keys for the credential proxy and for registries are kept in Windows Credential 
 | Command | What it does |
 |---|---|
 | `secret set SERVICE [--value V]` | Store the secret for a service (`anthropic`, `openai`, `github`, …). Reads stdin, or prompts without echo; `--value` is visible in shell history |
-| `secret ls` | List the services that have a secret |
+| `secret ls [BOX]` | List the services that have a secret; with a box, the keys its kit can use and whether the box may |
+| `secret grant BOX SERVICE…` | Let a box use the stored key for each service, on the hosts its kit lists. Applies when the box next starts |
+| `secret revoke BOX SERVICE…` | Stop a box using it. Applies at its next request, even while it runs |
 | `secret rm SERVICE` | Remove a service's secret |
 
 ## Capsules
