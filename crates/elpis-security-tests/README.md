@@ -59,7 +59,8 @@ the fix**. A few rules that keep these tests honest:
   the test itself is broken.
 - **Use the public API** (`elpis::...`) or the built programs, not private functions. Internals that need a test of
   their own belong in a `#[cfg(test)]` module next to the code.
-- **Never touch the user's data.** Use `temp_dir`, and for VM tests `vm::home()`. Set `ELPIS_HOME` only through it.
+- **Never touch the user's data.** Use `temp_dir`, and for VM tests `vm::home()`. Both are removed when the test program
+  ends; after a failure they stay in `%TEMP%\elpis-test` until the next test program starts. Set `ELPIS_HOME` only through it.
 - **Mark VM tests `#[ignore = "boots a VM: ..."]`** with the same reason text, so `--ignored` finds them and a
   normal run says why they didn't run.
 - No personal data in the tests (names, e-mail addresses, user paths): `C:\Users\me\...`, `mybox`.

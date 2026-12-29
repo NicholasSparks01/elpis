@@ -1,0 +1,10 @@
+[package]
+name = "elpis-testdir"
+description = "Temp folders for Elpis's tests, removed when the test program ends"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Only a dev-dependency: nothing here ships
+[dependencies]

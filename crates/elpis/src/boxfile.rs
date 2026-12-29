@@ -203,17 +203,14 @@ mod tests {
 
     /// Runs the step against a scratch hosts file, with `/etc/hosts` and `hostname` swapped for test stand-ins.
     fn run_step(initial: &str) -> Option<String> {
-        let dir = std::env::temp_dir().join(format!("elpis-hosts-test-{}-{}", std::process::id(), initial.len()));
-        std::fs::create_dir_all(&dir).ok()?;
+        let dir = elpis_testdir::temp_dir("hosts");
         let hosts = dir.join("hosts");
         std::fs::write(&hosts, initial).ok()?;
         let script = HOSTS_STEP.replace("/etc/hosts", &hosts.to_string_lossy().replace('\\', "/")).replace("$(hostname)", "mybox");
         // Skip where there's no POSIX sh (the step only ever runs inside the Linux guest)
         let status = Command::new("sh").arg("-c").arg(&script).status().ok()?;
         assert!(status.success());
-        let out = std::fs::read_to_string(&hosts).ok();
-        let _ = std::fs::remove_dir_all(&dir);
-        out
+        std::fs::read_to_string(&hosts).ok()
     }
 
     #[test]

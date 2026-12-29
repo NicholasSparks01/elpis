@@ -669,16 +669,10 @@ fn scan_text(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elpis_testdir::temp_dir;
     use flate2::read::GzDecoder;
 
     const DIGEST: &str = "docker.io/library/node@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-    fn temp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("elpis-capsule-test-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -691,7 +685,7 @@ mod tests {
 
     /// A Capsule folder with a script, a data file and a `.git` folder that must not be shipped.
     fn folder(tag: &str, version: &str) -> PathBuf {
-        let d = temp(tag);
+        let d = temp_dir(tag);
         write(&d.join(MANIFEST_FILE), &manifest(version, "[{ from: ./agent, to: /opt/agent }]"));
         write(&d.join("agent/run.sh"), "#!/bin/sh\necho hi\n");
         write(&d.join("agent/sub/data.txt"), "data\n");
@@ -708,7 +702,7 @@ mod tests {
     #[test]
     fn builds_stores_lists_loads_and_removes() {
         let src = folder("build-src", "1.0.0");
-        let store = Store::at(temp("build-store"));
+        let store = Store::at(temp_dir("build-store"));
         let b = store.build(&src, false).unwrap();
         assert_eq!(b.reference(), "myteam/tool@1.0.0");
         assert_eq!(b.payload_files, 2);
@@ -735,8 +729,8 @@ mod tests {
     #[test]
     fn same_inputs_give_the_same_digest() {
         let (a, b) = (folder("det-a", "1.0.0"), folder("det-b", "1.0.0"));
-        let one = Store::at(temp("det-s1")).build(&a, false).unwrap();
-        let two = Store::at(temp("det-s2")).build(&b, false).unwrap();
+        let one = Store::at(temp_dir("det-s1")).build(&a, false).unwrap();
+        let two = Store::at(temp_dir("det-s2")).build(&b, false).unwrap();
         assert_eq!(one.digest, two.digest);
         assert_eq!(one.payload_digest, two.payload_digest);
     }
@@ -744,7 +738,7 @@ mod tests {
     #[test]
     fn a_built_version_is_immutable_unless_forced() {
         let src = folder("imm-src", "1.0.0");
-        let store = Store::at(temp("imm-store"));
+        let store = Store::at(temp_dir("imm-store"));
         let first = store.build(&src, false).unwrap();
         assert_eq!(store.build(&src, false).unwrap().digest, first.digest, "rebuilding the same content is a no-op");
 
@@ -759,7 +753,7 @@ mod tests {
 
     #[test]
     fn find_without_a_version_takes_the_highest() {
-        let store = Store::at(temp("hi-store"));
+        let store = Store::at(temp_dir("hi-store"));
         for v in ["1.2.0", "1.10.0", "1.9.0"] {
             store.build(&folder(&format!("hi-{v}"), v), false).unwrap();
         }
@@ -770,7 +764,7 @@ mod tests {
 
     #[test]
     fn a_modified_store_is_refused_on_load() {
-        let store = Store::at(temp("tamper-store"));
+        let store = Store::at(temp_dir("tamper-store"));
         let b = store.build(&folder("tamper-src", "1.0.0"), false).unwrap();
         let payload = b.payload_path().unwrap();
         std::fs::write(&payload, b"not the payload").unwrap();
@@ -786,7 +780,7 @@ mod tests {
     fn payload_with_a_secret_is_refused() {
         let src = folder("secret-src", "1.0.0");
         write(&src.join("agent/config.json"), "{ \"token\": \"sk-abcdefghijklmnopqrstuv\" }");
-        let store = Store::at(temp("secret-store"));
+        let store = Store::at(temp_dir("secret-store"));
         let e = format!("{:#}", store.build(&src, false).unwrap_err());
         assert!(e.contains("config.json") && e.contains("secrets"), "{e}");
         assert!(store.list().is_empty(), "a refused build stores nothing");
@@ -798,40 +792,40 @@ mod tests {
 
     #[test]
     fn missing_payload_paths_and_bad_manifests_say_what_is_wrong() {
-        let d = temp("bad-src");
+        let d = temp_dir("bad-src");
         write(&d.join(MANIFEST_FILE), &manifest("1.0.0", "[{ from: ./nope, to: /opt/x }]"));
-        let store = Store::at(temp("bad-store"));
+        let store = Store::at(temp_dir("bad-store"));
         assert!(format!("{:#}", store.build(&d, false).unwrap_err()).contains("nope"));
 
         write(&d.join(MANIFEST_FILE), &manifest("1.0.0", "[]").replace("run]", "run], bogus: 1"));
         assert!(format!("{:#}", store.build(&d, false).unwrap_err()).contains("capsule.yaml"));
 
-        assert!(format!("{:#}", store.build(&temp("empty-src"), false).unwrap_err()).contains("capsule.yaml"));
+        assert!(format!("{:#}", store.build(&temp_dir("empty-src"), false).unwrap_err()).contains("capsule.yaml"));
     }
 
     #[test]
     fn a_payload_file_can_be_mapped_to_a_path() {
-        let d = temp("file-src");
+        let d = temp_dir("file-src");
         write(&d.join(MANIFEST_FILE), &manifest("1.0.0", "[{ from: ./prompt.md, to: /home/agent/prompt.md }]"));
         write(&d.join("prompt.md"), "be nice\n");
-        let b = Store::at(temp("file-store")).build(&d, false).unwrap();
+        let b = Store::at(temp_dir("file-store")).build(&d, false).unwrap();
         let names: Vec<String> = entries(&b.payload_path().unwrap()).into_iter().map(|e| e.0).collect();
         assert_eq!(names, ["home/agent/prompt.md"]);
     }
 
     #[test]
     fn two_entries_cannot_write_the_same_path() {
-        let d = temp("dup-src");
+        let d = temp_dir("dup-src");
         // identical targets are caught by the manifest check; overlapping ones only show up when the folders are walked
         write(&d.join(MANIFEST_FILE), &manifest("1.0.0", "[{ from: ./a, to: /opt/x }, { from: ./b, to: /opt/x/f }]"));
         write(&d.join("a/f"), "1");
         write(&d.join("b"), "2");
-        assert!(format!("{:#}", Store::at(temp("dup-store")).build(&d, false).unwrap_err()).contains("both write"));
+        assert!(format!("{:#}", Store::at(temp_dir("dup-store")).build(&d, false).unwrap_err()).contains("both write"));
     }
 
     #[test]
     fn references_are_checked_before_touching_the_disk() {
-        let store = Store::at(temp("ref-store"));
+        let store = Store::at(temp_dir("ref-store"));
         assert!(store.find("../../etc").is_err());
         assert!(store.find("myteam/tool@../x").is_err());
         assert!(store.find("myteam/tool@1.0.0").is_err());
@@ -853,7 +847,7 @@ mod tests {
         if !(run(&["init", "-q"]) && run(&["add", "-A"]) && run(&["commit", "-q", "-m", "x"])) {
             return; // no usable git here
         }
-        let store = Store::at(temp("git-store"));
+        let store = Store::at(temp_dir("git-store"));
         let first = store.build(&src, false).unwrap().provenance.unwrap();
         assert_eq!((first.commit.as_ref().map(String::len), first.dirty, first.git), (Some(40), false, None));
 
@@ -870,7 +864,7 @@ mod tests {
     fn a_folder_outside_git_has_no_provenance() {
         let src = folder("nogit-src", "1.0.0");
         // temp dirs aren't repositories unless the machine's temp folder is inside one
-        let built = Store::at(temp("nogit-store")).build(&src, false).unwrap();
+        let built = Store::at(temp_dir("nogit-store")).build(&src, false).unwrap();
         if git_provenance(&src).is_none() {
             assert!(built.provenance.is_none());
         }
@@ -882,10 +876,10 @@ mod tests {
     fn a_fork_rebuilds_to_the_same_payload_with_its_own_identity() {
         let src = folder("fork-src", "1.2.0");
         write(&src.join("agent/sub/deep/more.txt"), "deep\n");
-        let store = Store::at(temp("fork-store"));
+        let store = Store::at(temp_dir("fork-store"));
         let original = store.build(&src, false).unwrap();
 
-        let dest = temp("fork-out").join("mine");
+        let dest = temp_dir("fork-out").join("mine");
         let forked = store.fork(&original, "otherteam/mine", None, &dest).unwrap();
         assert_eq!((forked.files, forked.version.as_str(), forked.parent.as_str()), (3, "0.1.0", "myteam/tool@1.2.0"));
 
@@ -905,14 +899,14 @@ mod tests {
 
     #[test]
     fn a_fork_can_choose_its_version_and_has_no_authors_source() {
-        let src = temp("forkv-src");
+        let src = temp_dir("forkv-src");
         write(
             &src.join(MANIFEST_FILE),
             &format!("# the original's comment\napiVersion: elpis.dev/v1alpha1\nkind: Capsule\nmetadata: {{ name: myteam/tool, version: 1.0.0, description: a tool, source: {{ git: \"https://example.com/x.git\", commit: abc }} }}\nspec:\n  runtime: {{ image: {DIGEST}, entrypoint: [run] }}\n  requests: {{ network: {{ allow: [example.com] }} }}\n"),
         );
-        let store = Store::at(temp("forkv-store"));
+        let store = Store::at(temp_dir("forkv-store"));
         let original = store.build(&src, false).unwrap();
-        let dest = temp("forkv-out").join("f");
+        let dest = temp_dir("forkv-out").join("f");
         store.fork(&original, "myteam/tool-two", Some("2.0.0"), &dest).unwrap();
         let text = std::fs::read_to_string(dest.join(MANIFEST_FILE)).unwrap();
         let fork = Capsule::parse(&text).unwrap();
@@ -920,14 +914,14 @@ mod tests {
         assert!(fork.metadata.source.is_none(), "the original's source doesn't describe the fork");
         assert_eq!(fork.metadata.description, "a tool");
         assert_eq!(fork.spec.requests.network.allow, ["example.com"], "everything else is kept");
-        assert!(store.fork(&original, "myteam/tool-three", Some("v2"), &temp("forkv-out2").join("f")).is_err(), "a bad version is refused");
+        assert!(store.fork(&original, "myteam/tool-three", Some("v2"), &temp_dir("forkv-out2").join("f")).is_err(), "a bad version is refused");
     }
 
     #[test]
     fn a_fork_refuses_the_originals_name_and_a_folder_in_use() {
-        let store = Store::at(temp("forkr-store"));
+        let store = Store::at(temp_dir("forkr-store"));
         let original = store.build(&folder("forkr-src", "1.0.0"), false).unwrap();
-        let out = temp("forkr-out");
+        let out = temp_dir("forkr-out");
         let e = store.fork(&original, "myteam/tool", None, &out.join("a")).unwrap_err().to_string();
         assert!(e.contains("name of its own"), "{e}");
         assert!(store.fork(&original, "Not A Name", None, &out.join("b")).is_err());
@@ -944,10 +938,10 @@ mod tests {
 
     #[test]
     fn a_fork_of_a_modified_store_is_refused() {
-        let store = Store::at(temp("forkm-store"));
+        let store = Store::at(temp_dir("forkm-store"));
         let original = store.build(&folder("forkm-src", "1.0.0"), false).unwrap();
         std::fs::write(original.payload_path().unwrap(), b"swapped").unwrap();
-        let out = temp("forkm-out").join("f");
+        let out = temp_dir("forkm-out").join("f");
         assert!(format!("{:#}", store.fork(&original, "myteam/other", None, &out).unwrap_err()).contains("modified"));
         assert!(!out.exists());
     }
@@ -964,11 +958,11 @@ mod tests {
 
     #[test]
     fn a_forked_capsule_without_a_payload_has_just_a_manifest() {
-        let src = temp("forknp-src");
+        let src = temp_dir("forknp-src");
         write(&src.join(MANIFEST_FILE), &manifest("1.0.0", "[]"));
-        let store = Store::at(temp("forknp-store"));
+        let store = Store::at(temp_dir("forknp-store"));
         let original = store.build(&src, false).unwrap();
-        let dest = temp("forknp-out").join("f");
+        let dest = temp_dir("forknp-out").join("f");
         let forked = store.fork(&original, "myteam/np", None, &dest).unwrap();
         assert_eq!(forked.files, 0);
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
@@ -976,9 +970,9 @@ mod tests {
 
     #[test]
     fn a_capsule_without_a_payload_has_no_archive() {
-        let d = temp("nop-src");
+        let d = temp_dir("nop-src");
         write(&d.join(MANIFEST_FILE), &manifest("1.0.0", "[]"));
-        let b = Store::at(temp("nop-store")).build(&d, false).unwrap();
+        let b = Store::at(temp_dir("nop-store")).build(&d, false).unwrap();
         assert!(b.payload_digest.is_none() && b.payload_path().is_none() && !b.path.join(PAYLOAD_FILE).exists());
     }
 }

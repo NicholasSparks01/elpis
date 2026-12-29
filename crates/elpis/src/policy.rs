@@ -411,6 +411,7 @@ fn matches(pattern: &str, name: Option<&str>, ip: IpAddr, port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elpis_testdir::temp_dir;
 
     #[test]
     fn patterns() {
@@ -431,8 +432,7 @@ mod tests {
 
     #[test]
     fn ask_and_grants() {
-        let dir = std::env::temp_dir().join(format!("elpis-policy-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("ask");
         let p = Policy::load(&dir);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         p.set_default(Action::Ask).unwrap();
@@ -444,13 +444,11 @@ mod tests {
         p.add("a.example", Action::Deny).unwrap(); // a saved deny beats a grant
         assert_eq!(p.decide(Some("a.example"), ip, 443).action, Action::Deny);
         assert_eq!(Policy::load(&dir).snapshot().default, Action::Ask); // grants aren't saved, the default is
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn host_is_opt_in() {
-        let dir = std::env::temp_dir().join(format!("elpis-policy-host-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("host");
         let p = Policy::load(&dir);
         let gw: IpAddr = "172.17.0.0".parse().unwrap();
         let other: IpAddr = "1.2.3.4".parse().unwrap();
@@ -476,14 +474,6 @@ mod tests {
         // A broad deny still covers it
         p.add("172.16.0.0/12", Action::Deny).unwrap();
         assert_eq!(p.decide(None, gw, 11434).action, Action::Deny);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("elpis-policy-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn denies_everything(p: &Policy) {
@@ -494,14 +484,13 @@ mod tests {
 
     #[test]
     fn a_missing_policy_denies_and_the_first_change_writes_it() {
-        let dir = temp("missing");
+        let dir = temp_dir("missing");
         let p = Policy::load(&dir);
         assert!(p.fault().is_none());
         denies_everything(&p);
         p.add("api.example.com", Action::Allow).unwrap();
         assert!(Policy::path_for(&dir).exists());
         assert_eq!(p.decide(Some("api.example.com"), "1.2.3.4".parse().unwrap(), 443).action, Action::Allow);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -514,7 +503,7 @@ mod tests {
             ("badrule", r#"{"default":"allow","rules":[{"id":1,"pattern":"*","action":"allow","created":""}]}"#),
             ("askrule", r#"{"default":"allow","rules":[{"id":1,"pattern":"a.example","action":"ask","created":""}]}"#),
         ] {
-            let dir = temp(tag);
+            let dir = temp_dir(tag);
             std::fs::write(Policy::path_for(&dir), contents).unwrap();
             let p = Policy::load(&dir);
             assert!(p.fault().is_some(), "{tag}");
@@ -523,23 +512,21 @@ mod tests {
             assert!(p.add("api.example.com", Action::Allow).is_err(), "{tag}");
             assert!(p.set_default(Action::Allow).is_err(), "{tag}");
             assert_eq!(std::fs::read_to_string(Policy::path_for(&dir)).unwrap(), contents, "{tag}: the broken file is left for its owner to fix");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
     #[test]
     fn an_unreadable_policy_fails_closed() {
-        let dir = temp("unreadable");
+        let dir = temp_dir("unreadable");
         std::fs::create_dir(Policy::path_for(&dir)).unwrap(); // a directory where the file should be
         let p = Policy::load(&dir);
         assert!(p.fault().is_some_and(|f| f.contains("unreadable")));
         denies_everything(&p);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_running_policy_that_is_corrupted_or_deleted_goes_deny_all_then_recovers() {
-        let dir = temp("live");
+        let dir = temp_dir("live");
         let p = Policy::initialize(&dir, NetProfile::Open).unwrap();
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         assert_eq!(p.decide(None, ip, 443).action, Action::Allow);
@@ -552,12 +539,11 @@ mod tests {
         assert!(p.fault().is_none());
         std::fs::remove_file(Policy::path_for(&dir)).unwrap();
         assert_eq!(p.decide(None, ip, 443).action, Action::Deny);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_failed_write_keeps_the_previous_policy() {
-        let dir = temp("failwrite");
+        let dir = temp_dir("failwrite");
         let p = Policy::initialize(&dir, NetProfile::Locked).unwrap();
         p.add("a.example", Action::Allow).unwrap();
         // Make the temp file's name unusable: a directory sits where it would go
@@ -571,21 +557,19 @@ mod tests {
         std::fs::remove_dir(&tmp).unwrap();
         p.add("b.example", Action::Allow).unwrap();
         assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn profiles_choose_the_default() {
-        let dir = temp("profiles");
+        let dir = temp_dir("profiles");
         for (profile, want) in [(NetProfile::Locked, Action::Deny), (NetProfile::Interactive, Action::Ask), (NetProfile::Open, Action::Allow)] {
             assert_eq!(Policy::initialize(&dir, profile).unwrap().snapshot().default, want);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn one_address_with_several_names_needs_every_name_allowed() {
-        let dir = temp("shared");
+        let dir = temp_dir("shared");
         let p = Policy::initialize(&dir, NetProfile::Locked).unwrap();
         p.add("api.example.com", Action::Allow).unwrap();
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
@@ -607,12 +591,11 @@ mod tests {
         // No names: decided by IP, and the host is the IP
         let (d, host) = p.decide_any(&[], ip, 443);
         assert_eq!((d.action, host.as_str()), (Action::Ask, "203.0.113.5"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_name_cannot_open_a_private_address() {
-        let dir = temp("rebind");
+        let dir = temp_dir("rebind");
         let p = Policy::initialize(&dir, NetProfile::Locked).unwrap();
         p.add("**.example.com", Action::Allow).unwrap();
         // evil.example.com is an attacker-controlled subdomain that resolves to the router, loopback, metadata...
@@ -632,6 +615,5 @@ mod tests {
         p.set_default(Action::Ask).unwrap();
         let (d, host) = p.decide_any(&["evil.example.com".to_string()], "10.9.9.9".parse().unwrap(), 80);
         assert_eq!((d.action, host.as_str()), (Action::Ask, "10.9.9.9"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

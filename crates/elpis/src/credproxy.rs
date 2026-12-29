@@ -1175,16 +1175,10 @@ pub fn ca_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elpis_testdir::temp_dir;
 
     use crate::oauth::Tokens;
     use crate::oauth::tests::MapStore;
-
-    fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("elpis-proxy-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn sign_in() -> SignIn {
         let spec: OAuthSpec = serde_yaml::from_str("tokenEndpoint: {host: auth.example.com, path: /oauth/token}\nsentinels: {accessToken: AT-SENTINEL, refreshToken: RT-SENTINEL}\n").unwrap();
@@ -1209,7 +1203,7 @@ mod tests {
 
     /// A proxy for a box granted `example` and `svc`, trusting `internet`'s certificates.
     fn proxy(rules: Vec<Rule>, sign_ins: Vec<SignIn>, store: Arc<dyn TokenStore>, internet: Option<Arc<ClientConfig>>) -> Arc<CredProxy> {
-        let dir = temp("box");
+        let dir = temp_dir("box");
         let ca = Ca::load_or_create(&dir).unwrap();
         let (client, server) = tls(&ca);
         let grants = Grants::load(&dir);
@@ -1301,7 +1295,7 @@ mod tests {
 
     #[test]
     fn a_box_that_stops_reading_cannot_make_the_proxy_buffer_the_download() {
-        let (client, server) = tls(&Ca::load_or_create(&temp("internet")).unwrap());
+        let (client, server) = tls(&Ca::load_or_create(&temp_dir("internet")).unwrap());
 
         // An API that answers with an endless body
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1424,7 +1418,7 @@ mod tests {
 
     #[test]
     fn a_sign_in_made_in_the_box_is_kept_used_and_refreshed_on_the_host() {
-        let (client, server) = tls(&Ca::load_or_create(&temp("internet")).unwrap());
+        let (client, server) = tls(&Ca::load_or_create(&temp_dir("internet")).unwrap());
         let (real, seen) = internet(server, plain);
         let store = Arc::new(MapStore::default());
         let p = proxy(Vec::new(), vec![sign_in()], store.clone(), Some(client));
@@ -1466,7 +1460,7 @@ mod tests {
 
     #[test]
     fn boxes_starting_together_get_one_ca() {
-        let dir = temp("one-ca");
+        let dir = temp_dir("one-ca");
         let made: Vec<_> = (0..16).map(|_| dir.clone()).map(|d| std::thread::spawn(move || Ca::load_or_create(&d).unwrap())).collect();
         let made: Vec<Ca> = made.into_iter().map(|t| t.join().unwrap()).collect();
         assert!(made.iter().all(|c| c.cert_pem == made[0].cert_pem && c.key_pem == made[0].key_pem && c.clone_signer().is_ok()));
@@ -1474,7 +1468,7 @@ mod tests {
 
     #[test]
     fn a_box_that_leaves_mid_refresh_does_not_lose_the_new_tokens() {
-        let (client, server) = tls(&Ca::load_or_create(&temp("internet")).unwrap());
+        let (client, server) = tls(&Ca::load_or_create(&temp_dir("internet")).unwrap());
         let (real, _) = internet(server, |b| {
             std::thread::sleep(Duration::from_millis(300));
             plain(b)
@@ -1499,7 +1493,7 @@ mod tests {
 
     #[test]
     fn an_earlier_answer_is_not_taken_for_a_sign_ins() {
-        let (client, server) = tls(&Ca::load_or_create(&temp("internet")).unwrap());
+        let (client, server) = tls(&Ca::load_or_create(&temp_dir("internet")).unwrap());
         let (real, seen) = internet(server, plain);
         let refresh = post("auth.example.com", "grant_type=refresh_token&refresh_token=RT-SENTINEL");
         let first = "GET /echo HTTP/1.1\r\nHost: auth.example.com\r\n\r\n";
@@ -1525,7 +1519,7 @@ mod tests {
 
     #[test]
     fn an_answer_the_proxy_cannot_read_never_reaches_the_box() {
-        let (client, server) = tls(&Ca::load_or_create(&temp("internet")).unwrap());
+        let (client, server) = tls(&Ca::load_or_create(&temp_dir("internet")).unwrap());
         for dress in [(|b| plain(b).replace("Content-Type", "Content-Encoding: br\r\nContent-Type")) as fn(String) -> String, |b| plain(format!("<{b}>")), |b| b] {
             let (real, seen) = internet(server.clone(), dress);
             let p = proxy(Vec::new(), vec![sign_in()], Arc::new(MapStore::default()), Some(client.clone()));
@@ -1537,7 +1531,7 @@ mod tests {
 
     #[test]
     fn another_name_at_a_shared_address_is_relayed_untouched() {
-        let internet_ca = Ca::load_or_create(&temp("internet")).unwrap();
+        let internet_ca = Ca::load_or_create(&temp_dir("internet")).unwrap();
         let (client, server) = tls(&internet_ca);
         let (real, seen) = internet(server, plain);
         let p = proxy(vec![rule()], vec![sign_in()], holding(3_600_000), Some(client.clone()));
@@ -1614,7 +1608,7 @@ mod tests {
             "credentials:\n- service: svc\n  apiKey:\n    name: SVC_KEY\n    inject:\n    - {domain: api.example.com, header: x-api-key, format: \"%s\"}\n  oauth:\n    tokenEndpoint: {host: auth.example.com, path: /oauth/token}\n    resourceHosts: [app.example.com]\n    sentinels: {accessToken: AT-SENTINEL, refreshToken: RT-SENTINEL}\n    credentialFile: {path: ~/.svc.json, template: '{\"a\":\"{{.AccessToken}}\"}'}\n",
         )
         .unwrap();
-        let dir = temp("kit");
+        let dir = temp_dir("kit");
         let grants = Grants::load(&dir);
         let all = ["api.example.com", "app.example.com", "auth.example.com"].map(str::to_owned);
         grants.grant("svc", &all).unwrap();

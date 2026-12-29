@@ -238,8 +238,7 @@ mod tests {
     }
 
     fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("elpis-events-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = elpis_testdir::temp_dir(tag);
         std::fs::create_dir_all(dir.join("state")).unwrap();
         dir
     }
@@ -297,7 +296,6 @@ mod tests {
         // a torn line and a line from a future version are skipped
         std::fs::OpenOptions::new().append(true).open(log_path(&work)).unwrap().write_all(b"{\"seq\":9,\n{\"seq\":9,\"at_ms\":1,\"box_id\":\"x\",\"type\":\"from_the_future\"}\n").unwrap();
         assert_eq!(read_log(&work, 100).len(), 3);
-        let _ = std::fs::remove_dir_all(work.parent().unwrap());
     }
 
     #[test]
@@ -313,6 +311,5 @@ mod tests {
         assert!(current <= MAX_LOG_BYTES, "{current}");
         assert!(log_path(&work).with_extension("jsonl.1").exists());
         assert!(!read_log(&work, 1000).is_empty());
-        let _ = std::fs::remove_dir_all(work.parent().unwrap());
     }
 }

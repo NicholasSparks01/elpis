@@ -131,16 +131,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("elpis-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn a_shared_file_is_made_once_however_many_ask() {
-        let dir = folder("make-once");
+        let dir = elpis_testdir::temp_dir("make-once");
         let out = dir.join("layer.erofs");
         let (makes, waits) = (AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|s| {
@@ -164,18 +157,16 @@ mod tests {
         assert_eq!(makes.load(Ordering::SeqCst), 1);
         assert!(waits.load(Ordering::SeqCst) > 0, "nobody had to wait, so this tested nothing");
         assert!(!out.with_extension("lock").exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_failed_make_lets_the_next_one_try() {
-        let dir = folder("make-again");
+        let dir = elpis_testdir::temp_dir("make-again");
         let out = dir.join("layer.erofs");
         assert!(make_once(&out, &|| out.exists(), &|| (), || bail!("no network")).is_err());
         // A lock file left by a process that died isn't held by anyone
         std::fs::write(out.with_extension("lock"), "").unwrap();
         assert!(make_once(&out, &|| out.exists(), &|| (), || Ok(std::fs::write(&out, "layer")?)).unwrap());
         assert!(!make_once(&out, &|| out.exists(), &|| (), || bail!("made twice")).unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

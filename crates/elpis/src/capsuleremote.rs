@@ -377,10 +377,11 @@ pub fn search_in(registry: &Registry, prefix: &str, query: &str, all_versions: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elpis_testdir::temp_dir;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     const DIGEST: &str = "docker.io/library/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -555,13 +556,6 @@ mod tests {
 
     // ------------------------------------------------------------ helpers
 
-    fn temp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("elpis-remote-test-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
@@ -573,14 +567,14 @@ mod tests {
     }
 
     fn store_with_script(tag: &str, version: &str, payload: bool, script: &str) -> (Store, Built) {
-        let src = temp(&format!("{tag}-src"));
+        let src = temp_dir(&format!("{tag}-src"));
         let payload_yaml = if payload { "[{ from: ./agent, to: /opt/agent }]" } else { "[]" };
         write(
             &src.join("capsule.yaml"),
             &format!("apiVersion: elpis.dev/v1alpha1\nkind: Capsule\nmetadata: {{ name: myteam/tool, version: {version}, description: a tool }}\nspec:\n  runtime: {{ image: {DIGEST}, entrypoint: [run] }}\n  payload: {payload_yaml}\n"),
         );
         write(&src.join("agent/run.sh"), &format!("#!/bin/sh\n{script}\n"));
-        let store = Store::at(temp(&format!("{tag}-store")));
+        let store = Store::at(temp_dir(&format!("{tag}-store")));
         let built = store.build(&src, false).unwrap();
         (store, built)
     }
@@ -602,7 +596,7 @@ mod tests {
         assert!(pushed.uploaded && pushed.digest.starts_with("sha256:"));
         assert!(pushed.reference.ends_with("/myteam/tool:1.0.0"));
 
-        let b = Store::at(temp("rt-b-store"));
+        let b = Store::at(temp_dir("rt-b-store"));
         let got = pull_from(&client(&m, "myteam/tool:1.0.0", None), &b, false, &quiet).unwrap();
         assert_eq!(got.digest, built.digest, "a pulled Capsule has the digest it was pushed with");
         assert_eq!((got.payload_files, got.reference()), (1, "myteam/tool@1.0.0".to_owned()));
@@ -616,7 +610,7 @@ mod tests {
         let m = mock(Auth::Open);
         let (a, built) = store_with("np-a", "1.0.0", false);
         push_to(&client(&m, "myteam/tool:1.0.0", None), &a, &built, false, &quiet).unwrap();
-        let got = pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp("np-b")), false, &quiet).unwrap();
+        let got = pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp_dir("np-b")), false, &quiet).unwrap();
         assert!(got.payload_digest.is_none());
         assert_eq!(got.digest, built.digest);
     }
@@ -635,7 +629,7 @@ mod tests {
         let e = format!("{:#}", push_to(&r, &other, &changed, false, &quiet).unwrap_err());
         assert!(e.contains("immutable") && e.contains("--force"), "{e}");
         assert!(push_to(&r, &other, &changed, true, &quiet).unwrap().uploaded);
-        let got = pull_from(&r, &Store::at(temp("imm-pull")), false, &quiet).unwrap();
+        let got = pull_from(&r, &Store::at(temp_dir("imm-pull")), false, &quiet).unwrap();
         assert_eq!(got.digest, changed.digest);
     }
 
@@ -656,8 +650,8 @@ mod tests {
         let (store, built) = store_with("bearer", "1.0.0", true);
         push_to(&client(&m, "myteam/tool:1.0.0", Some(("user", "pass"))), &store, &built, false, &quiet).unwrap();
         // pulling needs the token too; the token service wants the login
-        assert!(pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp("bearer-anon")), false, &quiet).is_err());
-        pull_from(&client(&m, "myteam/tool:1.0.0", Some(("user", "pass"))), &Store::at(temp("bearer-pull")), false, &quiet).unwrap();
+        assert!(pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp_dir("bearer-anon")), false, &quiet).is_err());
+        pull_from(&client(&m, "myteam/tool:1.0.0", Some(("user", "pass"))), &Store::at(temp_dir("bearer-pull")), false, &quiet).unwrap();
     }
 
     #[test]
@@ -673,9 +667,9 @@ mod tests {
         let m = mock(Auth::Open);
         let image = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:x","size":1},"layers":[]}"#;
         m.state.lock().unwrap().manifests.insert("myteam/tool:1.0.0".into(), image.to_vec());
-        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp("notcap")), false, &quiet).unwrap_err());
+        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp_dir("notcap")), false, &quiet).unwrap_err());
         assert!(e.contains("isn't an Elpis Capsule"), "{e}");
-        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:9.9.9", None), &Store::at(temp("missing")), false, &quiet).unwrap_err());
+        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:9.9.9", None), &Store::at(temp_dir("missing")), false, &quiet).unwrap_err());
         assert!(e.contains("isn't in the registry"), "{e}");
     }
 
@@ -691,9 +685,9 @@ mod tests {
             s.manifests.insert("myteam/tool:2.0.0".into(), body.clone());
             s.manifests.insert("other/thing:1.0.0".into(), body);
         }
-        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:2.0.0", None), &Store::at(temp("mis-a")), false, &quiet).unwrap_err());
+        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:2.0.0", None), &Store::at(temp_dir("mis-a")), false, &quiet).unwrap_err());
         assert!(e.contains("tag 2.0.0") && e.contains("version"), "{e}");
-        let e = format!("{:#}", pull_from(&client(&m, "other/thing:1.0.0", None), &Store::at(temp("mis-b")), false, &quiet).unwrap_err());
+        let e = format!("{:#}", pull_from(&client(&m, "other/thing:1.0.0", None), &Store::at(temp_dir("mis-b")), false, &quiet).unwrap_err());
         assert!(e.contains("doesn't belong in the repository"), "{e}");
     }
 
@@ -702,7 +696,7 @@ mod tests {
         let m = mock(Auth::Open);
         let (store, built) = store_with("pin", "1.0.0", true);
         let pushed = push_to(&client(&m, "myteam/tool:1.0.0", None), &store, &built, false, &quiet).unwrap();
-        let got = pull_from(&client(&m, &format!("myteam/tool@{}", pushed.digest), None), &Store::at(temp("pin-b")), false, &quiet).unwrap();
+        let got = pull_from(&client(&m, &format!("myteam/tool@{}", pushed.digest), None), &Store::at(temp_dir("pin-b")), false, &quiet).unwrap();
         assert_eq!(got.digest, built.digest);
         // a registry that answers a digest with a different manifest is caught
         let other = mock(Auth::Open);
@@ -713,7 +707,7 @@ mod tests {
             let body = s.manifests["myteam/tool:1.0.0"].clone();
             s.manifests.insert(format!("myteam/tool:{}", pushed.digest), body);
         }
-        let e = format!("{:#}", pull_from(&client(&other, &format!("myteam/tool@{}", pushed.digest), None), &Store::at(temp("pin-c")), false, &quiet).unwrap_err());
+        let e = format!("{:#}", pull_from(&client(&other, &format!("myteam/tool@{}", pushed.digest), None), &Store::at(temp_dir("pin-c")), false, &quiet).unwrap_err());
         assert!(e.contains("returned a manifest with digest"), "{e}");
     }
 
@@ -723,7 +717,7 @@ mod tests {
         let (store, built) = store_with("cor", "1.0.0", true);
         push_to(&client(&m, "myteam/tool:1.0.0", None), &store, &built, false, &quiet).unwrap();
         m.state.lock().unwrap().corrupt = built.payload_digest.clone();
-        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp("cor-b")), false, &quiet).unwrap_err());
+        let e = format!("{:#}", pull_from(&client(&m, "myteam/tool:1.0.0", None), &Store::at(temp_dir("cor-b")), false, &quiet).unwrap_err());
         assert!(e.contains("digest mismatch"), "{e}");
     }
 
@@ -758,7 +752,7 @@ mod tests {
         assert_eq!(pushed.signatures, 1);
         assert!(m.state.lock().unwrap().manifests.keys().any(|k| k.ends_with(&signatures_tag(&built.digest))));
 
-        let b = Store::at(temp("sig-b"));
+        let b = Store::at(temp_dir("sig-b"));
         let got = pull_from(&r, &b, false, &quiet).unwrap();
         assert_eq!(b.signatures(&got).len(), 1);
         assert_eq!(verify(&b, &got, &Trust::default()).signatures[0].standing, Standing::Unknown, "arriving from a registry earns no trust");
@@ -783,7 +777,7 @@ mod tests {
         assert!(!again.uploaded && again.signatures == 1, "the Capsule was already there; the signature still goes up");
 
         // a second signer, from another machine's store, adds to the set instead of replacing it
-        let other = Store::at(temp("sig-other"));
+        let other = Store::at(temp_dir("sig-other"));
         let copy = pull_from(&r, &other, false, &quiet).unwrap();
         let (bob, _) = signer();
         other.add_signature(&copy, &sign(&bob, &copy).unwrap()).unwrap();
@@ -810,7 +804,7 @@ mod tests {
         let genuine = sign(&dave, &built).unwrap();
         push_signatures(&r, &built.digest, &[foreign, forged, genuine.clone()]).unwrap();
 
-        let b = Store::at(temp("sig-junk-b"));
+        let b = Store::at(temp_dir("sig-junk-b"));
         let got = pull_from(&r, &b, false, &quiet).unwrap();
         assert_eq!(b.signatures(&got), vec![genuine]);
     }
@@ -830,7 +824,7 @@ mod tests {
         assert!(fetch_signatures(&r, &built.digest).unwrap_err().to_string().contains("isn't an Elpis signature set"));
         // pull still succeeds, reporting that it couldn't read signatures
         let notes = std::cell::RefCell::new(Vec::new());
-        pull_from(&r, &Store::at(temp("sig-wrong-b")), false, &|l: &str| notes.borrow_mut().push(l.to_owned())).unwrap();
+        pull_from(&r, &Store::at(temp_dir("sig-wrong-b")), false, &|l: &str| notes.borrow_mut().push(l.to_owned())).unwrap();
         assert!(notes.borrow().iter().any(|l| l.contains("couldn't read signatures")));
     }
 
@@ -838,12 +832,12 @@ mod tests {
 
     /// Push `myteam/<name>` at `version` with a description to a mock registry under `prefix`.
     fn publish(m: &Mock, prefix: &str, name: &str, version: &str, description: &str, sign_with: Option<&[u8]>) {
-        let src = temp(&format!("pub-{name}-{version}-src"));
+        let src = temp_dir(&format!("pub-{name}-{version}-src"));
         write(
             &src.join("capsule.yaml"),
             &format!("apiVersion: elpis.dev/v1alpha1\nkind: Capsule\nmetadata: {{ name: myteam/{name}, version: {version}, description: \"{description}\" }}\nspec:\n  runtime: {{ image: {DIGEST}, entrypoint: [run] }}\n"),
         );
-        let store = Store::at(temp(&format!("pub-{name}-{version}-store")));
+        let store = Store::at(temp_dir(&format!("pub-{name}-{version}-store")));
         let built = store.build(&src, false).unwrap();
         if let Some(key) = sign_with {
             store.add_signature(&built, &crate::capsulesign::sign(key, &built).unwrap()).unwrap();
@@ -1023,11 +1017,11 @@ mod tests {
     fn a_payload_the_manifest_does_not_declare_is_refused() {
         let (_, built) = store_with("undeclared", "1.0.0", false);
         let manifest = std::fs::read(built.path.join("capsule.yaml")).unwrap();
-        let e = format!("{:#}", Store::at(temp("undeclared-b")).import(&manifest, Some(&evil_tar(|t| file_entry(t, "opt/agent/f", 0o644))), "x", false).unwrap_err());
+        let e = format!("{:#}", Store::at(temp_dir("undeclared-b")).import(&manifest, Some(&evil_tar(|t| file_entry(t, "opt/agent/f", 0o644))), "x", false).unwrap_err());
         assert!(e.contains("doesn't declare"), "{e}");
         let (_, with) = store_with("declared", "1.0.0", true);
         let manifest = std::fs::read(with.path.join("capsule.yaml")).unwrap();
-        let e = format!("{:#}", Store::at(temp("declared-b")).import(&manifest, None, "x", false).unwrap_err());
+        let e = format!("{:#}", Store::at(temp_dir("declared-b")).import(&manifest, None, "x", false).unwrap_err());
         assert!(e.contains("declares a payload"), "{e}");
     }
 

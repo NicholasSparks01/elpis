@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 elpis.workspace = true
+elpis-testdir.workspace = true
 flate2 = "1"
 serde_json.workspace = true
 serde_yaml = "0.9"

@@ -39,7 +39,7 @@ const LIMIT_MB: u64 = 256;
 #[test]
 #[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
 fn a_guest_sending_to_a_remote_that_never_reads_cannot_grow_host_memory() {
-    let b = TestBox::create("never-reads", "alpine:3.20", &["--network", "deny"]);
+    let b = TestBox::create("up", "alpine:3.20", &["--network", "deny"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     // Accept and then never read: the remote's receive buffer fills and stays full
@@ -60,7 +60,7 @@ fn a_guest_sending_to_a_remote_that_never_reads_cannot_grow_host_memory() {
 #[test]
 #[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
 fn a_remote_sending_to_a_guest_that_never_reads_cannot_grow_host_memory() {
-    let b = TestBox::create("never-reads-down", "alpine:3.20", &["--network", "deny"]);
+    let b = TestBox::create("down", "alpine:3.20", &["--network", "deny"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -86,7 +86,7 @@ fn a_remote_sending_to_a_guest_that_never_reads_cannot_grow_host_memory() {
 #[test]
 #[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
 fn a_guest_opening_thousands_of_connections_is_held_to_the_limit() {
-    let b = TestBox::create("many-conns", "alpine:3.20", &["--network", "allow"]);
+    let b = TestBox::create("conns", "alpine:3.20", &["--network", "allow"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     assert!(vm::run(&["policy", "--work", &b.work().to_string_lossy(), "allow", &format!("host.docker.internal:{port}")]).status.success());

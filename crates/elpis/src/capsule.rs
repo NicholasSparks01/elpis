@@ -1092,8 +1092,7 @@ spec:
 
     #[test]
     fn the_lock_round_trips_and_rejects_unknown_fields() {
-        let dir = std::env::temp_dir().join(format!("elpis-lock-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = elpis_testdir::temp_dir("lock");
         let requests = Capsule::parse(&manifest()).unwrap().spec.requests;
         let lock = Lock { capsule: "a/b@1.0.0".into(), digest: "sha256:x".into(), granted: requests.grantable(), requests, credentials_ignored: vec!["anthropic".into()] };
         lock.save(&dir).unwrap();
