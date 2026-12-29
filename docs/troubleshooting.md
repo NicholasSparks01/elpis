@@ -23,6 +23,10 @@
 
 **"sandbox must be started" on Connect.** Harmless at start-up: `Create` hasn't booted the VM yet.
 
+## Pulling an image fails
+
+**"converting to erofs: … invalid chksum @ N" on a large image.** A guest built before `--sort=none` was added to the tools VM's `mkfs.erofs` ran out of room in its `/tmp` on any layer of more than about 1 GB uncompressed, and reported it as a damaged tar. Rebuild the guest with `./scripts/build-guest.sh --install` and pull again; layers already converted are kept.
+
 ## The box starts but misbehaves
 
 **The container root is read-only.** The writable layer was damaged, usually by a hard stop. Stop the box, then make a copy with `create NEW --from BOX` (fresh writable layer), or restore from a template.
@@ -30,6 +34,8 @@
 **Two processes on one box.** Never boot the same box from two programs. `exec` and terminals join the running VM instead; use them.
 
 **Commands with quotes break in PowerShell 5.1.** It strips inner double quotes; wrap the whole command in single quotes.
+
+**Symlinks in a shared folder fail with "Operation not permitted".** Windows only lets a program create symlinks with the symlink privilege, which a normal user gets by turning on Developer Mode (Settings > System > For developers). Without it, tools that make symlinks in a workspace (for example a Python virtualenv) fail. Keep such files inside the box, for example `UV_PROJECT_ENVIRONMENT=/home/agent/venv` for uv, or turn Developer Mode on and restart the box.
 
 **The guest clock is wrong.** The shim resyncs at boot, on resume and on host clock jumps. Set `ELPIS_CLOCK_RESYNC_SECS=60` to also resync periodically.
 
@@ -47,7 +53,11 @@
 
 ## Credentials
 
-**The API returns "invalid key" / 401.** Check `elpis-run secret ls`, then restart the box (secrets apply at start). Each injected request logs a `proxy` line (`HOST: HEADER added for SERVICE`); if none appears for the API host, the request isn't going to a domain the kit lists.
+**The API returns "invalid key" / 401.** Check with `elpis-run secret ls BOX` that a key is stored and that the box is granted it (`secret grant BOX SERVICE`), then restart the box (secrets apply at start). Each injected request logs a `proxy` line (`HOST: HEADER added for SERVICE`); if none appears for the API host, the request isn't going to a domain the kit lists.
+
+**The agent asks to sign in although another box is signed in.** Check `elpis-run secret ls BOX`: the service must show `signed in` and be granted to this box, on all its hosts. Grant it with `secret grant BOX SERVICE` and restart the box. If `secret ls` says the sign-in can't be read, or the box's log says the provider refused the refresh, sign in again inside a box that is allowed the service.
+
+**Signing in fails with "elpis: …".** Elpis withheld the provider's answer, and the message says why. For "a sign-in to another account is already kept", run `elpis-run secret logout SERVICE` first. If Elpis can't read the provider's answer, `secret revoke BOX SERVICE` and restart the box to sign in without Elpis; the tokens then live in the box.
 
 **TLS errors from the agent.** The program doesn't trust the box's system store or `NODE_EXTRA_CA_CERTS`. Point its own CA setting at `/usr/local/share/ca-certificates/elpis-proxy.crt`.
 

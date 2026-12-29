@@ -6,8 +6,8 @@
 //! write, and commands to run once (`setup.install`) or on every boot (`setup.startup`). `kind: sandbox`
 //! kits are agents; `kind: mixin` kits add tools to one (`--with neovim`).
 //!
-//! Not carried over: sbx's credential injection (its proxy adds API keys to matching HTTPS requests; here
-//! the agent signs in or reads keys from the environment itself) and MCP gateways.
+//! What a kit's `credentials` ask for is handled by [`crate::credproxy`] and [`crate::oauth`]. Not carried over: MCP
+//! gateways.
 
 use crate::boxfile::{SetupCommand, SetupFile};
 use crate::registry::{Reference, Registry};
@@ -184,7 +184,7 @@ pub struct InjectSpec {
 }
 
 impl StepSpec {
-    fn to_command(&self) -> SetupCommand {
+    pub fn to_command(&self) -> SetupCommand {
         let argv = match &self.command {
             CommandSpec::Script(s) => vec!["sh".into(), "-c".into(), s.clone()],
             CommandSpec::Argv(a) => a.clone(),

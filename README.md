@@ -1,13 +1,15 @@
+<p align="center"><img src="assets/elpis-icon.png" alt="Elpis: an amphora inside a hexagon" width="128" height="128"></p>
+
 # Elpis
 
-Run coding agents in microVM sandboxes on Windows. Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys that never enter it. Boxes can be saved as templates, and everything is managed from a CLI, a terminal dashboard or a desktop GUI. A Rust workspace:
+Run coding agents in microVM sandboxes on Windows. Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys and sign-ins that never enter it. Boxes can be saved as templates, and everything is managed from a CLI, a terminal dashboard or a desktop GUI. A Rust workspace:
 
 | Crate | What it is |
 |---|---|
-| [`elpis`](crates/elpis) | The engine, a library: drives a containerd shim (`Session`, `Execs`), provides the network stack (`netstack`), the egress policy (`policy`), the credential proxy (`credproxy`, `secrets`), kits (`kits`), image pulls (`registry`), boxes and templates (`workdir`, `boxfile`) |
-| [`elpis-run`](crates/elpis-run) | The CLI: `run AGENT`, `kits`, `pull`, `images`, `ls`, `create`, `rm`, `template`, `policy`, `secret`, `exec`, `attach`, or plain `elpis-run` to boot a work folder |
-| [`elpis-tui`](crates/elpis-tui) | The terminal dashboard: boxes with CPU/RAM, network activity with block/allow, network and filesystem rules, the agent catalog, templates |
-| [`elpis-gui`](crates/elpis-gui) | A desktop GUI (Tauri 2): start VMs, watch logs, open terminals |
+| [`elpis`](crates/elpis) | The engine, a library: drives a containerd shim (`Session`, `Execs`), provides the network stack (`netstack`), the egress policy (`policy`), the credential proxy (`credproxy`, `oauth`, `credgrants`, `secrets`), kits (`kits`), image pulls (`registry`), boxes and templates (`workdir`, `boxfile`) |
+| [`elpis-run`](crates/elpis-run) | The CLI: `run AGENT`, `kits`, `pull`, `images`, `ls`, `create`, `rm`, `template`, `policy`, `secret`, `exec`, `events`, `attach`, or plain `elpis-run` to boot a work folder |
+| [`elpis-tui`](crates/elpis-tui) | The terminal dashboard: boxes with CPU/RAM, network activity with block/allow, network and filesystem rules, the agent catalog, Capsules with their signatures and requests, templates |
+| [`elpis-gui`](crates/elpis-gui) | A desktop GUI (Tauri 2): start VMs, watch logs, open terminals; run, verify, share and sign Capsules |
 | [`elpis-shim`](crates/elpis-shim) | The containerd shim: the VM on **libkrun over WHP**, built on [containerd/nerdbox](https://github.com/containerd/nerdbox)'s guest protocol |
 | [`guest/`](guest) | The VM guest, built with Docker: the kernel, and a rootfs with `vminitd`, `crun` and the `mkfs` tools VM |
 
@@ -75,6 +77,8 @@ Ways to make a box:
 | A template | `create NAME --template T` | **Templates** tab, Enter |
 | A copy of a box | `create NAME --from BOX` | `a` |
 
+A new box starts with no network beyond its kit's own domains (`ask` for a kit box made in the TUI or GUI). `--network ask` or `--network allow` on `run` and `create` picks another start; see [Networking](docs/networking.md#what-a-new-box-starts-with).
+
 Never point two running VMs at the same `rwlayer.img`.
 
 ## The TUI
@@ -91,7 +95,7 @@ elpis-tui.exe
   - **Logs:** the engine, network and shim log, including the kit's setup steps.
   - **Agents** (all boxes): the kits on Docker Hub (`docker.io/sbx`), agents first, with what's pulled. Enter makes a box (name + workspace folder), `p` pulls only, `R` refreshes the list.
   - **Templates** (all boxes): saved templates. Enter makes a box from one, `d` deletes it. `T` saves the selected (stopped) box as a template.
-- **Keys:** `s`/`x` start and stop, `Enter` toggles, `o` the box's agent and `t` a shell (both open in Windows Terminal), `a` copy the box, `X` delete it, `Tab`/`1`–`7` tabs, arrows or `hjkl`, `r` rescan, `q` quit (stops running boxes). The mouse works on cards, tabs and rows.
+- **Keys:** `s`/`x` start and stop, `Enter` toggles, `o` the box's agent and `t` a shell (both open in Windows Terminal), `a` copy the box, `X` delete it, `Tab`/`1`–`9` tabs, arrows or `hjkl`, `r` rescan, `q` quit (stops running boxes). The mouse works on cards, tabs and rows.
 
 VMs run inside the TUI process, so quitting it stops them.
 
@@ -115,7 +119,7 @@ elpis-run.exe secret set anthropic
 ```
 
 ```bash
-elpis-run.exe secret ls
+elpis-run.exe secret grant mybox anthropic
 ```
 
 Like `sbx secret set`, this stores an API key for a kit **service** (`anthropic`, `openai`, `github`, `google`, `groq`, `openrouter`, `xai`, …) in Windows Credential Manager. The key never enters a box:
@@ -124,12 +128,13 @@ Like `sbx secret set`, this stores an API key for a kit **service** (`anthropic`
 
 To make that work:
 - **CA:** elpis makes a CA once (`%USERPROFILE%\elpis\proxy`). At each start it installs that CA in the box's trust store and sets `NODE_EXTRA_CA_CERTS`.
-- **Scope:** only the kit's listed domains are intercepted, and only for services with a stored secret. Everything else passes through untouched.
+- **Scope:** only the kit's listed domains are intercepted, and only for services with a stored secret that this box was granted. Everything else passes through untouched.
 - **Network:** this needs `--net` (the TUI and `run` always use it).
+- **Grants:** a box starts with no keys or sign-ins. `run` asks before a box first uses a key or sign-in; `secret grant`, `secret revoke` and `secret ls BOX` (or the Keys tab) change and show it. See [Credentials](docs/credentials.md#which-boxes-may-use-a-key).
 
 A secret applies to boxes started after it's set. `secret rm SERVICE` removes it.
 
-**Subscription sign-in** (a Claude or ChatGPT plan): sign in once inside a box the way the agent normally does. The proxy keeps the real tokens on the host, gives the agent placeholders, swaps them on each request and handles refreshes. Boxes made later start signed in. `secret logout SERVICE` forgets it. See [docs/credentials.md](docs/credentials.md).
+**Subscription sign-in** (a Claude or ChatGPT plan): allow the box the service, then sign in inside it the way the agent normally does. The proxy keeps the real tokens on the host, gives the agent placeholders, swaps them on each request and handles refreshes. Other boxes you allow the service start signed in. `secret logout SERVICE` forgets it. See [Credentials](docs/credentials.md#subscription-sign-ins).
 
 ## Docker inside the box
 

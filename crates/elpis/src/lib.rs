@@ -10,17 +10,28 @@
 //! Inputs: <work>\bundle\config.json, <work>\rootfs.json, <work>\rwlayer.img, made by hand or by
 //! [`workdir::create_box`] from an sbx kit ([`kits`]), a pulled image ([`registry`]) or a template.
 
+pub mod b64;
+pub mod backend;
 pub mod boxfile;
+pub mod capsule;
+pub mod capsuleremote;
+pub mod capsulerun;
+pub mod capsulesign;
+pub mod capsulestore;
 pub mod console;
+pub mod credgrants;
 pub mod credproxy;
-pub mod oauth;
+pub mod dnsmap;
+pub mod eventbus;
 pub mod events;
 pub mod exec;
 pub mod hostports;
 pub mod kits;
+pub mod lifecycle;
 pub mod log;
 pub mod mkfs;
 pub mod netstack;
+pub mod oauth;
 pub mod pb;
 pub mod policy;
 pub mod registry;

@@ -1,0 +1,226 @@
+Windows virtio-fs: reject guest names that leave the share or pick an NTFS stream.
+
+The passthrough joined guest-supplied names onto host paths with Path::join.
+On Windows a name such as "C:", "\x" or "\\?\D:\x" carries a prefix or root and
+replaces the base, so a lookup could open host paths outside the share; ":"
+also addresses alternate data streams. Validate every name as a single plain
+component before it reaches the host (lookup reports ENOENT, other ops EINVAL),
+check the joined path stays a direct child, and validate xattr stream names.
+
+diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
+index c10b9628..5db09251 100644
+--- a/src/devices/src/virtio/fs/windows/passthrough.rs
++++ b/src/devices/src/virtio/fs/windows/passthrough.rs
+@@ -262,6 +262,40 @@ fn cstr_to_path(name: &CStr) -> PathBuf {
+     PathBuf::from(String::from_utf8_lossy(name.to_bytes()).as_ref())
+ }
+ 
++/// Validate a single path component sent by the guest. Names are joined onto
++/// host paths, and on Windows `Path::join` *replaces* the base when the name
++/// has a prefix or root (`C:`, `\\?\..`, `\\server\..`, `\x`), so an
++/// unchecked name can address host files outside the share. `:` would also
++/// select an NTFS alternate data stream. Reject all of those, plus `.`/`..`
++/// (callers that support them handle them before getting here).
++fn guest_name(name: &CStr) -> io::Result<PathBuf> {
++    let bytes = name.to_bytes();
++    let invalid = || io::Error::from_raw_os_error(linux_errno_raw(libc::EINVAL));
++    if bytes == b"." || bytes == b".." || has_bad_name_byte(bytes) {
++        return Err(invalid());
++    }
++    let path = cstr_to_path(name);
++    let mut comps = path.components();
++    match (comps.next(), comps.next()) {
++        (Some(std::path::Component::Normal(_)), None) => Ok(path),
++        _ => Err(invalid()),
++    }
++}
++
++/// `parent` joined with a validated guest name; never leaves `parent`.
++fn join_guest_name(parent: &Path, name: &CStr) -> io::Result<PathBuf> {
++    let child = parent.join(guest_name(name)?);
++    if child.parent() != Some(parent) {
++        return Err(io::Error::from_raw_os_error(linux_errno_raw(libc::EINVAL)));
++    }
++    Ok(child)
++}
++
++/// Empty, or holds a separator, a drive/stream `:` or a control character.
++fn has_bad_name_byte(bytes: &[u8]) -> bool {
++    bytes.is_empty() || bytes.iter().any(|&b| matches!(b, b'/' | b'\\' | b':') || b < 0x20)
++}
++
+ const FILETIME_UNIX_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+ const FILETIME_TICKS_PER_SEC: i64 = 10_000_000;
+ const FILETIME_NSEC_PER_TICK: i64 = 100;
+@@ -768,11 +802,16 @@ fn clear_suid_sgid(mode: u32) -> u32 {
+ }
+ 
+ // ADS-backed generic xattr helpers
+-fn ads_xattr_path(base: &Path, name: &CStr) -> PathBuf {
++fn ads_xattr_path(base: &Path, name: &CStr) -> io::Result<PathBuf> {
++    // The name becomes a stream name; `:`, `\` or `/` would let it pick
++    // another stream type or path.
++    if has_bad_name_byte(name.to_bytes()) {
++        return Err(io::Error::from_raw_os_error(linux_errno_raw(libc::EINVAL)));
++    }
+     let attr_name = name.to_string_lossy();
+     let mut s = base.as_os_str().to_os_string();
+     s.push(format!(":{}", attr_name));
+-    PathBuf::from(s)
++    Ok(PathBuf::from(s))
+ }
+ 
+ fn ads_list_streams(path: &Path) -> io::Result<Vec<String>> {
+@@ -985,7 +1024,7 @@ fn open_by_id(root_handle: HANDLE, file_index: u64, flags: &OpenFlags) -> io::Re
+ 
+ /// Open a child entry relative to a parent handle by name.
+ fn open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::Result<HANDLE> {
+-    let name_path = cstr_to_path(name);
++    let name_path = guest_name(name)?;
+     let mut wide: Vec<u16> = name_path.as_os_str().encode_wide().collect();
+     wide.push(0);
+     let byte_len = (wide.len() - 1) * 2;
+@@ -1298,8 +1337,9 @@ impl PassthroughFs {
+             });
+         }
+         let parent_data = self.inode_data(parent)?;
+-        let child_name = cstr_to_path(name);
+-        let child_path = parent_data.get_path().join(&child_name);
++        // No host file can have such a name, so report it as absent.
++        let child_path = join_guest_name(&parent_data.get_path(), name)
++            .map_err(|_| io::Error::from_raw_os_error(linux_errno_raw(libc::ENOENT)))?;
+ 
+         let flags = OpenFlags {
+             desired_access: FILE_READ_ATTRIBUTES,
+@@ -1923,7 +1963,7 @@ impl FileSystem for PassthroughFs {
+             write_ads_by_handle(child_g.as_raw(), OVERRIDE_STAT_STREAM, stat_str.as_bytes())?;
+         }
+ 
+-        let child_path = parent_data.get_path().join(cstr_to_path(name));
++        let child_path = join_guest_name(&parent_data.get_path(), name)?;
+         self.entry_from_handle(
+             &ctx,
+             parent,
+@@ -2330,7 +2370,7 @@ impl FileSystem for PassthroughFs {
+         }
+ 
+         let parent_path = self.inode_path(parent)?;
+-        let link_path = parent_path.join(cstr_to_path(name));
++        let link_path = join_guest_name(&parent_path, name)?;
+         let target = cstr_to_path(linkname);
+ 
+         // Windows requires knowing if a symlink target is a file or a directory.
+@@ -2415,7 +2455,7 @@ impl FileSystem for PassthroughFs {
+             write_ads_by_handle(child_g.as_raw(), OVERRIDE_STAT_STREAM, stat_str.as_bytes())?;
+         }
+ 
+-        let child_path = parent_data.get_path().join(cstr_to_path(name));
++        let child_path = join_guest_name(&parent_data.get_path(), name)?;
+         self.entry_from_handle(
+             &ctx,
+             parent,
+@@ -2471,8 +2511,8 @@ impl FileSystem for PassthroughFs {
+         newname: &CStr,
+         flags: u32,
+     ) -> io::Result<()> {
+-        let old_path = self.inode_path(olddir)?.join(cstr_to_path(oldname));
+-        let new_path = self.inode_path(newdir)?.join(cstr_to_path(newname));
++        let old_path = join_guest_name(&self.inode_path(olddir)?, oldname)?;
++        let new_path = join_guest_name(&self.inode_path(newdir)?, newname)?;
+ 
+         // RENAME_EXCHANGE (Swap two files)
+         if (flags as i32 & LINUX_RENAME_EXCHANGE) != 0 {
+@@ -2514,7 +2554,7 @@ impl FileSystem for PassthroughFs {
+         newname: &CStr,
+     ) -> io::Result<Entry> {
+         let existing = self.inode_path(inode)?;
+-        let new_path = self.inode_path(newparent)?.join(cstr_to_path(newname));
++        let new_path = join_guest_name(&self.inode_path(newparent)?, newname)?;
+ 
+         // Note: fs::hard_link wraps CreateHardLinkW. If the target already exists,
+         // it fails with an error that win_err_to_linux perfectly maps to EEXIST.
+@@ -2564,7 +2604,7 @@ impl FileSystem for PassthroughFs {
+         }
+ 
+         let parent_data = self.inode_data(parent)?;
+-        let child_path = parent_data.get_path().join(cstr_to_path(name));
++        let child_path = join_guest_name(&parent_data.get_path(), name)?;
+ 
+         let wb = self.writeback.load(Ordering::Relaxed);
+         let mut oflags = parse_linux_open_flags(flags as i32 | LINUX_O_CREAT, wb);
+@@ -2826,7 +2866,7 @@ impl FileSystem for PassthroughFs {
+         }
+ 
+         let path = self.inode_path(inode)?;
+-        let stream = ads_xattr_path(&path, name);
++        let stream = ads_xattr_path(&path, name)?;
+ 
+         if flags & XATTR_CREATE != 0 && stream.exists() {
+             return Err(io::Error::from_raw_os_error(linux_errno_raw(libc::EEXIST)));
+@@ -2857,7 +2897,7 @@ impl FileSystem for PassthroughFs {
+         }
+ 
+         let path = self.inode_path(inode)?;
+-        let stream = ads_xattr_path(&path, name);
++        let stream = ads_xattr_path(&path, name)?;
+ 
+         let data = fs::read(&stream).map_err(|e| {
+             let code = e.raw_os_error().unwrap_or(0) as u32;
+@@ -2918,7 +2958,7 @@ impl FileSystem for PassthroughFs {
+         }
+ 
+         let path = self.inode_path(inode)?;
+-        let stream = ads_xattr_path(&path, name);
++        let stream = ads_xattr_path(&path, name)?;
+ 
+         fs::remove_file(&stream).map_err(|e| {
+             let code = e.raw_os_error().unwrap_or(0) as u32;
+@@ -3111,3 +3151,48 @@ impl FileSystem for PassthroughFs {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod guest_name_tests {
++    use super::*;
++    use std::ffi::CString;
++
++    fn name(s: &str) -> CString {
++        CString::new(s).unwrap()
++    }
++
++    #[test]
++    fn join_replaces_the_base_for_prefixed_names() {
++        // The bug this guards against: std joins these onto the drive or root, not the share.
++        let root = Path::new(r"C:\share\dir");
++        for n in ["C:", r"\x", r"\\?\D:\x", r"\\server\s\x"] {
++            assert!(!root.join(n).starts_with(root), "{n:?}");
++        }
++    }
++
++    #[test]
++    fn accepts_plain_names() {
++        let root = Path::new(r"C:\share\dir");
++        for n in ["a", "file.txt", ".hidden", "...", "a b", "\u{e9}t\u{e9}"] {
++            assert_eq!(join_guest_name(root, &name(n)).unwrap(), root.join(n), "{n}");
++        }
++    }
++
++    #[test]
++    fn rejects_names_that_leave_the_parent_or_pick_a_stream() {
++        let root = Path::new(r"C:\share\dir");
++        for n in ["", ".", "..", "C:", "c:x", "a:b", "file:stream", "file::$DATA", r"\x", r"\?\C:\x", r"\server\s", r"..\x", "a/b", "/etc", "a\u{1}"] {
++            assert!(join_guest_name(root, &name(n)).is_err(), "{n:?} accepted");
++            assert!(guest_name(&name(n)).is_err(), "{n:?} accepted");
++        }
++    }
++
++    #[test]
++    fn xattr_names_cannot_escape_the_stream() {
++        let base = Path::new(r"C:\share\f");
++        assert!(ads_xattr_path(base, &name("user.x")).is_ok());
++        for n in ["", "user:$DATA", r"a\b", "a/b"] {
++            assert!(ads_xattr_path(base, &name(n)).is_err(), "{n:?} accepted");
++        }
++    }
++}

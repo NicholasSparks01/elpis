@@ -11,7 +11,7 @@ use elpis::session::debug_root;
 use elpis::boxfile::{BoxFile, PortMap};
 use elpis::workdir::{self, NewBox, Source};
 use elpis::ttrpc::Client;
-use elpis::{Color, Config, Log, Session, ShimLog, console};
+use elpis::{Color, Config, Log, ShimLog, console};
 use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
@@ -62,8 +62,26 @@ enum Command {
         #[command(subcommand)]
         action: TemplateAction,
     },
+    /// Build, run, share, sign and verify Capsules: portable agent packages (see docs/capsules.md)
+    Capsule {
+        #[command(subcommand)]
+        action: CapsuleAction,
+    },
     /// Hosts a running box is waiting on (policy default "ask"); answer with `policy --work … allow|deny HOST`
     Approvals { r#box: String },
+    /// A box's event stream: state changes, network decisions, credential use, exit (see docs/cli.md)
+    Events {
+        r#box: String,
+        /// How many of the latest events to show first
+        #[arg(short = 'n', long, default_value_t = 20)]
+        last: usize,
+        /// Keep running and print new events as they happen
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// One JSON object per line instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a command in a box, like `sbx exec` (starting the box for it if it isn't running)
     Exec(ExecArgs),
     /// List, add or remove a box's published ports (saved in box.json; applied when the box starts)
@@ -113,6 +131,12 @@ struct AgentArgs {
     /// Stop the box this many seconds after its last terminal closes; 0 keeps it running [default: 30]
     #[arg(long, value_name = "SECONDS")]
     auto_stop: Option<u64>,
+    /// Network a new box starts with: deny (only a kit's own domains; the default), ask (hold each new host for an answer) or allow (open)
+    #[arg(long, value_name = "POLICY", value_parser = ["deny", "ask", "allow"])]
+    network: Option<String>,
+    /// Let the box use your stored key for SERVICE, on the hosts its kit lists (repeatable; see `secret`)
+    #[arg(long, value_name = "SERVICE")]
+    secret: Vec<String>,
 }
 
 #[derive(Args)]
@@ -156,6 +180,12 @@ struct CreateArgs {
     /// Stop the box this many seconds after its last terminal closes; 0 keeps it running [default: 30]
     #[arg(long, value_name = "SECONDS")]
     auto_stop: Option<u64>,
+    /// Network a new box starts with: deny (only a kit's own domains; the default), ask (hold each new host for an answer) or allow (open)
+    #[arg(long, value_name = "POLICY", value_parser = ["deny", "ask", "allow"])]
+    network: Option<String>,
+    /// Let the box use your stored key for SERVICE, on the hosts its kit lists (repeatable; see `secret`)
+    #[arg(long, value_name = "SERVICE")]
+    secret: Vec<String>,
 }
 
 #[derive(Args)]
@@ -190,12 +220,175 @@ enum SecretAction {
         #[arg(long)]
         value: Option<String>,
     },
-    /// List the services with an API key stored or a sign-in kept
-    Ls,
-    /// Remove a service's API key
+    /// List the services with a secret stored or a sign-in kept; with BOX, those its kit can use and whether it may
+    Ls { r#box: Option<String> },
+    /// Remove a service's secret
     Rm { service: String },
-    /// Forget a service's subscription sign-in (made by signing in inside a box)
+    /// Forget a subscription sign-in made in a box (it isn't ended at the provider; do that on their site)
     Logout { service: String },
+    /// Let a box use the stored key or sign-in for each SERVICE, on the hosts its kit lists (applies when it next starts)
+    Grant {
+        r#box: String,
+        #[arg(required = true)]
+        service: Vec<String>,
+    },
+    /// Stop a box using the key or sign-in for each SERVICE (applies at its next request, even while it runs)
+    Revoke {
+        r#box: String,
+        #[arg(required = true)]
+        service: Vec<String>,
+    },
+}
+
+#[derive(Args)]
+struct CapsuleRunArgs {
+    /// NAME or NAME@VERSION of a built Capsule
+    reference: String,
+    /// Folder to share as the workspace [default: the current folder, for a Capsule that has a workspace]
+    workspace: Option<PathBuf>,
+    /// Box name [default: CAPSULE-FOLDER]
+    #[arg(long)]
+    name: Option<String>,
+    /// Grant everything the Capsule asks for without asking
+    #[arg(long)]
+    yes: bool,
+    /// Run it even though your trust policy requires a signature from a trusted key and it has none
+    #[arg(long)]
+    allow_unsigned: bool,
+    /// Open a shell instead of the agent
+    #[arg(long)]
+    shell: bool,
+    #[arg(long)]
+    cpus: Option<u32>,
+    /// Memory in MB
+    #[arg(long)]
+    memory: Option<u64>,
+    /// Publish a port the Capsule declares to Windows: [IP:]HOST:BOX, e.g. 8080:3000 (repeatable)
+    #[arg(short = 'p', long = "publish", value_name = "[IP:]HOST:BOX")]
+    publish: Vec<String>,
+    /// Stop the box this many seconds after its last terminal closes; 0 keeps it running [default: the Capsule's]
+    #[arg(long, value_name = "SECONDS")]
+    auto_stop: Option<u64>,
+}
+
+#[derive(Subcommand)]
+enum TrustAction {
+    /// Trust a public key to vouch for Capsules in the named namespaces
+    Add {
+        /// A label for it in reports
+        name: String,
+        /// ed25519:… as printed by the signer's `capsule keygen` / `capsule keys`
+        public_key: String,
+        /// A namespace this key may vouch for (repeatable); '*' for all. Required: a key trusted for one team
+        /// must not be able to vouch for another's Capsules
+        #[arg(long = "namespace", required = true, value_name = "NS")]
+        namespaces: Vec<String>,
+    },
+    /// List trusted keys and the policy
+    Ls,
+    /// Stop trusting a key
+    Rm { name: String },
+    /// `on`: `capsule run` refuses Capsules without a signature from a trusted key; `off`: it only says so
+    Require { mode: String },
+}
+
+#[derive(Subcommand)]
+enum CapsuleAction {
+    /// Validate a Capsule folder and store it as NAME@VERSION (a version is immutable)
+    Build {
+        /// The Capsule folder, or its capsule.yaml
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Replace this version if it was built with different content
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show what a Capsule runs and what it asks for: a built NAME[@VERSION], a folder, or with --remote a registry reference
+    Inspect {
+        target: String,
+        /// Print the manifest as JSON
+        #[arg(long)]
+        json: bool,
+        /// TARGET is REGISTRY/NAMESPACE/NAME:VERSION; reads only the manifest, not the payload
+        #[arg(long)]
+        remote: bool,
+    },
+    /// List built Capsules
+    #[command(alias = "list")]
+    Ls,
+    /// Make a box from a built Capsule (asking what to grant it) and open its agent
+    Run(CapsuleRunArgs),
+    /// Find Capsules by words in their names and descriptions: in your store, or with --registry in a registry
+    Search {
+        /// Words to look for; all of them must match
+        query: Vec<String>,
+        /// Search this registry (REGISTRY or REGISTRY/PREFIX) instead of your store. Needs a registry that lists
+        /// its repositories. Defaults to $ELPIS_CAPSULE_REGISTRY when that is set
+        #[arg(long)]
+        registry: Option<String>,
+        /// Search your store even if a registry is set
+        #[arg(long, conflicts_with = "registry")]
+        local: bool,
+        /// Every version (up to 10 per Capsule), not just the newest
+        #[arg(long)]
+        all_versions: bool,
+    },
+    /// Start your own Capsule from one: an editable folder with its lineage recorded (a registry reference is pulled first)
+    Fork {
+        /// NAME[@VERSION] of a built Capsule, or REGISTRY/NAMESPACE/NAME:VERSION to pull and fork
+        source: String,
+        /// The fork's name: NAMESPACE/NAME, different from the original's
+        name: String,
+        /// Where to write the folder [default: ./NAME]
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The fork's version [default: 0.1.0]
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Make a signing key: the private half goes into Credential Manager, the public key is printed to share
+    Keygen { name: String },
+    /// List this machine's signing keys with their public keys
+    Keys,
+    /// Sign a built Capsule: vouch for its exact contents and the git state it was built from
+    Sign {
+        /// NAME@VERSION of a built Capsule
+        reference: String,
+        /// The signing key's name (see `capsule keys`)
+        #[arg(long)]
+        key: String,
+    },
+    /// Check a built Capsule: its files, its payload, and its signatures against your trust policy
+    Verify {
+        reference: String,
+        /// Fail unless a key you trust has signed it (your policy's `require` setting already does this when on)
+        #[arg(long)]
+        require_signed: bool,
+    },
+    /// Choose whose signatures you trust
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
+    /// Upload a built Capsule to an OCI registry as REGISTRY[/PREFIX]/NAMESPACE/NAME:VERSION
+    Push {
+        /// NAME@VERSION of a built Capsule
+        reference: String,
+        /// Registry, with an optional path: registry.example.com or registry.example.com/team
+        to: String,
+        /// Overwrite a release that exists with different content
+        #[arg(long)]
+        force: bool,
+    },
+    /// Download a Capsule from a registry into the local store (REGISTRY/NAMESPACE/NAME:VERSION, or @sha256:… to pin)
+    Pull {
+        reference: String,
+        /// Replace a stored version that has different content
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove one built version (NAME@VERSION)
+    Rm { reference: String },
 }
 
 #[derive(Subcommand)]
@@ -317,10 +510,12 @@ fn main() {
                 0
             }),
             Some(Command::Template { action }) => template(action),
+            Some(Command::Capsule { action }) => capsule(action, &log).await,
             Some(Command::Secret { action }) => secret(action),
             Some(Command::Ports { r#box, publish, unpublish }) => ports(&r#box, &publish, &unpublish),
             Some(Command::Exec(args)) => exec(args).await,
             Some(Command::Approvals { r#box }) => approvals(&r#box),
+            Some(Command::Events { r#box, last, follow, json }) => events(&r#box, last, follow, json).await,
             None => run(cli.run, &log).await,
         };
         result.unwrap_or_else(|e| {
@@ -358,7 +553,7 @@ async fn run(args: RunArgs, log: &Log) -> Result<i32> {
         });
     }
 
-    let mut session = Session::start(config, log.clone()).await?;
+    let mut session = elpis::backend::start(config, log.clone()).await?;
     let execs = session.execs();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await; // let the container's startup output print first
     for command in &args.exec {
@@ -409,6 +604,9 @@ fn policy(args: PolicyArgs) -> Result<i32> {
     }
     let file = policy.snapshot();
     println!("{}  (default {})", Policy::path_for(&work).display(), file.default);
+    if let Some(fault) = policy.fault() {
+        println!("  this policy can't be used ({fault}); the box is denied everything until it is fixed or deleted");
+    }
     for r in &file.rules {
         println!("  {:>3}  {:<5}  {:<40}  added {}", r.id, r.action, r.pattern, r.created);
     }
@@ -476,7 +674,16 @@ async fn create(args: CreateArgs) -> Result<PathBuf> {
     };
     let docker_size = args.docker_size.as_deref().map(workdir::parse_size).transpose()?;
     let ports = args.publish.iter().map(|p| PortMap::parse(p)).collect::<Result<Vec<_>>>()?;
-    let new = NewBox { workspace, cpus: args.cpus, memory_mb: args.memory, docker, docker_size, ports, ..NewBox::new(args.name.clone(), source) };
+    let network = args
+        .network
+        .as_deref()
+        .map(|n| match n {
+            "ask" => elpis::policy::Action::Ask,
+            "allow" => elpis::policy::Action::Allow,
+            _ => elpis::policy::Action::Deny,
+        })
+        .map(elpis::policy::NetProfile::from);
+    let new = NewBox { workspace, cpus: args.cpus, memory_mb: args.memory, docker, docker_size, ports, network, credentials: args.secret, ..NewBox::new(args.name.clone(), source) };
     let work = tokio::task::spawn_blocking(move || workdir::create_box(new)).await??;
     if let Some(secs) = args.auto_stop {
         let mut file = BoxFile::load_or_default(&work);
@@ -525,6 +732,8 @@ async fn run_agent(args: AgentArgs, log: &Log) -> Result<i32> {
                 docker_size: args.docker_size.clone(),
                 publish: args.publish.clone(),
                 auto_stop: args.auto_stop,
+                network: args.network.clone(),
+                secret: args.secret.clone(),
             })
             .await?
         }
@@ -536,6 +745,10 @@ async fn run_agent(args: AgentArgs, log: &Log) -> Result<i32> {
         let new: Vec<String> = args.publish.iter().filter(|p| PortMap::parse(p).is_ok_and(|p| !saved.contains(&p))).cloned().collect();
         ports(&name, &new, &[])?;
     }
+    if !created && !args.secret.is_empty() {
+        grant_keys(&work, &args.secret)?;
+    }
+    ask_about_keys(&work)?;
     start_and_open(&work, args.shell, log).await
 }
 
@@ -549,7 +762,7 @@ async fn start_and_open(work: &Path, shell: bool, log: &Log) -> Result<i32> {
         (false, Some(agent)) => agent,
         _ => workdir::shell_command(work),
     };
-    let session = Session::start(config, log.clone()).await?;
+    let session = elpis::backend::start(config, log.clone()).await?;
     session.execs().run_tty(&command, &work.join("tty-session.log")).await;
     // Other terminals attached to this box (from the TUI, or `exec -it`) keep it running, then the auto-stop
     // grace period applies, as sbx keeps a sandbox for about 30 s after its last session
@@ -621,7 +834,7 @@ async fn exec(args: ExecArgs) -> Result<i32> {
             config.network = true;
             config.shim_log = ShimLog::Off;
             config.stdio = false;
-            let session = Session::start(config, quiet.clone()).await.map_err(|e| {
+            let session = elpis::backend::start(config, quiet.clone()).await.map_err(|e| {
                 eprintln!("elpis: couldn't start {}: {e:#}", args.r#box);
                 e
             })?;
@@ -682,23 +895,87 @@ fn images() -> Result<i32> {
 }
 
 fn boxes() -> Result<i32> {
+    use elpis::lifecycle::{BoxState, observe};
     for b in workdir::list() {
+        let found = observe(&b.path);
+        // A box run by an older version has no lifecycle record, but its disk is still in use
         let busy = workdir::file_busy(&b.path.join("rwlayer.img"));
+        let state = match found.as_ref().map(|o| o.state) {
+            Some(s) if s.is_live() || matches!(s, BoxState::Recovery | BoxState::Failed) => s.to_string(),
+            _ if busy => "running".to_owned(),
+            Some(s) => s.to_string(),
+            None => "stopped".to_owned(),
+        };
         println!(
             "  {:<28} {:<8} {} vCPU  {:>5} MB  {}{}",
             b.name,
-            if busy { "running" } else { "stopped" },
+            state,
             b.cpus.unwrap_or(0),
             b.memory_mb.unwrap_or(0),
             b.source.as_deref().unwrap_or("prepared"),
             if b.docker { " + docker" } else { "" }
         );
+        if let Some(detail) = found.as_ref().and_then(|o| o.detail.as_deref()).filter(|_| state == "failed" || state == "recovery") {
+            println!("      {detail}");
+        }
     }
     Ok(0)
 }
 
+/// `events`: what has happened to a box, from the file its owner appends to (so it works from any process).
+async fn events(name: &str, last: usize, follow: bool, json: bool) -> Result<i32> {
+    let work = box_path(name)?;
+    let show = |e: &elpis::eventbus::Event| {
+        if json {
+            println!("{}", serde_json::to_string(e).unwrap_or_default());
+        } else {
+            println!("  {}", describe_event(e));
+        }
+    };
+    let mut seen: Option<(u64, u64)> = None;
+    for e in elpis::eventbus::read_log(&work, last) {
+        show(&e);
+        seen = Some((e.at_ms, e.seq));
+    }
+    if !follow {
+        if seen.is_none() && !json {
+            println!("  no events recorded for {name} yet");
+        }
+        return Ok(0);
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        for e in elpis::eventbus::read_log(&work, 10_000) {
+            if seen.is_none_or(|s| (e.at_ms, e.seq) > s) {
+                show(&e);
+                seen = Some((e.at_ms, e.seq));
+            }
+        }
+    }
+}
+
+/// One line for an event: local time, what happened, to what.
+fn describe_event(e: &elpis::eventbus::Event) -> String {
+    use elpis::eventbus::ElpisEvent::*;
+    let secs = e.at_ms / 1000;
+    let clock = format!("{:02}:{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    let dest = |d: &elpis::eventbus::Destination| format!("{} ({})", d.host, d.rule.as_deref().map_or("default".to_owned(), |r| format!("rule {r}")));
+    let what = match &e.event {
+        BoxCreated { source } => format!("created from {source}"),
+        StateChanged { from, to, reason } => format!("{from} -> {to}{}", reason.as_deref().map_or(String::new(), |r| format!(": {r}"))),
+        VmStarted { boot_ms } => format!("VM started in {boot_ms} ms"),
+        AgentStarted => "agent started".to_owned(),
+        NetworkAllowed { destination } => format!("allowed {}", dest(destination)),
+        NetworkBlocked { destination } => format!("blocked {}", dest(destination)),
+        NetworkAsked { destination } => format!("waiting for approval: {}", destination.host),
+        CredentialUsed { service, host } => format!("{service} credential added for {host}"),
+        BoxExited { status } => format!("exited with status {status}"),
+    };
+    format!("{clock} UTC  {what}")
+}
+
 /// `sbx secret`: API keys for the credential proxy, kept in Windows Credential Manager. Boxes made from a kit
-/// get each stored service's key added to their HTTPS requests; the box itself only sees `proxy-managed`.
+/// get the keys they were granted added to their HTTPS requests; the box itself only sees `proxy-managed`.
 fn secret(action: SecretAction) -> Result<i32> {
     match action {
         SecretAction::Set { service, value } => {
@@ -710,18 +987,34 @@ fn secret(action: SecretAction) -> Result<i32> {
             if value.is_empty() {
                 anyhow::bail!("empty secret; nothing stored");
             }
-            if service.ends_with(".oauth") {
-                anyhow::bail!("sign-ins are kept by signing in inside a box, not set by hand");
-            }
             elpis::secrets::set(&service, value)?;
-            println!("stored the {service} secret; boxes started from now on use it");
+            println!("stored the {service} secret");
+            if elpis::credgrants::grantable(&service) {
+                println!("a box uses it only if you let it: elpis-run secret grant BOX {service}");
+            }
         }
-        SecretAction::Ls => {
+        SecretAction::Ls { r#box: Some(name) } => box_keys(&name)?,
+        SecretAction::Grant { r#box, service } => grant_keys(&box_path(&r#box)?, &service)?,
+        SecretAction::Revoke { r#box, service } => {
+            let grants = elpis::credgrants::Grants::load(&box_path(&r#box)?);
+            for s in &service {
+                println!("{}", if grants.revoke(s)? { format!("{} may no longer use {s}", r#box) } else { format!("{} wasn't granted {s}", r#box) });
+            }
+        }
+        SecretAction::Ls { r#box: None } => {
             for s in elpis::secrets::list() {
-                match s.strip_suffix(".oauth") {
-                    Some(service) => println!("{service}	{}", elpis::oauth::describe(service).unwrap_or_else(|| "sign-in (unreadable)".into())),
-                    None => println!("{s}	API key"),
-                }
+                println!("{s}");
+            }
+            let sign_ins = elpis::oauth::FileStore::in_data_folder();
+            for s in sign_ins.list() {
+                println!("{s:<16} {}", sign_ins.describe(&s));
+            }
+        }
+        SecretAction::Logout { service } => {
+            if elpis::oauth::FileStore::in_data_folder().forget(&service)? {
+                println!("forgot the {service} sign-in; boxes stop using it at their next request");
+            } else {
+                println!("no {service} sign-in is kept");
             }
         }
         SecretAction::Rm { service } => {
@@ -731,15 +1024,77 @@ fn secret(action: SecretAction) -> Result<i32> {
                 println!("no secret stored for {service}");
             }
         }
-        SecretAction::Logout { service } => {
-            if elpis::oauth::sign_out(&service)? {
-                println!("forgot the {service} sign-in; running boxes keep working until their token expires");
-            } else {
-                println!("no sign-in kept for {service}");
-            }
-        }
     }
     Ok(0)
+}
+
+/// `secret grant`: let a box use stored keys, saying where each may go.
+fn grant_keys(work: &Path, services: &[String]) -> Result<()> {
+    let name = work.file_name().unwrap_or_default().to_string_lossy();
+    for s in services {
+        let hosts = elpis::credgrants::grant(work, s)?;
+        let offer = elpis::credgrants::offers(work).into_iter().find(|o| o.service.eq_ignore_ascii_case(s));
+        println!("{name} may use your {s} {}, sent only to {}", offer.as_ref().map_or("key", |o| o.holding()), hosts.join(", "));
+        match offer {
+            Some(o) if !o.held() && o.can_sign_in => println!("  nothing is kept for {s} yet: sign in inside {name}, or store a key: elpis-run secret set {s}"),
+            Some(o) if !o.held() => println!("  no {s} key is stored yet: elpis-run secret set {s}"),
+            _ => {}
+        }
+    }
+    if elpis::session::running(work).is_some() {
+        println!("  {name} is running; this applies when it next starts");
+    }
+    Ok(())
+}
+
+/// `secret ls BOX`: what the box's kit can use keys for, and whether the box may.
+fn box_keys(name: &str) -> Result<()> {
+    use elpis::credgrants::{Grants, Standing, offers};
+    let work = box_path(name)?;
+    if let Some(fault) = Grants::load(&work).fault() {
+        println!("  {} can't be used ({fault}); the box gets no keys until it is fixed or deleted", Grants::path_for(&work).display());
+    }
+    let offers = offers(&work);
+    if offers.is_empty() {
+        println!("  {name} has no use for stored keys (only boxes made from a kit that lists some do)");
+    }
+    for o in offers {
+        let may = match &o.standing {
+            Standing::Granted => format!("granted, sent only to {}", o.sent_to().join(", ")),
+            Standing::Partly(new) => format!("granted, sent only to {}; its kit now also wants {}", o.sent_to().join(", "), new.join(", ")),
+            Standing::Declined | Standing::Undecided => format!("not granted (would be sent only to {})", o.sent_to().join(", ")),
+        };
+        let held = match (o.stored, o.signed_in) {
+            (true, true) => "key stored, signed in",
+            (true, false) => "key stored",
+            (false, true) => "signed in",
+            (false, false) if o.can_sign_in => "no key or sign-in",
+            (false, false) => "no key stored",
+        };
+        println!("  {:<16} {held:<21} {may}", o.service);
+    }
+    Ok(())
+}
+
+/// Before `run` opens a box: ask, once per service, whether it may use a stored key its kit has a use for.
+/// Nobody to ask (no console) leaves it undecided, which is no.
+fn ask_about_keys(work: &Path) -> Result<()> {
+    use elpis::credgrants::{Grants, grant, offers};
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || Grants::load(work).fault().is_some() {
+        return Ok(());
+    }
+    let name = work.file_name().unwrap_or_default().to_string_lossy();
+    for o in offers(work).iter().filter(|o| o.to_decide()) {
+        println!("{}", o.question(&name));
+        if confirm(&format!("Let {name} use it?"))? {
+            grant(work, &o.service)?;
+        } else {
+            Grants::load(work).revoke(&o.service)?;
+            println!("not granted; change it later with: elpis-run secret grant {name} {}", o.service);
+        }
+    }
+    Ok(())
 }
 
 /// A line from stdin; when stdin is the console, prompted for with typing hidden.
@@ -783,6 +1138,310 @@ fn template(action: TemplateAction) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+async fn capsule(action: CapsuleAction, log: &Log) -> Result<i32> {
+    use elpis::capsule::Capsule;
+    use elpis::capsulestore::{Store, short};
+    let store = Store::open();
+    match action {
+        CapsuleAction::Run(args) => return capsule_run(args, log).await,
+        CapsuleAction::Search { query, registry, local, all_versions } => {
+            let query = query.join(" ");
+            let registry = registry.or_else(|| std::env::var("ELPIS_CAPSULE_REGISTRY").ok().filter(|r| !r.trim().is_empty())).filter(|_| !local);
+            match registry {
+                Some(registry) => {
+                    let (q, r) = (query.clone(), registry.clone());
+                    let found = tokio::task::spawn_blocking(move || elpis::capsuleremote::search(&r, &q, all_versions, &progress)).await??;
+                    for f in &found {
+                        println!("  {}{}", f.reference, if f.signatures_published { "   (signatures published)" } else { "" });
+                        if !f.description.is_empty() {
+                            println!("      {}", elpis::capsule::display_safe(&f.description));
+                        }
+                    }
+                    if found.is_empty() {
+                        println!("  nothing in {registry} matches {query:?}");
+                    } else {
+                        println!("\n  Descriptions come from the registry and are unchecked. Look before you pull: `elpis-run capsule inspect --remote REF`.");
+                        println!("  \"signatures published\" only means someone signed it; after `capsule pull`, `capsule verify` says whether you trust them.");
+                    }
+                }
+                None => {
+                    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+                    for b in store.list() {
+                        let text = format!("{} {}", b.name, b.description).to_lowercase();
+                        if words.iter().all(|w| text.contains(w.as_str())) {
+                            println!("  {:<36} {}  {}{}", b.reference(), short(&b.digest), elpis::capsule::display_safe(&b.description), b.origin.as_ref().map_or(String::new(), |o| format!("  (from {})", elpis::capsule::display_safe(o))));
+                        }
+                    }
+                }
+            }
+        }
+        CapsuleAction::Fork { source, name, dir, version } => {
+            // REGISTRY/NAMESPACE/NAME:VERSION has two or more slashes; NAME[@VERSION] has one
+            let built = if source.matches('/').count() >= 2 {
+                println!("pulling {source}");
+                let src = source.clone();
+                tokio::task::spawn_blocking(move || elpis::capsuleremote::pull(&Store::open(), &src, false, &progress)).await??
+            } else {
+                store.find(&source)?
+            };
+            let dest = std::path::absolute(dir.unwrap_or_else(|| PathBuf::from(name.rsplit('/').next().unwrap_or("capsule"))))?;
+            let forked = store.fork(&built, &name, version.as_deref(), &dest)?;
+            println!("forked {} → {}@{}", forked.parent, forked.name, forked.version);
+            println!("  folder   {}  ({} payload file(s))", forked.dir.display(), forked.files);
+            match elpis::capsulesign::Trust::load() {
+                Ok(trust) => println!("  original {}", standing_line(&elpis::capsulesign::verify(&store, &built, &trust))),
+                Err(e) => println!("  original: couldn't read your trust policy: {e:#}"),
+            }
+            println!("  Edit capsule.yaml and the files, then `elpis-run capsule build {}`; sign and push it to share it.", forked.dir.display());
+            println!("  It is a new, unsigned Capsule: the original's signatures don't apply to it. YAML comments aren't kept, and executable");
+            println!("  bits come back only for .sh files and #! scripts (Windows has none to read).");
+        }
+        CapsuleAction::Keygen { name } => {
+            let public = elpis::capsulesign::create_key(&name)?;
+            println!("created the signing key {name}");
+            println!("  public key  {public}");
+            println!("  The private key stays in Credential Manager (elpis/capsule-key.{name}). Share the public key;");
+            println!("  others trust it with `elpis-run capsule trust add {name} {public} --namespace NS`.");
+        }
+        CapsuleAction::Keys => {
+            for (name, public) in elpis::capsulesign::keys() {
+                println!("  {name:<24} {public}");
+            }
+        }
+        CapsuleAction::Sign { reference, key } => {
+            let built = store.find(&reference)?;
+            store.load(&built)?; // don't vouch for files that no longer match their build
+            let record = elpis::capsulesign::sign(&elpis::capsulesign::load_key(&key)?, &built)?;
+            store.add_signature(&built, &record)?;
+            println!("signed {} with {key} (key id {})", built.reference(), record.key_id);
+            match &built.provenance {
+                None => println!("  no git provenance: it wasn't built from a git repository, so the signature says nothing about its source"),
+                Some(p) if p.dirty => println!("  note: it was built from a folder with uncommitted changes, so commit {} doesn't fully describe it", p.commit.as_deref().unwrap_or("?")),
+                Some(p) => println!("  source: {} @ {}", p.git.as_deref().unwrap_or("(no remote)"), p.commit.as_deref().unwrap_or("?")),
+            }
+            println!("  `capsule push {} REGISTRY` publishes the signature with the Capsule", built.reference());
+        }
+        CapsuleAction::Verify { reference, require_signed } => {
+            let trust = elpis::capsulesign::Trust::load()?;
+            let built = store.find(&reference)?;
+            let report = elpis::capsulesign::verify(&store, &built, &trust);
+            print_report(&report);
+            let needs_signature = require_signed || trust.require_signed;
+            return Ok(if !report.intact() || (needs_signature && !report.is_trusted()) { 1 } else { 0 });
+        }
+        CapsuleAction::Trust { action } => {
+            use elpis::capsulesign::Trust;
+            let mut trust = Trust::load()?;
+            match action {
+                TrustAction::Add { name, public_key, namespaces } => {
+                    trust.add(&name, &public_key, &namespaces)?;
+                    trust.save()?;
+                    println!("trusting {name} for {}", namespaces.join(", "));
+                }
+                TrustAction::Ls => {
+                    println!("  signatures required to run: {}", if trust.require_signed { "yes" } else { "no" });
+                    for k in &trust.keys {
+                        println!("  {:<20} {}  for {}", k.name, k.public_key, k.namespaces.join(", "));
+                    }
+                }
+                TrustAction::Rm { name } => {
+                    if !trust.remove(&name) {
+                        anyhow::bail!("no trusted key named {name} (`capsule trust ls` lists them)");
+                    }
+                    trust.save()?;
+                    println!("no longer trusting {name}");
+                }
+                TrustAction::Require { mode } => {
+                    trust.require_signed = match mode.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        other => anyhow::bail!("{other:?}: say `on` or `off`"),
+                    };
+                    trust.save()?;
+                    println!("`capsule run` now {} a signature from a trusted key", if trust.require_signed { "requires" } else { "doesn't require" });
+                }
+            }
+        }
+        CapsuleAction::Build { dir, force } => {
+            let b = store.build(&dir, force)?;
+            println!("built {}", b.reference());
+            println!("  digest   {}", short(&b.digest));
+            if b.payload_digest.is_some() {
+                println!("  payload  {} file(s), {:.1} KB compressed", b.payload_files, b.payload_bytes as f64 / 1024.0);
+            }
+            println!("  stored   {}", b.path.display());
+        }
+        CapsuleAction::Push { reference, to, force } => {
+            let spec = reference.clone();
+            let pushed = tokio::task::spawn_blocking(move || elpis::capsuleremote::push(&Store::open(), &spec, &to, force, &progress)).await??;
+            println!("{} {}", if pushed.uploaded { "pushed" } else { "already there:" }, pushed.reference);
+            println!("  digest   {}", pushed.digest);
+            println!("  signed   {}", if pushed.signatures == 0 { "no signatures (`capsule sign`, then push again)".to_owned() } else { format!("{} signature(s) in the registry", pushed.signatures) });
+            println!("  pin it:  elpis-run capsule pull {}@{}", pushed.reference.rsplit_once(':').map_or(pushed.reference.as_str(), |(r, _)| r), pushed.digest);
+            println!("  Anyone who can write this tag can replace it; signatures and the pinned form above let others tell.");
+        }
+        CapsuleAction::Pull { reference, force } => {
+            let built = tokio::task::spawn_blocking(move || elpis::capsuleremote::pull(&Store::open(), &reference, force, &progress)).await??;
+            println!("pulled {}", built.reference());
+            println!("  digest   {}", short(&built.digest));
+            println!("  stored   {}", built.path.display());
+            match elpis::capsulesign::Trust::load() {
+                Ok(trust) => println!("  {}", standing_line(&elpis::capsulesign::verify(&store, &built, &trust))),
+                Err(e) => println!("  couldn't read your trust policy: {e:#}"),
+            }
+            println!("  nothing runs until you `capsule run` it, and that asks what to grant; `capsule verify {0}` and `capsule inspect {0}` show more", built.reference());
+        }
+        CapsuleAction::Inspect { target, json, remote: true } => {
+            let (capsule, digest) = tokio::task::spawn_blocking(move || elpis::capsuleremote::inspect(&target)).await??;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&capsule)?);
+            } else {
+                print!("{}", capsule.summary(Some(&format!("registry manifest {digest}"))));
+            }
+        }
+        CapsuleAction::Inspect { target, json, remote: false } => {
+            // a folder or capsule.yaml on disk, else a built Capsule
+            let on_disk = Path::new(&target);
+            let (capsule, digest) = if on_disk.join("capsule.yaml").is_file() || on_disk.is_file() {
+                (Capsule::load(on_disk)?, None)
+            } else {
+                let built = store.find(&target)?;
+                (store.load(&built)?, Some(built.digest))
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&capsule)?);
+            } else {
+                print!("{}", capsule.summary(digest.as_deref()));
+            }
+        }
+        CapsuleAction::Ls => {
+            for b in store.list() {
+                println!(
+                    "  {:<36} {}  {:>3} file(s)  {}{}",
+                    b.reference(),
+                    short(&b.digest),
+                    b.payload_files,
+                    elpis::capsule::display_safe(&b.description),
+                    b.origin.as_ref().map_or(String::new(), |o| format!("  (from {})", elpis::capsule::display_safe(o)))
+                );
+            }
+        }
+        CapsuleAction::Rm { reference } => {
+            let b = store.remove(&reference)?;
+            println!("removed {}", b.reference());
+        }
+    }
+    Ok(0)
+}
+
+/// One line on who vouches for a Capsule, in terms of the consumer's policy.
+fn standing_line(report: &elpis::capsulesign::Report) -> String {
+    report.verdict()
+}
+
+fn print_report(report: &elpis::capsulesign::Report) {
+    use elpis::capsulesign::Standing;
+    println!("{}  {}", report.reference, elpis::capsulestore::short(&report.digest));
+    for c in &report.checks {
+        match &c.result {
+            Ok(detail) => println!("  ok    {} ({detail})", c.name),
+            Err(why) => println!("  FAIL  {}: {why}", c.name),
+        }
+    }
+    match &report.provenance {
+        None => println!("  source: not recorded (it wasn't built from a git repository)"),
+        Some(p) => println!(
+            "  source: {} @ {}{}",
+            p.git.as_deref().unwrap_or("(no remote)"),
+            p.commit.as_deref().unwrap_or("?"),
+            if p.dirty { "  (built with uncommitted changes)" } else { "" }
+        ),
+    }
+    if report.signatures.is_empty() {
+        println!("  signatures: none");
+    }
+    for s in &report.signatures {
+        let what = match &s.standing {
+            Standing::Trusted(name) => format!("valid, by {name}, whom you trust for this namespace"),
+            Standing::OutOfScope(name) => format!("valid, by {name}, but you don't trust that key for this namespace"),
+            Standing::Unknown => format!("valid, by a key you haven't trusted ({})", s.public_key),
+            Standing::Invalid(why) => format!("INVALID: {why}"),
+        };
+        println!("  signature {}: {what}", s.key_id);
+    }
+    println!("  verdict: {}", standing_line(report));
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    use std::io::Write;
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Run a built Capsule: verify it, show what it asks for and ask what to grant, pull its image, make a box
+/// whose network policy is exactly the grants, and open the agent. An existing box from the same build is reused.
+async fn capsule_run(args: CapsuleRunArgs, log: &Log) -> Result<i32> {
+    use elpis::capsule::Lock;
+    use elpis::capsulerun;
+    use elpis::capsulestore::Store;
+
+    let store = Store::open();
+    let built = store.find(&args.reference)?;
+    // Loads the Capsule (checking its files against the build) and applies the consumer's trust policy, before
+    // anything is asked or created
+    let prepared = capsulerun::prepare(&store, &built, args.allow_unsigned)?;
+    let capsule = &prepared.capsule;
+
+    let workspace = capsulerun::workspace_for(capsule, args.workspace.as_deref(), &std::env::current_dir()?)?;
+    let name = args.name.clone().unwrap_or_else(|| capsulerun::default_box_name(capsule, workspace.as_deref()));
+    if name.is_empty() {
+        anyhow::bail!("couldn't make a box name; pass --name");
+    }
+
+    let work = debug_root().join(&name);
+    if work.join(r"bundle\config.json").exists() {
+        return match Lock::load(&work) {
+            Some(lock) if lock.digest == built.digest => {
+                println!("using box {name} ({})", lock.capsule);
+                start_and_open(&work, args.shell, log).await
+            }
+            Some(lock) => anyhow::bail!("box {name} was made from {} with different content; `elpis-run rm {name}` it, or pass --name", lock.capsule),
+            None => anyhow::bail!("a box named {name} already exists and wasn't made from a Capsule; pass --name"),
+        };
+    }
+
+    let ports = args.publish.iter().map(|p| PortMap::parse(p)).collect::<Result<Vec<_>>>()?;
+    capsule.to_boxfile(&ports)?; // a published port has to be one the Capsule declares; fail before asking anything
+
+    // Requests are not grants: show what would be granted, and nothing is created until it's approved
+    let requests = &capsule.spec.requests;
+    let grants = prepared.requested();
+    println!("{}: {}", capsule.reference(), standing_line(&prepared.report));
+    println!("  asks for:");
+    if grants.network.is_empty() {
+        println!("  network   none (the box will be offline)");
+    } else {
+        println!("  network   {}", grants.network.join(", "));
+    }
+    if grants.host_access {
+        println!("  host      access to this Windows machine's services");
+    }
+    if !requests.credentials.is_empty() {
+        let services: Vec<&str> = requests.credentials.iter().map(|c| c.service.as_str()).collect();
+        println!("  credentials requested ({}) are not injected yet; the agent has to sign in itself", services.join(", "));
+    }
+    if !args.yes && !confirm("Grant these?")? {
+        anyhow::bail!("not granted; nothing was created");
+    }
+
+    let opts = capsulerun::Options { name, workspace, ports, cpus: args.cpus, memory_mb: args.memory, auto_stop: args.auto_stop, grants };
+    let work = tokio::task::spawn_blocking(move || capsulerun::create_box(&Store::open(), prepared, opts, &progress)).await??;
+    start_and_open(&work, args.shell, log).await
 }
 
 fn ports(name: &str, publish: &[String], unpublish: &[u16]) -> Result<i32> {
@@ -836,4 +1495,33 @@ fn approvals(name: &str) -> Result<i32> {
         println!("\nanswer with: elpis-run policy --work {} allow|deny HOST  (applies on the box's next retry)", work.display());
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    /// The command-line reference (`docs/cli.md`, also shown in the GUI's Help window) has to mention every command,
+    /// so adding one without documenting it fails here.
+    #[test]
+    fn the_cli_reference_documents_every_command() {
+        fn walk(cmd: &clap::Command, path: &str, doc: &str, missing: &mut Vec<String>) {
+            for sub in cmd.get_subcommands() {
+                let name = sub.get_name();
+                if name == "help" {
+                    continue;
+                }
+                let full = if path.is_empty() { name.to_owned() } else { format!("{path} {name}") };
+                if sub.has_subcommands() {
+                    walk(sub, &full, doc, missing);
+                } else if !doc.contains(&format!("`{full}")) {
+                    missing.push(full);
+                }
+            }
+        }
+        let doc = include_str!("../../../docs/cli.md");
+        let mut missing = Vec::new();
+        walk(&super::Cli::command(), "", doc, &mut missing);
+        assert!(missing.is_empty(), "docs/cli.md doesn't document: {missing:?} (write each as `command ...` in a heading or table row)");
+    }
 }
