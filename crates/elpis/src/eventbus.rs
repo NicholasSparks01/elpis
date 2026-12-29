@@ -1,6 +1,6 @@
 //! Structured events about a box: what happened, when, to which box.
 //!
-//! The log (`log.rs`) is text for people. This is the same story as data, for programs: the TUI and GUI, scripts
+//! The log (`log.rs`) is text for people. This is the same story as data, for programs: the TUI, scripts
 //! (`elpis-run events`), monitoring, or an orchestrator driving many boxes. The process that runs a box owns an
 //! [`EventBus`]; it hands events to in-process subscribers and appends each one as a line of JSON to
 //! `<box>\state\events.jsonl`, which any other process can read ([`read_log`]).

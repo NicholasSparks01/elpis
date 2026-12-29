@@ -2,14 +2,13 @@
 
 # Elpis
 
-Run coding agents in microVM sandboxes on Windows. Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys and sign-ins that never enter it. Boxes can be saved as templates, and everything is managed from a CLI, a terminal dashboard or a desktop GUI. A Rust workspace:
+Run coding agents in microVM sandboxes on Windows. Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys and sign-ins that never enter it. Boxes can be saved as templates, and everything is managed from a CLI or a terminal dashboard. A Rust workspace:
 
 | Crate | What it is |
 |---|---|
 | [`elpis`](crates/elpis) | The engine, a library: drives a containerd shim (`Session`, `Execs`), provides the network stack (`netstack`), the egress policy (`policy`), the credential proxy (`credproxy`, `oauth`, `credgrants`, `secrets`), kits (`kits`), image pulls (`registry`), boxes and templates (`workdir`, `boxfile`) |
 | [`elpis-run`](crates/elpis-run) | The CLI: `run AGENT`, `kits`, `pull`, `images`, `ls`, `create`, `rm`, `template`, `policy`, `secret`, `exec`, `events`, `attach`, or plain `elpis-run` to boot a work folder |
 | [`elpis-tui`](crates/elpis-tui) | The terminal dashboard: boxes with CPU/RAM, network activity with block/allow, network and filesystem rules, the agent catalog, Capsules with their signatures and requests, templates |
-| [`elpis-gui`](crates/elpis-gui) | A desktop GUI (Tauri 2): start VMs, watch logs, open terminals; run, verify, share and sign Capsules |
 | [`elpis-shim`](crates/elpis-shim) | The containerd shim: the VM on **libkrun over WHP**, built on [containerd/nerdbox](https://github.com/containerd/nerdbox)'s guest protocol |
 | [`guest/`](guest) | The VM guest, built with Docker: the kernel, and a rootfs with `vminitd`, `crun` and the `mkfs` tools VM |
 
@@ -52,7 +51,7 @@ cargo build --release
 
 `fetch-libkrun.sh` fetches libkrun (pinned, plus elpis's patches) into `third_party/libkrun`, which `elpis-shim` builds against. `build-guest.sh` builds [the guest](guest) with Docker and installs it beside `elpis-shim.exe`, which makes elpis independent of Docker Sandboxes. Skip it to keep using sbx's shim and guest.
 
-The binaries are in `target\release\`: `elpis-run.exe`, `elpis-tui.exe`, `elpis-gui.exe` and `elpis-shim.exe`. Build one with `-p <crate>`. Keep `elpis-run.exe` next to the TUI and GUI, because they use it to open terminals.
+The binaries are in `target\release\`: `elpis-run.exe`, `elpis-tui.exe` and `elpis-shim.exe`. Build one with `-p <crate>`. Keep `elpis-run.exe` next to the TUI, which uses it to open terminals.
 
 ## Work folders ("boxes")
 
@@ -77,7 +76,7 @@ Ways to make a box:
 | A template | `create NAME --template T` | **Templates** tab, Enter |
 | A copy of a box | `create NAME --from BOX` | `a` |
 
-A new box starts with no network beyond its kit's own domains (`ask` for a kit box made in the TUI or GUI). `--network ask` or `--network allow` on `run` and `create` picks another start; see [Networking](docs/networking.md#what-a-new-box-starts-with).
+A new box starts with no network beyond its kit's own domains (`ask` for a kit box made in the TUI). `--network ask` or `--network allow` on `run` and `create` picks another start; see [Networking](docs/networking.md#what-a-new-box-starts-with).
 
 Never point two running VMs at the same `rwlayer.img`.
 
@@ -223,7 +222,7 @@ Policy commands: `ls`, `allow PATTERN`, `deny PATTERN`, `rm ID`, `default allow|
 | `--net` | Give the VM a network through the elpis stack (internet, DNS, `host.docker.internal`, policy) |
 | `--host-port PORT` | Older alternative to `--net`: reach Windows `127.0.0.1:PORT` through a forwarded Unix socket (repeatable) |
 
-`elpis-run attach --address PIPE --work DIR --id ID --ns NS [--tty COMMAND | --exec COMMAND]` joins a VM someone else started (the TUI and GUI use it for terminals).
+`elpis-run attach --address PIPE --work DIR --id ID --ns NS [--tty COMMAND | --exec COMMAND]` joins a VM someone else started (the TUI uses it for terminals).
 
 In Windows PowerShell 5.1, double quotes *inside* an argument are stripped on the way to a program; wrap commands in single quotes and use `''` for a quote inside.
 

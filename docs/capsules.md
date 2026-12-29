@@ -2,7 +2,7 @@
 
 A **Capsule** is a portable, versioned package for an agent: the image to run, the files to put in it, the command that starts it, and what it asks for (network hosts, access to your machine, credentials). It is not a snapshot of a running VM, so it carries no tokens, no session state and nothing from anyone's disk. Each person who runs one gets their own box, with their own workspace and their own say over what it may reach.
 
-Capsules work the same from the command line, the [TUI](tui.md#capsules) and the [desktop app](gui.md#capsules). This page is the guide; the [Capsule manifest](capsule-manifest.md) is the reference for `capsule.yaml`, and the [CLI reference](cli.md#capsules) lists every command.
+The command line does everything with Capsules; the [TUI](tui.md#capsules) lists, verifies, runs and removes them. This page is the guide; the [Capsule manifest](capsule-manifest.md) is the reference for `capsule.yaml`, and the [CLI reference](cli.md#capsules) lists every command.
 
 ## The idea in one minute
 
@@ -73,7 +73,7 @@ A built version is **immutable**: rebuilding it with changed content fails, so b
 - `capsule inspect NAME[@VERSION]` (or a folder) shows what it runs and what it asks for. `--json` prints the manifest.
 - `capsule verify NAME@VERSION` checks the stored files against the build, checks the payload archive, and reports every signature: trusted, valid but not trusted, or invalid. It exits with 1 if anything fails.
 
-The TUI's Capsules tab and the desktop app's Capsules tab show the same details and the same verification.
+The TUI's Capsules tab shows the same details and the same verification.
 
 ## Running a Capsule
 

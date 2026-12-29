@@ -9,7 +9,6 @@ on:
     paths:
       - docs/**
       - scripts/make-wiki.py
-      - crates/elpis-gui/src/help.rs
       - .github/workflows/wiki.yml
   workflow_dispatch:
 

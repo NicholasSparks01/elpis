@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate the GitHub Wiki pages from docs/*.md, which stay the only source.
+"""Generate the GitHub Wiki pages from docs/*.md, which stay the only source, and check the docs on the way.
 
     python scripts/make-wiki.py OUT_DIR        (OUT_DIR: an empty folder to preview in, or a clone of the wiki)
+    python scripts/make-wiki.py --check        (writes nothing; CI runs this on every pull request)
 
-Order and groups come from PAGES in crates/elpis-gui/src/help.rs, so the wiki and the app's Help list the same pages.
 A page is named after its document's title, up to any ":" or "(". Links between documents become wiki links, and
-links to other files in the repository become GitHub links. Nothing is written if a link or an anchor doesn't
-resolve. .github/workflows/wiki.yml runs this and pushes the result.
+links to other files in the repository become GitHub links. Nothing is written if a document isn't in PAGES, or a
+link or an anchor doesn't resolve. .github/workflows/wiki.yml runs this and pushes the result.
 
 Every generated file starts with MARKER. Only files that have it (or GitHub's own placeholder Home) are ever replaced
 or removed: a page somebody wrote in the wiki is left alone, and one in the way of a generated page is an error.
@@ -19,10 +19,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
-HELP = ROOT / "crates" / "elpis-gui" / "src" / "help.rs"
 REPO = "https://github.com/" + os.environ.get("GITHUB_REPOSITORY", "NicholasSparks01/elpis")
 MARKER = "<!-- Generated from docs/ by scripts/make-wiki.py"
 PLACEHOLDER = re.compile(r"Welcome to the \S+ wiki!")
+
+# The contents, in reading order. Add a new docs/*.md here (the check fails until you do).
+PAGES = [
+    ("Start here", ["README.md", "getting-started.md"]),
+    ("Using Elpis", ["usage.md", "tui.md", "cli.md", "capsules.md"]),
+    ("Networking and security", ["networking.md", "credentials.md", "security.md"]),
+    ("Reference", ["configuration.md", "capsule-manifest.md", "troubleshooting.md", "architecture.md", "vmm.md"]),
+]
 
 FENCE = re.compile(r"^ {0,3}(```+|~~~+).*?^ {0,3}\1[`~]*[ \t]*$\n?", re.M | re.S)
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n\s*\n).)*?(?<!`)\1(?!`)", re.S)
@@ -35,7 +42,7 @@ def read(path: Path) -> str:
 
 
 def slug(text: str) -> str:
-    """GitHub's heading anchor; the same rule as slug() in help.rs."""
+    """GitHub's heading anchor."""
     text = LINK.sub("", text).replace("[", "").strip().lower()
     return "".join("-" if c.isspace() else c for c in text if c.isalnum() or c in "-_" or c.isspace())
 
@@ -53,11 +60,10 @@ def anchors(text: str) -> set[str]:
 
 def pages() -> list[tuple[str, str]]:
     """(group, file) in reading order."""
-    table = read(HELP).partition("const PAGES")[2].partition("\n];")[0]
-    found = re.findall(r'Def \{ id: "[^"]+", group: "([^"]+)", file: "([^"]+)"', table)
+    found = [(group, file) for group, files in PAGES for file in files]
     listed, present = sorted(f for _, f in found), sorted(p.name for p in DOCS.glob("*.md"))
     if listed != present:
-        raise SystemExit(f"PAGES in {HELP} and docs/ differ: {sorted(set(listed) ^ set(present)) or 'a page is listed twice'}")
+        raise SystemExit(f"PAGES in scripts/make-wiki.py and docs/ differ: {sorted(set(listed) ^ set(present)) or 'a page is listed twice'}")
     return found
 
 
@@ -85,6 +91,8 @@ def generate() -> dict[str, str]:
 
     def target(f: str, link: str) -> str:
         if re.match(r"[a-z][a-z0-9+.-]*:", link, re.I):
+            if link.lower().startswith("http:"):
+                problems.append(f"docs/{f}: {link} should be https")
             return link
         path, _, anchor = link.partition("#")
         full = posixpath.normpath(posixpath.join("docs", path)) if path else f"docs/{f}"
@@ -127,6 +135,9 @@ def generate() -> dict[str, str]:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--check"]:
+        print(f"docs/ is fine: {len(generate())} wiki files")
+        return
     if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
         raise SystemExit(__doc__)
     out_dir, new = Path(sys.argv[1]), generate()

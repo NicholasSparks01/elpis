@@ -62,7 +62,7 @@ pub struct Execs {
 }
 
 impl Execs {
-    /// `prefix` keeps exec ids unique when several clients (the GUI, `elpis-run attach`) share one shim.
+    /// `prefix` keeps exec ids unique when several clients (the TUI, `elpis-run attach`) share one shim.
     pub fn new(client: Arc<Client>, id: &str, config_path: &Path, prefix: &str, log: &Log) -> Result<Arc<Self>> {
         let spec: Value = serde_json::from_str(&std::fs::read_to_string(config_path)?)?;
         Ok(Arc::new(Self {

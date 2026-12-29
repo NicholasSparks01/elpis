@@ -13,6 +13,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      # Every document is in the contents, and every link and anchor in them resolves
+      - name: Docs
+        run: python scripts/make-wiki.py --check
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

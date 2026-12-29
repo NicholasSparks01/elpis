@@ -123,7 +123,7 @@ Below the list, the selected Capsule's details: what it runs, what it asks for, 
 | `R` | Rescan the store |
 | `[` / `]` | Scroll the details |
 
-A policy that requires signatures (`capsule trust require on`) refuses an unsigned Capsule here too, with no override: use `capsule run --allow-unsigned` for a one-off. Building, pulling, pushing, signing, trusting, searching and forking stay on the command line or in the [desktop app](gui.md#capsules). The full story is in [Capsules](capsules.md).
+A policy that requires signatures (`capsule trust require on`) refuses an unsigned Capsule here too, with no override: use `capsule run --allow-unsigned` for a one-off. Building, pulling, pushing, signing, trusting, searching and forking stay on the [command line](cli.md#capsules). The full story is in [Capsules](capsules.md).
 
 ### Templates
 

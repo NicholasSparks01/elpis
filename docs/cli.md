@@ -64,7 +64,7 @@ Lists, adds (`-p`) or removes (`--unpublish`) a box's published ports. They are 
 
 ### `attach`
 
-Joins a VM that is already running (started by the GUI or the TUI) over the shim's pipe and opens a terminal in it. It is what their terminal buttons run, and it needs `--address`, `--work`, `--id` and `--ns` (shown in the GUI and in the log); you rarely type it yourself. `--exec COMMAND` runs a command and prints its output instead; `--tty COMMAND` opens a terminal session (default `bash`).
+Joins a VM that is already running (started by the TUI) over the shim's pipe and opens a terminal in it. It is what the TUI runs to open a terminal, and it needs `--address`, `--work`, `--id` and `--ns` (the pipe is in the log); you rarely type it yourself. `--exec COMMAND` runs a command and prints its output instead; `--tty COMMAND` opens a terminal session (default `bash`).
 
 ## Images and kits
 

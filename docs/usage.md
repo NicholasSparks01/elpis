@@ -117,14 +117,6 @@ elpis-tui.exe
 
 A full-screen dashboard: a card per box (status, uptime, CPU, memory, network counts) and, for the selected box, tabs for network activity, network rules, files, ports and logs, plus the agent catalog, Capsules and templates. Start and stop boxes, open terminals, make new boxes and run Capsules from the keyboard or the mouse. VMs started from the TUI run inside its process, so quitting stops them. Every key and tab is in [The terminal dashboard](tui.md).
 
-## The GUI
-
-```bash
-elpis-gui.exe
-```
-
-A desktop window with everything the TUI does: boxes with live CPU, memory and network figures, a log, network activity, rules and approval prompts, ports and shared folders per box, terminals (including the box's own agent), new boxes from agents, templates or copies, and templates. Its **Capsules** tab covers the Capsule workflow (browse with trust badges, verify, run after a grant dialog, search, pull, push, fork, build, sign and remove), and **Trust & keys** manages your signing policy and keys. It is dark by default. Press **F1** for the built-in Help window, which shows these same pages offline. See [The desktop app](gui.md).
-
 ## Low-level CLI
 
 Without a subcommand, `elpis-run` boots one work folder in the foreground, which is useful for debugging:
@@ -143,6 +135,6 @@ elpis-run.exe --work %USERPROFILE%\elpis\mybox --net --shim-log warn --exec "una
 | `--host-port PORT` | Older alternative to `--net`: reach Windows `127.0.0.1:PORT` through a forwarded socket |
 | `--debug`, `--shim-log all\|warn\|off` | Shim verbosity |
 
-`elpis-run attach --address PIPE --work DIR --id ID --ns NS --tty CMD` joins a VM someone else started; the TUI and GUI use it for terminals.
+`elpis-run attach --address PIPE --work DIR --id ID --ns NS --tty CMD` joins a VM someone else started; the TUI uses it for terminals.
 
 In Windows PowerShell 5.1, double quotes inside an argument are stripped on the way to a program; wrap commands in single quotes.

@@ -2,7 +2,7 @@
 
 ## Environment variables
 
-Set these in the environment of the program you run (`elpis-run`, `elpis-tui`, `elpis-gui`); the shim inherits them.
+Set these in the environment of the program you run (`elpis-run`, `elpis-tui`); the shim inherits them.
 
 ### Engine
 
