@@ -27,7 +27,7 @@ fn try_connect(b: &TestBox, host: &str, port: u16) {
 fn a_box_cannot_reach_a_service_on_the_hosts_loopback_until_a_rule_names_it() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let b = TestBox::create("host-loopback", "alpine:3.20", &["--network", "allow"]);
+    let b = TestBox::create("host", "alpine:3.20", &["--network", "allow"]);
 
     // The network is wide open (`allow`), and still the host is not reachable by name or by gateway address
     for target in ["host.docker.internal", "gateway.docker.internal", "172.17.0.0"] {

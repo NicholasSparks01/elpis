@@ -16,3 +16,6 @@ tokio.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
 # libkrun 2.0 (WHP backend), pinned and patched by scripts/fetch-libkrun.sh; the library crate is `krun`
 krun = { package = "libkrun", path = "../../third_party/libkrun/src/libkrun", features = ["net", "blk"] }
+
+[dev-dependencies]
+elpis-testdir.workspace = true

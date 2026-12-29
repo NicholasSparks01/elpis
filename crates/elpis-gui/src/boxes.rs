@@ -787,8 +787,7 @@ mod tests {
 
     #[test]
     fn a_policy_is_shown_with_its_default_and_rules() {
-        let dir = std::env::temp_dir().join(format!("elpis-gui-policy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = elpis_testdir::temp_dir("policy");
         let policy = Policy::initialize(&dir, elpis::policy::NetProfile::Open).unwrap();
         policy.add("example.com", Action::Allow).unwrap();
         policy.add("*.evil.test", Action::Deny).unwrap();
@@ -797,7 +796,6 @@ mod tests {
         assert_eq!(dto.default, "ask");
         assert_eq!(dto.rules.iter().map(|r| (r.action.as_str(), r.pattern.as_str())).collect::<Vec<_>>(), vec![("allow", "example.com"), ("deny", "*.evil.test")]);
         assert!(policy.add("example.org", Action::Ask).is_err(), "ask is only a default");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -935,6 +935,7 @@ name = "elpis"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "elpis-testdir",
  "flate2",
  "rcgen",
  "ring",
@@ -958,6 +959,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "elpis",
+ "elpis-testdir",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -984,6 +986,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "elpis",
+ "elpis-testdir",
  "flate2",
  "serde_json",
  "serde_yaml",
@@ -997,6 +1000,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "elpis",
+ "elpis-testdir",
  "libkrun",
  "serde_json",
  "sha2",
@@ -1006,11 +1010,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "elpis-testdir"
+version = "0.2.0"
+
+[[package]]
 name = "elpis-tui"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "elpis",
+ "elpis-testdir",
  "ratatui",
  "tokio",
 ]

@@ -302,13 +302,7 @@ pub fn grant(work: &Path, service: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("elpis-grants-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use elpis_testdir::temp_dir;
 
     fn kit(services: &[(&str, &[&str])]) -> Kit {
         let credentials: Vec<_> = services
@@ -324,7 +318,7 @@ mod tests {
 
     #[test]
     fn nothing_is_granted_until_someone_does() {
-        let dir = temp("default");
+        let dir = temp_dir("default");
         let g = Grants::load(&dir);
         assert!(!g.allows("anthropic", "api.anthropic.com") && g.fault().is_none());
         g.grant("anthropic", &hosts(&["api.anthropic.com"])).unwrap();
@@ -332,12 +326,11 @@ mod tests {
         assert!(!g.allows("anthropic", "evil.test") && !g.allows("openai", "api.anthropic.com"));
         assert!(Grants::load(&dir).allows("anthropic", "api.anthropic.com"), "it is saved");
         assert!(g.grant("anthropic", &[]).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_change_made_by_another_process_applies_at_once() {
-        let dir = temp("live");
+        let dir = temp_dir("live");
         let (running, cli) = (Grants::load(&dir), Grants::load(&dir));
         cli.grant("github", &hosts(&["api.github.com"])).unwrap();
         assert!(running.allows("github", "api.github.com"));
@@ -345,12 +338,11 @@ mod tests {
         assert!(!running.allows("github", "api.github.com"));
         assert!(!cli.revoke("github").unwrap());
         assert_eq!(cli.snapshot().declined, ["github"]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn an_unusable_file_means_no_keys_and_is_not_overwritten() {
-        let dir = temp("fault");
+        let dir = temp_dir("fault");
         let g = Grants::load(&dir);
         g.grant("anthropic", &hosts(&["api.anthropic.com"])).unwrap();
         let good = std::fs::read_to_string(Grants::path_for(&dir)).unwrap();
@@ -361,7 +353,6 @@ mod tests {
             assert!(g.grant("anthropic", &hosts(&["api.anthropic.com"])).is_err(), "{bad:?}");
             assert_eq!(std::fs::read_to_string(Grants::path_for(&dir)).unwrap(), bad);
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -369,18 +360,17 @@ mod tests {
         for s in ["registry.ghcr.io", "Registry.ghcr.io", "capsule-key.me", "CAPSULE-KEY.me", "", "a b", "x\u{1b}[2J"] {
             assert!(!grantable(s), "{s:?}");
         }
-        let dir = temp("own");
+        let dir = temp_dir("own");
         assert!(Grants::load(&dir).grant("registry.ghcr.io", &hosts(&["evil.test"])).is_err());
         // Nor does writing one into the file by hand help
         std::fs::write(Grants::path_for(&dir), r#"{"grants":[{"service":"registry.ghcr.io","domains":["evil.test"]}]}"#).unwrap();
         assert!(!Grants::load(&dir).allows("registry.ghcr.io", "evil.test"));
         assert!(offers_of(&kit(&[("registry.ghcr.io", &["evil.test"]), ("capsule-key.me", &["evil.test"])]), &GrantsFile::default(), &[], &[]).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn offers_say_where_each_service_stands() {
-        let dir = temp("offers");
+        let dir = temp_dir("offers");
         let g = Grants::load(&dir);
         g.grant("a", &hosts(&["a.test"])).unwrap();
         g.grant("b", &hosts(&["b.test"])).unwrap();
@@ -392,12 +382,11 @@ mod tests {
         assert_eq!(offers[1].sent_to(), ["b.test"]);
         assert_eq!(offers[3].domains, ["d.test", "d2.test"]);
         assert!(!offers[3].can_sign_in && !offers[3].signed_in, "the kit describes no sign-in");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_sign_in_comes_under_the_same_grant_with_its_own_hosts() {
-        let dir = temp("sign-in");
+        let dir = temp_dir("sign-in");
         let g = Grants::load(&dir);
         let kit: Kit = serde_yaml::from_str(
             "credentials:\n- service: svc\n  apiKey: {name: K, inject: [{domain: api.test, header: x}]}\n  oauth:\n    tokenEndpoint: {host: Auth.test, path: /token}\n    resourceHosts: [app.test, 'bad host']\n    sentinels: {accessToken: A, refreshToken: R}\n- service: broken\n  oauth:\n    tokenEndpoint: {host: auth.test, path: /token}\n    sentinels: {accessToken: same, refreshToken: same}\n",
@@ -417,6 +406,5 @@ mod tests {
         assert_eq!(offer(&[]).standing, Standing::Partly(hosts(&["app.test", "auth.test"])));
         g.revoke("svc").unwrap();
         assert!(!offer(&["svc".into()]).to_decide());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

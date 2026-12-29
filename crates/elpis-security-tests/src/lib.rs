@@ -1,17 +1,7 @@
 //! Helpers shared by the security tests: temp folders, crafted DNS answers, and the pieces the VM tests need to
 //! drive a real box without touching the user's own boxes.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// A fresh, empty folder under the system temp folder.
-pub fn temp_dir(tag: &str) -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!("elpis-sectest-{}-{}-{tag}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+pub use elpis_testdir::temp_dir;
 
 /// Builds DNS responses the way an upstream resolver (or an attacker's name server) would answer.
 pub mod dns {
@@ -79,7 +69,7 @@ pub mod vm {
     pub fn home() -> PathBuf {
         static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         HOME.get_or_init(|| {
-            let home = std::env::var_os("ELPIS_TEST_HOME").map(PathBuf::from).unwrap_or_else(|| super::temp_dir("home"));
+            let home = std::env::var_os("ELPIS_TEST_HOME").map(PathBuf::from).unwrap_or_else(|| super::temp_dir("h"));
             std::fs::create_dir_all(&home).unwrap();
             home
         })
@@ -109,7 +99,10 @@ pub mod vm {
     impl TestBox {
         /// Makes a box from `image` with the given extra `create` arguments.
         pub fn create(tag: &str, image: &str, extra: &[&str]) -> TestBox {
-            let name = format!("sectest-{}-{tag}", std::process::id());
+            let name = format!("{tag}-{}", std::process::id());
+            // The shim's sockets are in the box's folder, and Windows takes 107 bytes of path
+            let socket = home().join(&name).join(r"bundle\vm\run_vminitd.sock");
+            assert!(socket.as_os_str().len() < 108, "{} is too long for a socket: set ELPIS_TEST_HOME to a folder with a shorter path", socket.display());
             let mut args = vec!["create", &name, "--image", image];
             args.extend_from_slice(extra);
             let out = run(&args);

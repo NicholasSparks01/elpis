@@ -2151,7 +2151,7 @@ mod tests {
     use elpis::capsulesign::{Check, SignatureReport, Trust};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use std::sync::{Mutex, Once};
+    use std::sync::{Mutex, OnceLock};
 
     const DIGEST: &str = "docker.io/library/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -2160,14 +2160,14 @@ mod tests {
     static LOCK: Mutex<()> = Mutex::new(());
 
     fn home() -> PathBuf {
-        static ONCE: Once = Once::new();
-        let dir = std::env::temp_dir().join(format!("elpis-tui-test-{}", std::process::id()));
-        ONCE.call_once(|| {
-            std::fs::create_dir_all(&dir).unwrap();
+        static HOME: OnceLock<PathBuf> = OnceLock::new();
+        HOME.get_or_init(|| {
+            let dir = elpis_testdir::temp_dir("home");
             // SAFETY: first thing every test does, under LOCK, before anything else reads the environment
             unsafe { std::env::set_var("ELPIS_HOME", &dir) };
-        });
-        dir
+            dir
+        })
+        .clone()
     }
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {

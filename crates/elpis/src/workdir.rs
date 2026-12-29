@@ -765,8 +765,7 @@ mod tests {
     }
 
     fn temp_box(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("elpis-workdir-test-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
+        let p = elpis_testdir::temp_dir(tag);
         std::fs::create_dir_all(p.join("bundle")).unwrap();
         p
     }

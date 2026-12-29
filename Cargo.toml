@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/elpis", "crates/elpis-run", "crates/elpis-security-tests", "crates/elpis-gui", "crates/elpis-tui", "crates/elpis-shim"]
+members = ["crates/elpis", "crates/elpis-run", "crates/elpis-security-tests", "crates/elpis-gui", "crates/elpis-tui", "crates/elpis-shim", "crates/elpis-testdir"]
 # libkrun is its own workspace (fetched by scripts/fetch-libkrun.sh)
 exclude = ["third_party"]
 
@@ -35,6 +35,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 elpis = { path = "crates/elpis" }
+elpis-testdir = { path = "crates/elpis-testdir" }
 
 [profile.release]
 strip = true

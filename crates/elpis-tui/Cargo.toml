@@ -11,3 +11,6 @@ anyhow.workspace = true
 elpis.workspace = true
 ratatui = "0.29"
 tokio.workspace = true
+
+[dev-dependencies]
+elpis-testdir.workspace = true

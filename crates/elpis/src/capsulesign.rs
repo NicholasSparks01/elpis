@@ -446,18 +446,12 @@ pub fn verify(store: &Store, built: &Built, trust: &Trust) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elpis_testdir::temp_dir;
 
     const DIGEST: &str = "docker.io/library/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    fn temp(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("elpis-sign-test-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-
     fn built_capsule(tag: &str, version: &str, ns: &str) -> (Store, Built) {
-        let src = temp(&format!("{tag}-src"));
+        let src = temp_dir(&format!("{tag}-src"));
         std::fs::create_dir_all(src.join("agent")).unwrap();
         std::fs::write(src.join("agent/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
         std::fs::write(
@@ -465,7 +459,7 @@ mod tests {
             format!("apiVersion: elpis.dev/v1alpha1\nkind: Capsule\nmetadata: {{ name: {ns}/tool, version: {version} }}\nspec:\n  runtime: {{ image: {DIGEST}, entrypoint: [run] }}\n  payload: [{{ from: ./agent, to: /opt/agent }}]\n"),
         )
         .unwrap();
-        let store = Store::at(temp(&format!("{tag}-store")));
+        let store = Store::at(temp_dir(&format!("{tag}-store")));
         let built = store.build(&src, false).unwrap();
         (store, built)
     }
@@ -562,7 +556,7 @@ mod tests {
 
     #[test]
     fn the_trust_file_round_trips_and_a_damaged_one_fails_closed() {
-        let dir = temp("trustfile");
+        let dir = temp_dir("trustfile");
         let path = dir.join("capsule-trust.json");
         assert_eq!(Trust::load_from(&path).unwrap(), Trust::default(), "missing means the default policy");
         let (_, public) = signer();

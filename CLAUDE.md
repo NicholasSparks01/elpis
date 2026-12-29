@@ -34,6 +34,7 @@ cargo clippy --release --locked
 | `crates/elpis/src/ttrpc.rs`, `pb.rs`, `events.rs`, `exec.rs`, `stdio.rs` | ttrpc client, protobuf, event socket, exec/TTY, stdio pipes |
 | `crates/elpis/src/capsule*.rs`, `b64.rs` | Capsules: manifest and validation (`capsule.rs`), local store, fork (`capsulestore.rs`), Ed25519 signing, trust and `verify` (`capsulesign.rs`), push/pull/search over OCI (`capsuleremote.rs`), making a box from one (`capsulerun.rs`); design in `docs/capsule-manifest.md` |
 | `crates/elpis-security-tests` | Adversarial and security-regression tests (network, filesystem, credentials, Capsules, virtualization, resource exhaustion), run apart from the unit tests; VM ones are `#[ignore]`d. Every security fix adds a test here; see its README |
+| `crates/elpis-testdir` | `temp_dir(tag)` for every test: removed when the test program ends, kept after a failure until the next test run. Use it, not `std::env::temp_dir()` |
 | `crates/elpis-run` | CLI (clap); `attach` is used by the TUI/GUI for terminals |
 | `crates/elpis-tui`, `crates/elpis-gui` | ratatui dashboard; Tauri 2 GUI (`ui/index.html`, `ui/app.js`; Capsule commands in `src/capsules.rs`; the Help window in `src/help.rs`, `ui/help.html`, `ui/help.js`, shared styles in `ui/theme.css`) |
 | `crates/elpis-shim/src` | containerd shim v2 with libkrun linked in: `setup.rs` (bundle → devices), `vm.rs`, `streams.rs`, `gpt.rs`, `mkfs.rs` (tools VM) |

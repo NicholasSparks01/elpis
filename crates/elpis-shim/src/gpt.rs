@@ -163,8 +163,7 @@ mod tests {
 
     #[test]
     fn layout_matches_elpis() {
-        let dir = std::env::temp_dir().join(format!("elpis-gpt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = elpis_testdir::temp_dir("gpt");
         let a = dir.join("a.erofs");
         let b = dir.join("b.erofs");
         std::fs::write(&a, vec![0u8; 3 * 512]).unwrap();
@@ -183,6 +182,5 @@ mod tests {
         let header = std::fs::read(dir.join("merged_fs_gpt_header.bin")).unwrap();
         assert_eq!(header.len(), 34 * 512);
         assert_eq!(&header[512..520], b"EFI PART");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

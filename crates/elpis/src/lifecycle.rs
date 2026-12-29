@@ -290,8 +290,7 @@ mod tests {
     use super::*;
 
     fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("elpis-lifecycle-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = elpis_testdir::temp_dir(tag);
         std::fs::create_dir_all(dir.join("bundle")).unwrap();
         std::fs::write(dir.join("bundle").join("config.json"), "{}").unwrap();
         dir
@@ -378,7 +377,6 @@ mod tests {
         }
         use BoxState::*;
         assert_eq!(moves, [(Created, Starting), (Starting, Running), (Running, Stopping), (Stopping, Stopped)]);
-        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -390,7 +388,6 @@ mod tests {
         let o = derive(&facts(&work), &|_| false).unwrap();
         assert_eq!((o.state, o.detail.as_deref()), (BoxState::Failed, Some("the shim didn't answer")));
         assert!(Lifecycle::begin_start_with(&work, bus, &|_| false, &|_| false).is_ok());
-        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -406,7 +403,6 @@ mod tests {
         std::fs::write(record_path(&work), serde_json::to_string(&record(BoxState::Running, std::process::id())).unwrap()).unwrap();
         assert!(Lifecycle::begin_start_with(&work, bus.clone(), &|_| true, &|_| true).is_err());
         assert!(Lifecycle::begin_start_with(&work, bus, &|_| true, &|_| false).is_ok());
-        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -438,7 +434,6 @@ mod tests {
         assert_eq!((reasons[0].0, reasons[0].1), (BoxState::Recovery, BoxState::Stopped));
         assert!(reasons[0].2.as_deref().unwrap().contains("424242"));
         assert_eq!((reasons[1].0, reasons[1].1), (BoxState::Stopped, BoxState::Starting));
-        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -453,7 +448,6 @@ mod tests {
         assert!(format!("{err}").contains("still has its disk open"), "{err}");
         assert!(work.join("net.sock").exists() && std::fs::read_to_string(record_path(&work)).unwrap() == before, "nothing is cleaned up under a live VM");
         assert!(Lifecycle::begin_start_with(&work, bus, &|_| false, &|_| false).is_ok());
-        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -465,7 +459,6 @@ mod tests {
         assert_eq!(observe(&work).unwrap().state, BoxState::Recovery);
         let l = Lifecycle::begin_start(&work, Arc::new(EventBus::new("mybox"))).unwrap();
         assert_eq!((l.state(), observe(&work).unwrap().state), (BoxState::Starting, BoxState::Starting));
-        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]
@@ -481,6 +474,5 @@ mod tests {
         assert!(!is_prepared(&work), "the image layer is still missing");
         std::fs::write(&layer, "").unwrap();
         assert!(is_prepared(&work));
-        let _ = std::fs::remove_dir_all(&work);
     }
 }

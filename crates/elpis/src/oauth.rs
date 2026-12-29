@@ -772,8 +772,7 @@ pub(crate) mod tests {
 
     #[test]
     fn files_hold_large_tokens_encrypted_per_service() {
-        let dir = std::env::temp_dir().join(format!("elpis-sign-ins-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = elpis_testdir::temp_dir("sign-ins");
         let store = FileStore { dir: dir.clone() };
         let big = Tokens { access: "real-at".repeat(1000), ..tokens(60_000) };
         store.save("Svc", &big).unwrap();
@@ -790,12 +789,11 @@ pub(crate) mod tests {
             assert!(store.save(name, &big).is_err() && store.load(name).is_none(), "{name:?}");
         }
         assert!(store.forget("svc").unwrap() && !store.forget("svc").unwrap() && store.load("svc").is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn one_refresh_at_a_time() {
-        let dir = std::env::temp_dir().join(format!("elpis-sign-in-lock-{}", std::process::id()));
+        let dir = elpis_testdir::temp_dir("sign-in-lock");
         let store = std::sync::Arc::new(FileStore { dir: dir.clone() });
         let held = store.lock("svc").unwrap();
         let (s, start) = (store.clone(), Instant::now());
@@ -807,6 +805,5 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(200));
         drop(held);
         assert!(other.join().unwrap() >= Duration::from_millis(200));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
