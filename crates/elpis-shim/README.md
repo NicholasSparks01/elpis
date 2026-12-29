@@ -10,14 +10,14 @@ It is a drop-in for sbx's `containerd-shim-nerdbox-v1.exe` + `sailor.dll`:
 So the engine, CLI and TUI drive it unchanged.
 
 ```bash
-elpis-run.exe --work C:\Users\me\elpis\mybox --net --shim krun
+elpis boot --work C:\Users\me\elpis\mybox --net --shim krun
 ```
 
 ```powershell
-$env:ELPIS_SHIM = 'krun'   # every elpis program (CLI subcommands, TUI) then uses it
+$env:ELPIS_SHIM = 'krun'   # elpis then uses it, for commands and the dashboard
 ```
 
-`elpis-shim.exe` must sit beside the program that uses it, as `elpis-run.exe` must for the TUI.
+`elpis-shim.exe` must sit beside `elpis.exe`.
 
 ## Building
 

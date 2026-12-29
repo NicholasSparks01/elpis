@@ -5,10 +5,10 @@ The TUI is a full-screen dashboard for working with several boxes at once: start
 ## Starting it
 
 ```bash
-elpis-tui.exe
+elpis
 ```
 
-Keep `elpis-run.exe` in the same folder: the TUI uses it to open agent and shell terminals. VMs you start from the TUI run **inside the TUI's process**, so quitting stops them (it waits up to a minute for them to shut down cleanly).
+With no command, `elpis` opens the TUI. (In a script, or with its input or output redirected, it prints the help and exits with 2.) VMs you start from the TUI run **inside the TUI's process**, so quitting stops them (it waits up to a minute for them to shut down cleanly).
 
 ## The screen
 
@@ -70,7 +70,7 @@ The Windows folders shared into the box, and whether each is read-write or read-
 
 ### Keys
 
-The services the box's kit can use an API key or a subscription sign-in for, which of them you have, whether this box may use it, and the only hosts it is sent to. Store a key with `elpis-run secret set SERVICE`; sign in inside the box after allowing it. This tab opens after you make a box that could use one. See [Credentials](credentials.md#which-boxes-may-use-a-key).
+The services the box's kit can use an API key or a subscription sign-in for, which of them you have, whether this box may use it, and the only hosts it is sent to. Store a key with `elpis secret set SERVICE`; sign in inside the box after allowing it. This tab opens after you make a box that could use one. See [Credentials](credentials.md#which-boxes-may-use-a-key).
 
 | Key | What it does |
 |---|---|

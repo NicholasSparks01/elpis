@@ -4,7 +4,7 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 
 ```
 ┌──────────────── Windows host ──────────────────────────────────────────┐
-│ elpis-run / elpis-tui                                                  │
+│ elpis (command line and dashboard)                                     │
 │   └ elpis (engine library)                                             │
 │       ├ workdir, kits, registry, boxfile   boxes, images, setup        │
 │       ├ session                            shim lifecycle, Task client │
@@ -27,8 +27,7 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 | Crate / folder | Role |
 |---|---|
 | `crates/elpis` | The engine library. Everything the front ends do goes through it. |
-| `crates/elpis-run` | The CLI, and the `attach` helper the TUI uses for terminals |
-| `crates/elpis-tui` | Terminal dashboard (ratatui) |
+| `crates/elpis-cli` | The `elpis` program: the CLI, and the terminal dashboard (ratatui, `tui.rs`) it opens when given no command |
 | `crates/elpis-shim` | The containerd shim v2 with libkrun embedded |
 | `guest/` | Dockerfile for the guest kernel and VM rootfs, plus Elpis's vminitd plugin and the tools-VM init |
 | `patches/libkrun/` | Patches applied to the pinned libkrun by `scripts/fetch-libkrun.sh` |
@@ -55,7 +54,7 @@ The engine runs a box through two traits in `backend.rs`: `RuntimeBackend` (star
 
 Two backends exist today, both containerd shims driven over ttrpc by `Session`: **libkrun** (`elpis-shim.exe`) and **docker-sandbox** (an installed Docker Sandboxes shim). The shim you choose (`--shim`, `ELPIS_SHIM`) picks the backend.
 
-The traits stop where a box stops being the same everywhere. Making and deleting a box's folder (`workdir`) is common to every backend and needs no VM, so it isn't in them, and `exec` is not a method of its own: a running box hands out `Execs`, which also serves terminals and the commands other processes run with `elpis-run attach`.
+The traits stop where a box stops being the same everywhere. Making and deleting a box's folder (`workdir`) is common to every backend and needs no VM, so it isn't in them, and `exec` is not a method of its own: a running box hands out `Execs`, which also serves terminals and the commands other processes run with `elpis attach`.
 
 ## Box states
 
@@ -83,7 +82,7 @@ Starting a box claims it: a box another process is running is refused (two VMs m
 
 ## Events
 
-Besides the text log, each running box reports structured events: `elpis::eventbus::EventBus` hands them to in-process subscribers (`RunningBox::events().subscribe()`) and appends each as a line of JSON to `state\events.jsonl`, which `elpis-run events` and any other program can read. Each event has `seq`, `at_ms` (Unix milliseconds), `box_id` (the box's name) and a `type`:
+Besides the text log, each running box reports structured events: `elpis::eventbus::EventBus` hands them to in-process subscribers (`RunningBox::events().subscribe()`) and appends each as a line of JSON to `state\events.jsonl`, which `elpis events` and any other program can read. Each event has `seq`, `at_ms` (Unix milliseconds), `box_id` (the box's name) and a `type`:
 
 | `type` | Fields | When |
 |---|---|---|

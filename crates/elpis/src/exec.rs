@@ -62,7 +62,7 @@ pub struct Execs {
 }
 
 impl Execs {
-    /// `prefix` keeps exec ids unique when several clients (the TUI, `elpis-run attach`) share one shim.
+    /// `prefix` keeps exec ids unique when several clients (the TUI, `elpis attach`) share one shim.
     pub fn new(client: Arc<Client>, id: &str, config_path: &Path, prefix: &str, log: &Log) -> Result<Arc<Self>> {
         let spec: Value = serde_json::from_str(&std::fs::read_to_string(config_path)?)?;
         Ok(Arc::new(Self {
@@ -131,8 +131,8 @@ impl Execs {
     }
 
     async fn try_run(&self, process: Value, label: &str, exec_id: &str) -> Result<u64> {
-        let stdout_name = format!("elpis-run-{}-{exec_id}-stdout", self.id);
-        let stderr_name = format!("elpis-run-{}-{exec_id}-stderr", self.id);
+        let stdout_name = format!("elpis-io-{}-{exec_id}-stdout", self.id);
+        let stderr_name = format!("elpis-io-{}-{exec_id}-stderr", self.id);
         let stdout_done = stdio::serve(&stdout_name, exec_id.to_owned(), Color::White, &self.log)?;
         let stderr_done = stdio::serve(&stderr_name, exec_id.to_owned(), Color::DarkYellow, &self.log)?;
 
@@ -194,8 +194,8 @@ impl Execs {
         opts.apply(&mut process);
 
         // With a TTY there's no separate stderr; input and output each get a two-way pipe
-        let stdin_name = format!("elpis-run-{}-{exec_id}-stdin", self.id);
-        let stdout_name = format!("elpis-run-{}-{exec_id}-stdout", self.id);
+        let stdin_name = format!("elpis-io-{}-{exec_id}-stdin", self.id);
+        let stdout_name = format!("elpis-io-{}-{exec_id}-stdout", self.id);
         let stdin = stdio::create_pipe(&stdin_name)?;
         let mut stdout = stdio::create_pipe(&stdout_name)?;
 

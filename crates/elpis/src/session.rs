@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
-const GRPC_ADDRESS: &str = r"\\.\pipe\elpis-run-unused-grpc";
+const GRPC_ADDRESS: &str = r"\\.\pipe\elpis-unused-grpc";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +147,7 @@ impl Session {
         let config = Config { work, ..config };
         let (spec, rootfs) = (config.spec(), config.work.join("rootfs.json"));
         if !spec.exists() || !rootfs.exists() {
-            bail!("missing {} or {}; make the box with `elpis-run create` or `run`", spec.display(), rootfs.display());
+            bail!("missing {} or {}; make the box with `elpis create` or `run`", spec.display(), rootfs.display());
         }
         // Claim the box: refuses one that is already running, and cleans up after one that was interrupted
         std::fs::create_dir_all(config.work.join("state"))?;
@@ -225,7 +225,7 @@ impl Session {
 
         let events_path = events_path.to_string_lossy().into_owned();
         let (address, shim_pid) = launch_shim(&config, &events_path, &log).await?;
-        // Lets `elpis-run exec BOX` find the running box (removed again on stop)
+        // Lets `elpis exec BOX` find the running box (removed again on stop)
         let _ = std::fs::write(
             running_path(&config.work),
             serde_json::json!({ "address": address, "id": config.id, "namespace": config.namespace, "pid": std::process::id() }).to_string(),
@@ -297,8 +297,8 @@ impl Session {
             create = create.msg(3, mount);
         }
         if config.stdio {
-            let stdout_pipe = format!("elpis-run-{}-stdout", config.id);
-            let stderr_pipe = format!("elpis-run-{}-stderr", config.id);
+            let stdout_pipe = format!("elpis-io-{}-stdout", config.id);
+            let stderr_pipe = format!("elpis-io-{}-stderr", config.id);
             stdio::serve(&stdout_pipe, "ctr".into(), Color::Cyan, &self.log)?;
             stdio::serve(&stderr_pipe, "ctr".into(), Color::DarkCyan, &self.log)?;
             create = create.str(6, &stdio::path(&stdout_pipe)).str(7, &stdio::path(&stderr_pipe));
@@ -345,7 +345,7 @@ impl Session {
         &self.config
     }
 
-    /// The shim's ttrpc pipe, for other clients such as `elpis-run attach`.
+    /// The shim's ttrpc pipe, for other clients such as `elpis attach`.
     pub fn address(&self) -> &str {
         &self.address
     }

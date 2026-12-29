@@ -16,7 +16,7 @@ fn working_set_mb(pid: u32) -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
-/// Runs `script` in a box whose policy allows the host's `port`, as an `elpis-run exec` process we can measure,
+/// Runs `script` in a box whose policy allows the host's `port`, as an `elpis exec` process we can measure,
 /// for `seconds`, and returns how much that process's memory grew.
 fn growth_during(b: &TestBox, port: u16, script: &str, seconds: u64) -> u64 {
     assert!(vm::run(&["policy", "--work", &b.work().to_string_lossy(), "allow", &format!("host.docker.internal:{port}")]).status.success());

@@ -1,11 +1,11 @@
-//! elpis-run: run coding agents in microVM sandboxes on Windows, with no daemon and no containerd,
-//! or attach to one that's already running (for example, one started by elpis-tui).
+//! elpis: run coding agents in microVM sandboxes on Windows, with no daemon and no containerd.
 //!
-//! `elpis-run run opencode` works like `sbx run opencode`: it fetches the agent's kit from Docker Hub
+//! With no command it opens the terminal dashboard (`tui.rs`); everything else is a command.
+//! `elpis run opencode` works like `sbx run opencode`: it fetches the agent's kit from Docker Hub
 //! (`docker.io/sbx/opencode-kit`), pulls its image, makes a box for the current folder, and opens the agent.
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use elpis::exec::Execs;
 use elpis::session::debug_root;
 use elpis::boxfile::{BoxFile, PortMap};
@@ -15,20 +15,24 @@ use elpis::{Color, Config, Log, ShimLog, console};
 use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
+mod tui;
+
 /// Run coding agents in microVM sandboxes on Windows, with no daemon and no containerd.
+///
+/// With no command, opens the terminal dashboard.
 #[derive(Parser)]
-#[command(version, args_conflicts_with_subcommands = true)]
+#[command(name = "elpis", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    #[command(flatten)]
-    run: RunArgs,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Join a VM that's already running (e.g. started by elpis-tui) over the shim's ttrpc pipe
+    /// Join a VM that's already running (e.g. started by the dashboard) over the shim's ttrpc pipe
     Attach(AttachArgs),
+    /// Boot a box's folder in the foreground, with control over the shim, its log and the container's streams (for debugging)
+    Boot(BootArgs),
     /// Show or change a work folder's network egress policy (applies live to a running VM)
     Policy(PolicyArgs),
     /// Run an agent like `sbx run`: AGENT is a kit name (opencode, claude, codex, …) or an existing box
@@ -428,7 +432,7 @@ enum PolicyAction {
 }
 
 #[derive(Args)]
-struct RunArgs {
+struct BootArgs {
     /// Work folder with bundle\config.json, rootfs.json and rwlayer.img [default: %USERPROFILE%\elpis\standalone]
     #[arg(long)]
     work: Option<PathBuf>,
@@ -490,33 +494,33 @@ struct AttachArgs {
 }
 
 fn main() {
+    let Some(command) = Cli::parse().command else { std::process::exit(dashboard()) };
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let log = Log::console();
     console::enable_vt_output();
-    let cli = Cli::parse();
     let code = runtime.block_on(async {
-        let result = match cli.command {
-            Some(Command::Attach(args)) => attach(args, &log).await,
-            Some(Command::Policy(args)) => policy(args),
-            Some(Command::Run(args)) => run_agent(args, &log).await,
-            Some(Command::Kits) => kits(),
-            Some(Command::Pull { what, image }) => pull(&what, image).await,
-            Some(Command::Images) => images(),
-            Some(Command::Rmi { reference }) => elpis::registry::remove(&reference).map(|_| 0),
-            Some(Command::Ls) => boxes(),
-            Some(Command::Create(args)) => create(args).await.map(|_| 0),
-            Some(Command::Rm { name }) => box_path(&name).and_then(|p| workdir::remove_box(&p)).map(|_| {
+        let result = match command {
+            Command::Attach(args) => attach(args, &log).await,
+            Command::Boot(args) => boot(args, &log).await,
+            Command::Policy(args) => policy(args),
+            Command::Run(args) => run_agent(args, &log).await,
+            Command::Kits => kits(),
+            Command::Pull { what, image } => pull(&what, image).await,
+            Command::Images => images(),
+            Command::Rmi { reference } => elpis::registry::remove(&reference).map(|_| 0),
+            Command::Ls => boxes(),
+            Command::Create(args) => create(args).await.map(|_| 0),
+            Command::Rm { name } => box_path(&name).and_then(|p| workdir::remove_box(&p)).map(|_| {
                 println!("removed {name}");
                 0
             }),
-            Some(Command::Template { action }) => template(action),
-            Some(Command::Capsule { action }) => capsule(action, &log).await,
-            Some(Command::Secret { action }) => secret(action),
-            Some(Command::Ports { r#box, publish, unpublish }) => ports(&r#box, &publish, &unpublish),
-            Some(Command::Exec(args)) => exec(args).await,
-            Some(Command::Approvals { r#box }) => approvals(&r#box),
-            Some(Command::Events { r#box, last, follow, json }) => events(&r#box, last, follow, json).await,
-            None => run(cli.run, &log).await,
+            Command::Template { action } => template(action),
+            Command::Capsule { action } => capsule(action, &log).await,
+            Command::Secret { action } => secret(action),
+            Command::Ports { r#box, publish, unpublish } => ports(&r#box, &publish, &unpublish),
+            Command::Exec(args) => exec(args).await,
+            Command::Approvals { r#box } => approvals(&r#box),
+            Command::Events { r#box, last, follow, json } => events(&r#box, last, follow, json).await,
         };
         result.unwrap_or_else(|e| {
             log.line("run", Color::Red, &format!("{e:#}"));
@@ -527,7 +531,23 @@ fn main() {
     std::process::exit(code);
 }
 
-async fn run(args: RunArgs, log: &Log) -> Result<i32> {
+/// `elpis` alone: the dashboard, or in a script or a pipe, where it can't be drawn or answered, the help.
+fn dashboard() -> i32 {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!("{}\nThe dashboard needs a terminal; with input or output redirected, give a command.", Cli::command().render_help());
+        return 2;
+    }
+    match tui::open() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("elpis: {e:#}");
+            1
+        }
+    }
+}
+
+async fn boot(args: BootArgs, log: &Log) -> Result<i32> {
     let work = args.work.unwrap_or_else(|| debug_root().join("standalone"));
     let mut config = Config::new(work, args.id, args.namespace);
     if let Some(shim) = args.shim {
@@ -643,7 +663,7 @@ fn progress(line: &str) {
 fn box_path(name: &str) -> Result<PathBuf> {
     let path = debug_root().join(name);
     if !path.join(r"bundle\config.json").exists() {
-        anyhow::bail!("no box named {name} (elpis-run ls lists them)");
+        anyhow::bail!("no box named {name} (elpis ls lists them)");
     }
     Ok(path)
 }
@@ -865,7 +885,7 @@ async fn exec(args: ExecArgs) -> Result<i32> {
 fn kits() -> Result<i32> {
     let catalog = elpis::kits::catalog()?;
     let pulled: Vec<String> = elpis::registry::list().into_iter().map(|i| i.reference).collect();
-    println!("{} kits in docker.io/sbx  (agents: elpis-run run NAME; add-ons: --with NAME)\n", catalog.len());
+    println!("{} kits in docker.io/sbx  (agents: elpis run NAME; add-ons: --with NAME)\n", catalog.len());
     for k in &catalog {
         let image = format!("docker.io/sbx/{}-image:latest", k.name);
         let mark = if pulled.contains(&image) { "pulled" } else { "" };
@@ -990,7 +1010,7 @@ fn secret(action: SecretAction) -> Result<i32> {
             elpis::secrets::set(&service, value)?;
             println!("stored the {service} secret");
             if elpis::credgrants::grantable(&service) {
-                println!("a box uses it only if you let it: elpis-run secret grant BOX {service}");
+                println!("a box uses it only if you let it: elpis secret grant BOX {service}");
             }
         }
         SecretAction::Ls { r#box: Some(name) } => box_keys(&name)?,
@@ -1036,8 +1056,8 @@ fn grant_keys(work: &Path, services: &[String]) -> Result<()> {
         let offer = elpis::credgrants::offers(work).into_iter().find(|o| o.service.eq_ignore_ascii_case(s));
         println!("{name} may use your {s} {}, sent only to {}", offer.as_ref().map_or("key", |o| o.holding()), hosts.join(", "));
         match offer {
-            Some(o) if !o.held() && o.can_sign_in => println!("  nothing is kept for {s} yet: sign in inside {name}, or store a key: elpis-run secret set {s}"),
-            Some(o) if !o.held() => println!("  no {s} key is stored yet: elpis-run secret set {s}"),
+            Some(o) if !o.held() && o.can_sign_in => println!("  nothing is kept for {s} yet: sign in inside {name}, or store a key: elpis secret set {s}"),
+            Some(o) if !o.held() => println!("  no {s} key is stored yet: elpis secret set {s}"),
             _ => {}
         }
     }
@@ -1091,7 +1111,7 @@ fn ask_about_keys(work: &Path) -> Result<()> {
             grant(work, &o.service)?;
         } else {
             Grants::load(work).revoke(&o.service)?;
-            println!("not granted; change it later with: elpis-run secret grant {name} {}", o.service);
+            println!("not granted; change it later with: elpis secret grant {name} {}", o.service);
         }
     }
     Ok(())
@@ -1162,7 +1182,7 @@ async fn capsule(action: CapsuleAction, log: &Log) -> Result<i32> {
                     if found.is_empty() {
                         println!("  nothing in {registry} matches {query:?}");
                     } else {
-                        println!("\n  Descriptions come from the registry and are unchecked. Look before you pull: `elpis-run capsule inspect --remote REF`.");
+                        println!("\n  Descriptions come from the registry and are unchecked. Look before you pull: `elpis capsule inspect --remote REF`.");
                         println!("  \"signatures published\" only means someone signed it; after `capsule pull`, `capsule verify` says whether you trust them.");
                     }
                 }
@@ -1194,7 +1214,7 @@ async fn capsule(action: CapsuleAction, log: &Log) -> Result<i32> {
                 Ok(trust) => println!("  original {}", standing_line(&elpis::capsulesign::verify(&store, &built, &trust))),
                 Err(e) => println!("  original: couldn't read your trust policy: {e:#}"),
             }
-            println!("  Edit capsule.yaml and the files, then `elpis-run capsule build {}`; sign and push it to share it.", forked.dir.display());
+            println!("  Edit capsule.yaml and the files, then `elpis capsule build {}`; sign and push it to share it.", forked.dir.display());
             println!("  It is a new, unsigned Capsule: the original's signatures don't apply to it. YAML comments aren't kept, and executable");
             println!("  bits come back only for .sh files and #! scripts (Windows has none to read).");
         }
@@ -1203,7 +1223,7 @@ async fn capsule(action: CapsuleAction, log: &Log) -> Result<i32> {
             println!("created the signing key {name}");
             println!("  public key  {public}");
             println!("  The private key stays in Credential Manager (elpis/capsule-key.{name}). Share the public key;");
-            println!("  others trust it with `elpis-run capsule trust add {name} {public} --namespace NS`.");
+            println!("  others trust it with `elpis capsule trust add {name} {public} --namespace NS`.");
         }
         CapsuleAction::Keys => {
             for (name, public) in elpis::capsulesign::keys() {
@@ -1279,7 +1299,7 @@ async fn capsule(action: CapsuleAction, log: &Log) -> Result<i32> {
             println!("{} {}", if pushed.uploaded { "pushed" } else { "already there:" }, pushed.reference);
             println!("  digest   {}", pushed.digest);
             println!("  signed   {}", if pushed.signatures == 0 { "no signatures (`capsule sign`, then push again)".to_owned() } else { format!("{} signature(s) in the registry", pushed.signatures) });
-            println!("  pin it:  elpis-run capsule pull {}@{}", pushed.reference.rsplit_once(':').map_or(pushed.reference.as_str(), |(r, _)| r), pushed.digest);
+            println!("  pin it:  elpis capsule pull {}@{}", pushed.reference.rsplit_once(':').map_or(pushed.reference.as_str(), |(r, _)| r), pushed.digest);
             println!("  Anyone who can write this tag can replace it; signatures and the pinned form above let others tell.");
         }
         CapsuleAction::Pull { reference, force } => {
@@ -1410,7 +1430,7 @@ async fn capsule_run(args: CapsuleRunArgs, log: &Log) -> Result<i32> {
                 println!("using box {name} ({})", lock.capsule);
                 start_and_open(&work, args.shell, log).await
             }
-            Some(lock) => anyhow::bail!("box {name} was made from {} with different content; `elpis-run rm {name}` it, or pass --name", lock.capsule),
+            Some(lock) => anyhow::bail!("box {name} was made from {} with different content; `elpis rm {name}` it, or pass --name", lock.capsule),
             None => anyhow::bail!("a box named {name} already exists and wasn't made from a Capsule; pass --name"),
         };
     }
@@ -1492,14 +1512,22 @@ fn approvals(name: &str) -> Result<i32> {
         println!("  {:<40} port {:<12} {} attempt(s) since {}", a["host"].as_str().unwrap_or("?"), ports.join(","), a["attempts"], a["first_seen"].as_str().unwrap_or(""));
     }
     if !list.is_empty() {
-        println!("\nanswer with: elpis-run policy --work {} allow|deny HOST  (applies on the box's next retry)", work.display());
+        println!("\nanswer with: elpis policy --work {} allow|deny HOST  (applies on the box's next retry)", work.display());
     }
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use super::{Cli, Command};
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn no_command_means_the_dashboard_and_options_need_one() {
+        assert!(Cli::try_parse_from(["elpis"]).unwrap().command.is_none());
+        assert!(matches!(Cli::try_parse_from(["elpis", "boot", "--work", "x", "--net"]).unwrap().command, Some(Command::Boot(a)) if a.net));
+        assert!(Cli::try_parse_from(["elpis", "--work", "x"]).is_err());
+    }
 
     /// The command-line reference (`docs/cli.md`) has to mention every command,
     /// so adding one without documenting it fails here.
@@ -1521,7 +1549,7 @@ mod tests {
         }
         let doc = include_str!("../../../docs/cli.md");
         let mut missing = Vec::new();
-        walk(&super::Cli::command(), "", doc, &mut missing);
+        walk(&Cli::command(), "", doc, &mut missing);
         assert!(missing.is_empty(), "docs/cli.md doesn't document: {missing:?} (write each as `command ...` in a heading or table row)");
     }
 }

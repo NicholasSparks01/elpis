@@ -7,8 +7,7 @@ Run coding agents in microVM sandboxes on Windows. Each agent gets its own light
 | Crate | What it is |
 |---|---|
 | [`elpis`](crates/elpis) | The engine, a library: drives a containerd shim (`Session`, `Execs`), provides the network stack (`netstack`), the egress policy (`policy`), the credential proxy (`credproxy`, `oauth`, `credgrants`, `secrets`), kits (`kits`), image pulls (`registry`), boxes and templates (`workdir`, `boxfile`) |
-| [`elpis-run`](crates/elpis-run) | The CLI: `run AGENT`, `kits`, `pull`, `images`, `ls`, `create`, `rm`, `template`, `policy`, `secret`, `exec`, `events`, `attach`, or plain `elpis-run` to boot a work folder |
-| [`elpis-tui`](crates/elpis-tui) | The terminal dashboard: boxes with CPU/RAM, network activity with block/allow, network and filesystem rules, the agent catalog, Capsules with their signatures and requests, templates |
+| [`elpis-cli`](crates/elpis-cli) | The program, `elpis`. With a command it is the CLI: `run AGENT`, `kits`, `pull`, `images`, `ls`, `create`, `rm`, `template`, `policy`, `secret`, `exec`, `events`, `attach`, `boot`. Alone it is the terminal dashboard: boxes with CPU/RAM, network activity with block/allow, network and filesystem rules, the agent catalog, Capsules with their signatures and requests, templates |
 | [`elpis-shim`](crates/elpis-shim) | The containerd shim: the VM on **libkrun over WHP**, built on [containerd/nerdbox](https://github.com/containerd/nerdbox)'s guest protocol |
 | [`guest/`](guest) | The VM guest, built with Docker: the kernel, and a rootfs with `vminitd`, `crun` and the `mkfs` tools VM |
 
@@ -51,7 +50,7 @@ cargo build --release
 
 `fetch-libkrun.sh` fetches libkrun (pinned, plus elpis's patches) into `third_party/libkrun`, which `elpis-shim` builds against. `build-guest.sh` builds [the guest](guest) with Docker and installs it beside `elpis-shim.exe`, which makes elpis independent of Docker Sandboxes. Skip it to keep using sbx's shim and guest.
 
-The binaries are in `target\release\`: `elpis-run.exe`, `elpis-tui.exe` and `elpis-shim.exe`. Build one with `-p <crate>`. Keep `elpis-run.exe` next to the TUI, which uses it to open terminals.
+The binaries are in `target\release\`: `elpis.exe` and `elpis-shim.exe`. Keep them together. Build one with `-p elpis-cli` or `-p elpis-shim`.
 
 ## Work folders ("boxes")
 
@@ -71,7 +70,7 @@ Ways to make a box:
 
 | From | CLI | TUI |
 |---|---|---|
-| An sbx kit (agent) | `elpis-run run opencode [FOLDER]` or `create NAME --kit opencode --workspace FOLDER` | **Agents** tab, Enter |
+| An sbx kit (agent) | `elpis run opencode [FOLDER]` or `create NAME --kit opencode --workspace FOLDER` | **Agents** tab, Enter |
 | Any image | `create NAME --image ubuntu:24.04` | |
 | A template | `create NAME --template T` | **Templates** tab, Enter |
 | A copy of a box | `create NAME --from BOX` | `a` |
@@ -83,7 +82,7 @@ Never point two running VMs at the same `rwlayer.img`.
 ## The TUI
 
 ```bash
-elpis-tui.exe
+elpis
 ```
 
 - **Left:** a scrollable card per box showing active/inactive status, uptime, CPU and RAM (the shim process, which holds the VM), size and network counts. Below the cards is **+ New box**.
@@ -101,7 +100,7 @@ VMs run inside the TUI process, so quitting it stops them.
 ## Agents, like `sbx run`
 
 ```bash
-elpis-run.exe run opencode C:\code\myproject
+elpis run opencode C:\code\myproject
 ```
 
 1. Fetches the kit `docker.io/sbx/opencode-kit` (a YAML spec published as an OCI artifact) and the image it names, `docker.io/sbx/opencode-image`.
@@ -109,16 +108,16 @@ elpis-run.exe run opencode C:\code\myproject
 3. Makes the box `opencode-myproject`, with the folder shared at `/c/code/myproject` and the kit's domains as allow rules.
 4. Boots it, runs the kit's setup (files and install steps on the first boot, startup steps on every boot), and opens the agent in a terminal session.
 
-Running the same command again reuses the box. `elpis-run kits` lists the kits (73 as of 2026-10-30, 27 of them agents), and `--with neovim` adds an add-on kit. API keys and subscription sign-ins go through the [credential proxy](#api-keys-the-credential-proxy). **Not carried over from sbx:** sized volumes and the MCP gateway.
+Running the same command again reuses the box. `elpis kits` lists the kits (73 as of 2026-10-30, 27 of them agents), and `--with neovim` adds an add-on kit. API keys and subscription sign-ins go through the [credential proxy](#api-keys-the-credential-proxy). **Not carried over from sbx:** sized volumes and the MCP gateway.
 
 ## API keys: the credential proxy
 
 ```bash
-elpis-run.exe secret set anthropic
+elpis secret set anthropic
 ```
 
 ```bash
-elpis-run.exe secret grant mybox anthropic
+elpis secret grant mybox anthropic
 ```
 
 Like `sbx secret set`, this stores an API key for a kit **service** (`anthropic`, `openai`, `github`, `google`, `groq`, `openrouter`, `xai`, …) in Windows Credential Manager. The key never enters a box:
@@ -152,11 +151,11 @@ Templates keep the Docker disk, so pulled images and builds carry over; a copy o
 ## Published ports
 
 ```bash
-elpis-run.exe run opencode C:\code\myapp -p 3000 -p 8080:80
+elpis run opencode C:\code\myapp -p 3000 -p 8080:80
 ```
 
 ```bash
-elpis-run.exe ports opencode-myapp -p 5173 --unpublish 3000
+elpis ports opencode-myapp -p 5173 --unpublish 3000
 ```
 
 A published port is a Windows listener (loopback unless you give an IP, as in `0.0.0.0:8080:80`) that forwards each connection to the box. It reaches both a server in the box and a `docker run -p` container in it. Ports are saved in `box.json` and published on every start. In the TUI's **Ports** tab, `n` adds one and `d` removes one, and on a running box that takes effect at once. TCP only.
@@ -164,25 +163,25 @@ A published port is a Windows listener (loopback unless you give an IP, as in `0
 ## Exec and auto-stop
 
 ```bash
-elpis-run.exe exec opencode-myapp -u root -w /tmp -e DEBUG=1 -- apt-get install -y ripgrep
+elpis exec opencode-myapp -u root -w /tmp -e DEBUG=1 -- apt-get install -y ripgrep
 ```
 
 ```bash
-elpis-run.exe exec opencode-myapp -it -- bash
+elpis exec opencode-myapp -it -- bash
 ```
 
 `exec` works like `sbx exec`. It joins the box if it's running (whoever started it) or starts it just for the command. Output is passed through as is, and the exit code is the command's own, 125 if it couldn't be run, or 127 if it wasn't found. `-u` takes a user name from the image or `UID[:GID]`.
 
-Like sbx, a box **stops 30 s after its last terminal session closes**: terminals from the TUI (`t`, `o`), `attach` and `exec -it` all count. A box nobody has opened yet keeps running. Change it per box with `--auto-stop SECS` on `create`/`run` (0 keeps it running) or `A` in the TUI, where the card shows the countdown. `elpis-run run` stops the box when you leave, unless other terminals are still open in it.
+Like sbx, a box **stops 30 s after its last terminal session closes**: terminals from the TUI (`t`, `o`), `attach` and `exec -it` all count. A box nobody has opened yet keeps running. Change it per box with `--auto-stop SECS` on `create`/`run` (0 keeps it running) or `A` in the TUI, where the card shows the countdown. `elpis run` stops the box when you leave, unless other terminals are still open in it.
 
 ## Templates
 
 ```bash
-elpis-run.exe template save opencode-myproject configured
+elpis template save opencode-myproject configured
 ```
 
 ```bash
-elpis-run.exe create second --template configured
+elpis create second --template configured
 ```
 
 A template freezes a stopped box's writable layer as a read-only layer on top of its image. It's a sparse copy, so it takes tens of MB rather than the layer's 8 GB file size. Boxes made from it start with everything the box had installed, signed in or configured, each with its own empty disk on top. Templates can be stacked, and one that a box uses can't be removed.
@@ -190,23 +189,23 @@ A template freezes a stopped box's writable layer as a read-only layer on top of
 ## The CLI
 
 ```bash
-elpis-run.exe --net
+elpis boot --net
 ```
 Boots the VM with networking, streams the container's output, and prompts for commands (`sh -c`). An empty line or Ctrl-C stops it.
 
 ```bash
-elpis-run.exe --net --shim-log warn --exec "curl -sI https://example.com" --then-stop
+elpis boot --net --shim-log warn --exec "curl -sI https://example.com" --then-stop
 ```
 
 ```bash
-elpis-run.exe --net --shim-log warn --tty "cd /e/Project && opencode"
+elpis boot --net --shim-log warn --tty "cd /e/Project && opencode"
 ```
 OpenCode inside the VM, reaching Windows Ollama at `host.docker.internal:11434` (allow it first with `policy … allow host.docker.internal:11434`; host access is opt-in).
 
 ```bash
-elpis-run.exe policy --work %USERPROFILE%\elpis\standalone deny "*.example.com"
+elpis policy --work %USERPROFILE%\elpis\standalone deny "*.example.com"
 ```
-Policy commands: `ls`, `allow PATTERN`, `deny PATTERN`, `rm ID`, `default allow|ask|deny`. With `ask`, `elpis-run approvals BOX` lists hosts a running box is waiting on; answering with `allow` or `deny` lets the waiting connection through, or refuses it, on its next retry.
+Policy commands: `ls`, `allow PATTERN`, `deny PATTERN`, `rm ID`, `default allow|ask|deny`. With `ask`, `elpis approvals BOX` lists hosts a running box is waiting on; answering with `allow` or `deny` lets the waiting connection through, or refuses it, on its next retry.
 
 | Option | Meaning |
 |---|---|
@@ -222,7 +221,7 @@ Policy commands: `ls`, `allow PATTERN`, `deny PATTERN`, `rm ID`, `default allow|
 | `--net` | Give the VM a network through the elpis stack (internet, DNS, `host.docker.internal`, policy) |
 | `--host-port PORT` | Older alternative to `--net`: reach Windows `127.0.0.1:PORT` through a forwarded Unix socket (repeatable) |
 
-`elpis-run attach --address PIPE --work DIR --id ID --ns NS [--tty COMMAND | --exec COMMAND]` joins a VM someone else started (the TUI uses it for terminals).
+`elpis attach --address PIPE --work DIR --id ID --ns NS [--tty COMMAND | --exec COMMAND]` joins a VM someone else started (the TUI uses it for terminals).
 
 In Windows PowerShell 5.1, double quotes *inside* an argument are stripped on the way to a program; wrap commands in single quotes and use `''` for a quote inside.
 

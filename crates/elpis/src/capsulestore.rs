@@ -334,13 +334,13 @@ impl Store {
         match version {
             Some(v) => {
                 parse_version(v)?;
-                read_record(&self.version_dir(name, v)).with_context(|| format!("{name}@{v} isn't built; run `elpis-run capsule build` in its folder, or `capsule ls` to see what is"))
+                read_record(&self.version_dir(name, v)).with_context(|| format!("{name}@{v} isn't built; run `elpis capsule build` in its folder, or `capsule ls` to see what is"))
             }
             None => self
                 .list()
                 .into_iter()
                 .rfind(|b| b.name == name)
-                .with_context(|| format!("no built Capsule named {name}; run `elpis-run capsule build` in its folder, or `capsule ls` to see what is")),
+                .with_context(|| format!("no built Capsule named {name}; run `elpis capsule build` in its folder, or `capsule ls` to see what is")),
         }
     }
 

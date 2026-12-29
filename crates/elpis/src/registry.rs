@@ -98,7 +98,7 @@ fn url_host(url: &str) -> &str {
 }
 
 /// The Credential Manager service holding the login for a registry: `registry.HOST` with `:` as `_`, as
-/// `user:password`. Set it with `elpis-run secret set registry.HOST`. Only that registry ever receives it.
+/// `user:password`. Set it with `elpis secret set registry.HOST`. Only that registry ever receives it.
 pub fn login_service(registry: &str) -> String {
     format!("registry.{}", registry.replace(':', "_"))
 }
@@ -218,7 +218,7 @@ impl Registry {
                     let mut message = format!("{method} {url}: HTTP {code} {}", text.chars().take(200).collect::<String>());
                     if code == 401 || code == 403 {
                         message.push_str(&format!(
-                            " (not authorized: for a private registry or to push, store a login with `elpis-run secret set {}`, value user:password)",
+                            " (not authorized: for a private registry or to push, store a login with `elpis secret set {}`, value user:password)",
                             login_service(&self.reference.registry)
                         ));
                     }
@@ -238,7 +238,7 @@ impl Registry {
         } else if challenge.to_ascii_lowercase().starts_with("basic") {
             if self.creds.is_none() {
                 bail!(
-                    "{} asks for a login; store one with `elpis-run secret set {}` (value user:password)",
+                    "{} asks for a login; store one with `elpis secret set {}` (value user:password)",
                     self.reference.registry,
                     login_service(&self.reference.registry)
                 );

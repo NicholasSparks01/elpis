@@ -1,4 +1,4 @@
-//! Making a box from a built Capsule: shared by `elpis-run capsule run` and the TUI.
+//! Making a box from a built Capsule: shared by `elpis capsule run` and the TUI.
 //!
 //! The steps are the same everywhere: load the Capsule (checking its files against the build), verify it against
 //! the consumer's trust policy, show what it asks for and let the user decide what to grant, then pull its
@@ -62,7 +62,7 @@ pub fn box_name(parts: &[&str]) -> String {
     joined.chars().take(40).collect::<String>().trim_matches('-').to_owned()
 }
 
-/// `CAPSULE-FOLDER`, like `elpis-run run` names its boxes.
+/// `CAPSULE-FOLDER`, like `elpis run` names its boxes.
 pub fn default_box_name(capsule: &Capsule, workspace: Option<&Path>) -> String {
     let short = capsule.metadata.name.rsplit('/').next().unwrap_or(&capsule.metadata.name);
     let folder = workspace.and_then(|w| w.file_name()).map(|f| f.to_string_lossy().into_owned());

@@ -26,7 +26,7 @@ cargo clippy --release --locked
 |---|---|
 | `crates/elpis/src/session.rs` | Shim launch, Create/Start/Wait/stop; `debug_root()` (data folder), shim selection |
 | `crates/elpis/src/backend.rs` | `RuntimeBackend` / `RunningBox`: the seam the front ends start and drive boxes through (`Session` implements it); add a new way of running boxes here |
-| `crates/elpis/src/lifecycle.rs`, `eventbus.rs` | Box state model (`state\lifecycle.json`, recovery of interrupted runs) and structured events (`state\events.jsonl`, `elpis-run events`) |
+| `crates/elpis/src/lifecycle.rs`, `eventbus.rs` | Box state model (`state\lifecycle.json`, recovery of interrupted runs) and structured events (`state\events.jsonl`, `elpis events`) |
 | `crates/elpis/src/netstack.rs` | smoltcp gateway: NAT, DNS, published ports, ask-mode holds, per-host stats |
 | `crates/elpis/src/policy.rs` | Egress policy; host (172.17.0.0) access is opt-in |
 | `crates/elpis/src/credproxy.rs`, `oauth.rs`, `credgrants.rs`, `secrets.rs` | TLS-intercepting proxy for API keys and subscription sign-ins; sign-in tokens (kept under `proxy\sign-ins`, swapped for placeholders); which boxes may use which (`credential-grants.json`); Windows Credential Manager (`elpis/SERVICE`) |
@@ -35,8 +35,7 @@ cargo clippy --release --locked
 | `crates/elpis/src/capsule*.rs`, `b64.rs` | Capsules: manifest and validation (`capsule.rs`), local store, fork (`capsulestore.rs`), Ed25519 signing, trust and `verify` (`capsulesign.rs`), push/pull/search over OCI (`capsuleremote.rs`), making a box from one (`capsulerun.rs`); design in `docs/capsule-manifest.md` |
 | `crates/elpis-security-tests` | Adversarial and security-regression tests (network, filesystem, credentials, Capsules, virtualization, resource exhaustion), run apart from the unit tests; VM ones are `#[ignore]`d. Every security fix adds a test here; see its README |
 | `crates/elpis-testdir` | `temp_dir(tag)` for every test: removed when the test program ends, kept after a failure until the next test run. Use it, not `std::env::temp_dir()` |
-| `crates/elpis-run` | CLI (clap); `attach` is used by the TUI for terminals |
-| `crates/elpis-tui` | ratatui dashboard |
+| `crates/elpis-cli` | The `elpis` program: CLI (clap, `main.rs`), and the ratatui dashboard (`tui.rs`) it opens with no command; the dashboard opens terminals with `elpis attach` |
 | `crates/elpis-shim/src` | containerd shim v2 with libkrun linked in: `setup.rs` (bundle → devices), `vm.rs`, `streams.rs`, `gpt.rs`, `mkfs.rs` (tools VM) |
 | `guest/` | Dockerfile for kernel + erofs rootfs (vminitd, crun, `elpis-mkfs`); `vminitd/clock` plugin |
 | `patches/libkrun/` | Numbered patches on the pinned libkrun commit |
@@ -52,7 +51,7 @@ cargo clippy --release --locked
 - **libkrun changes** are new or updated patches in `patches/libkrun/` with a description of the problem; keep them small and upstreamable.
 - **Security-sensitive areas:** `netstack.rs`, `policy.rs`, `credproxy.rs`, `oauth.rs`, `credgrants.rs`, `secrets.rs`, the shim's device setup, the libkrun patches. Prefer secure defaults, add tests, and update `docs/security.md` when behaviour changes.
 - **Docs move with code.** A changed command, option, default, file or env var updates `README.md` / `docs/` in the same change.
-- **The docs are checked.** `python scripts/make-wiki.py --check` (in CI) fails when a doc isn't in `PAGES` there, or a link between docs doesn't resolve to a real heading. A new `elpis-run` command must appear in `docs/cli.md` (a test in `elpis-run`).
+- **The docs are checked.** `python scripts/make-wiki.py --check` (in CI) fails when a doc isn't in `PAGES` there, or a link between docs doesn't resolve to a real heading. A new `elpis` command must appear in `docs/cli.md` (a test in `elpis-cli`).
 - No personal data (names, e-mails, user paths, box names) in code, docs or tests. Use `C:\Users\me\...`, `mybox`.
 - Errors use `anyhow::Context` and tell the user what to do next.
 
@@ -73,9 +72,9 @@ cargo clippy --release --locked
 Unit tests don't cover booting, disks, networking or the guest. On a Windows machine with WHP and the guest built:
 
 ```bash
-target/release/elpis-run.exe create mybox --image alpine:3.20
-target/release/elpis-run.exe exec mybox -- sh -c "uname -a && wget -qO- https://example.com | head -1"
-target/release/elpis-run.exe rm mybox
+target/release/elpis.exe create mybox --image alpine:3.20
+target/release/elpis.exe exec mybox -- sh -c "uname -a && wget -qO- https://example.com | head -1"
+target/release/elpis.exe rm mybox
 ```
 
 `elpis-shim -id x boot-test` (run in a box's `bundle` folder) boots exactly as Create would. Say in the PR what was run on a real box, or that it wasn't.

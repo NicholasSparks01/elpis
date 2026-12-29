@@ -9,7 +9,7 @@
 //!
 //! What is deliberately not in the trait: making and deleting a box's folder (`workdir`, the same for every
 //! backend, and needs no VM), and `exec` as a method of its own: a running box hands out [`Execs`], which also
-//! serves terminals and the commands other processes run with `elpis-run attach`.
+//! serves terminals and the commands other processes run with `elpis attach`.
 
 use crate::eventbus::EventBus;
 use crate::events::Activity;
@@ -54,7 +54,7 @@ pub trait RuntimeBackend: Send + Sync {
 /// box in [`BoxState::Recovery`] for the next start to clean up.
 pub trait RunningBox: Send {
     fn config(&self) -> &Config;
-    /// Where other processes reach this box's control channel (`elpis-run attach`)
+    /// Where other processes reach this box's control channel (`elpis attach`)
     fn address(&self) -> &str;
     /// The VM's process id on the host, once known
     fn shim_pid(&self) -> Option<u32>;

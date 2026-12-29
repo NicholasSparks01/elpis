@@ -27,7 +27,7 @@ folder's path short: a box's sockets live in it, and Windows limits a socket pat
 | `tests/resource_exhaustion/` | The DNS table, the event stream and the event file stay bounded. VM: a guest or remote that never reads can't grow the host's memory; a guest can't open thousands of connections. |
 
 `src/lib.rs` holds what the tests share: temp folders, a DNS response builder, and the VM helpers (`TestBox` makes a box
-and removes it, `elpis_run()` finds the built program).
+and removes it, `elpis()` finds the built program).
 
 ## The properties, and where they are tested
 

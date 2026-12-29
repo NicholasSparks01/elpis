@@ -1,4 +1,4 @@
-//! elpis-tui: a terminal dashboard for elpis VMs, modeled on `sbx tui`.
+//! The terminal dashboard that `elpis` opens when it is given no command, modeled on `sbx tui`.
 //!
 //! Left: a scrollable list of boxes (one per work folder under `%USERPROFILE%\elpis`), each a card
 //! with status, uptime, CPU and RAM, size and network counts, plus "+ New box". Right: the selected
@@ -7,7 +7,7 @@
 //! (make a box from one, like `sbx run`), Capsules (portable agents: who vouches for each, what it asks for, run it
 //! after granting) and saved templates. VMs run in-process through the elpis engine.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use elpis::kits::KitSummary;
 use elpis::boxfile::{BoxFile, PortMap};
 use elpis::capsule::{Capsule, Grants, display_safe};
@@ -79,7 +79,7 @@ struct Runtime {
     sample: Option<win::ProcessSample>,
     cpu: f64,
     ram: u64,
-    /// Not run by this TUI, but its disk is open in another process (another elpis-run, or a VM left over)
+    /// Not run by this TUI, but its disk is open in another process (another elpis, or a VM left over)
     elsewhere: bool,
 }
 
@@ -605,7 +605,7 @@ impl App {
         self.terminal(&command);
     }
 
-    /// Open an interactive terminal into the running box (Windows Terminal + `elpis-run attach`).
+    /// Open an interactive terminal into the running box (Windows Terminal + `elpis attach`).
     fn terminal(&mut self, command: &str) {
         let Some(entry) = self.current() else { return };
         let (address, work, name) = (entry.rt.lock().unwrap().address.clone(), entry.work.path.clone(), entry.work.name.clone());
@@ -613,8 +613,8 @@ impl App {
             self.say("start the box first", WARN);
             return;
         };
-        let Some(run) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("elpis-run.exe"))).filter(|p| p.exists()) else {
-            self.say("elpis-run.exe not found next to elpis-tui.exe", BAD);
+        let Some(run) = std::env::current_exe().ok().filter(|p| p.exists()) else {
+            self.say("elpis.exe has been moved or deleted; restart it", BAD);
             return;
         };
         let spawned = std::process::Command::new("wt.exe")
@@ -1803,7 +1803,7 @@ impl App {
                 Line::from("No Capsules yet.").fg(DIM),
                 Line::from(""),
                 Line::from("A Capsule is a portable agent: its image, files and start command, plus what it asks for (network, host access).").fg(DIM),
-                Line::from("Build one with `elpis-run capsule build DIR`, or fetch one with `elpis-run capsule pull REGISTRY/NAMESPACE/NAME:VERSION`.").fg(DIM),
+                Line::from("Build one with `elpis capsule build DIR`, or fetch one with `elpis capsule pull REGISTRY/NAMESPACE/NAME:VERSION`.").fg(DIM),
                 Line::from("They show up here with who vouches for them; Enter shows what it asks for and runs it only after you grant it.").fg(DIM),
             ];
             f.render_widget(Paragraph::new(text).block(Self::table_block(title, border)), area);
@@ -2131,10 +2131,11 @@ fn shutdown(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+/// Shows the dashboard until it is closed.
+pub fn open() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let mut app = App::new(runtime.handle().clone());
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init().context("the dashboard can't use this terminal; try Windows Terminal")?;
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let result = run(&mut terminal, &mut app).and_then(|_| shutdown(&mut terminal, &mut app));
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
