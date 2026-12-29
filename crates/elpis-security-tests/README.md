@@ -40,6 +40,7 @@ and removes it, `elpis_run()` finds the built program).
 | Acting on a file that was renamed, or lost a hard link, never reaches the file that took its old name | VM `filesystem::shares` |
 | A read-only mount can't be modified | VM `filesystem::shares`, spec test in the same file |
 | An agent can't use a credential for an unauthorized service | `credentials::scope`, and the proxy's SNI and `Host` checks in `credproxy::tests` |
+| A box can't get a key written into a request body, where a service could hand it back | `credentials::scope` |
 | A box can't use a stored key it wasn't granted, or have it sent to a host its kit added later | `credentials::scope`; `credgrants::tests` in the engine |
 | A Capsule can't escape its extraction directory | `capsules::archives`, and `capsulestore` / `capsuleremote` unit tests |
 | An untrusted signature can't satisfy a trusted namespace | `capsules::signatures` |

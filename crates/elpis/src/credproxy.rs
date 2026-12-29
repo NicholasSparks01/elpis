@@ -133,6 +133,16 @@ impl CredProxy {
         self.rules.iter().find(|r| r.domain == host && self.grants.allows(&r.service, &r.domain))
     }
 
+    /// What a server at `host` is sent for `requests` from the box, and why the connection is then dropped, if it is:
+    /// what [`Self::intercept`] does to them, without the connections. For tests.
+    pub fn rewritten(&self, host: &str, requests: &[u8]) -> Option<(Vec<u8>, Option<&'static str>)> {
+        let rule = self.rule_for(host)?.clone();
+        let grants = self.grants.clone();
+        let mut r = RequestRewriter::new(&rule.clone(), move || grants.allows(&rule.service, &rule.domain));
+        let sent = r.feed(requests);
+        Some((sent, r.refused))
+    }
+
     pub fn services(&self) -> Vec<String> {
         let mut s: Vec<String> = self.rules.iter().map(|r| r.service.clone()).collect();
         s.dedup();
@@ -228,6 +238,9 @@ impl CredProxy {
                             injected_logged = true;
                         }
                         client.writer().write_all(&out)?;
+                        if let Some(why) = requests.refused {
+                            bail!("refused a request from the box: {why}; the server might read it differently, and the {} key could end up where the box can see it", rule.service);
+                        }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
@@ -434,15 +447,23 @@ enum State {
     Body(u64),
     /// Chunked body: reading a chunk-size line
     ChunkSize(Vec<u8>),
-    /// Chunked body: `n` more data bytes, then CRLF
+    /// Chunked body: `n` more data bytes
     ChunkData(u64),
+    /// Chunked body: the CRLF after a chunk's data, of which this much has been seen
+    ChunkEnd(Vec<u8>),
     /// Chunked body: trailers until an empty line
     Trailers(Vec<u8>),
     /// After an Upgrade (WebSocket): bytes pass through untouched
     Raw,
+    /// A request was refused: nothing more is sent on
+    Refused,
 }
 
 /// Follows the box's request stream and rewrites each request head; bodies pass through unchanged.
+///
+/// A request the server could read differently from us is refused, not guessed at. If the two disagreed about where
+/// a body ends, we would take part of a body for the next request and write the key into it, and a service that
+/// stores or repeats bodies would hand it back to the box.
 struct RequestRewriter {
     domain: String,
     header: String,
@@ -451,8 +472,10 @@ struct RequestRewriter {
     allowed: Box<dyn Fn() -> bool + Send>,
     state: State,
     injected: u64,
-    /// Requests whose Host header named another site, or made after the grant was taken away: passed on without the credential
+    /// Requests that named another site, or made after the grant was taken away: passed on without the credential
     withheld: u64,
+    /// Why the connection must end, once a request was refused
+    refused: Option<&'static str>,
 }
 
 /// Whether a Host header or SNI value names `domain` (a port, case and a trailing dot don't matter).
@@ -466,20 +489,145 @@ fn same_host(value: &str, domain: &str) -> bool {
 }
 
 const MAX_HEAD: usize = 256 * 1024;
+const MAX_CHUNK_LINE: usize = 4096;
+
+/// How the body after a head is delimited.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Framing {
+    Length(u64),
+    Chunked,
+}
+
+/// A request head that can be read only one way.
+struct Head {
+    request_line: Vec<u8>,
+    target: String,
+    fields: Vec<Field>,
+    framing: Framing,
+    upgrade: bool,
+    host: Option<String>,
+}
+
+struct Field {
+    name: String,
+    /// The line as the box sent it
+    line: Vec<u8>,
+}
+
+fn is_token(s: &[u8]) -> bool {
+    !s.is_empty() && s.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+}
+
+/// Digits only: `parse` alone would also take a sign, which servers read differently.
+fn digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { None } else { s.parse().ok() }
+}
+
+impl Head {
+    /// Takes a head (up to and including its empty line) apart, or says why it isn't safe to.
+    fn parse(head: &[u8]) -> Result<Head, &'static str> {
+        let head = head.strip_suffix(b"\r\n\r\n").unwrap_or(head);
+        let mut lines = Vec::new();
+        let mut rest = head;
+        while let Some(i) = find(rest, b"\r\n") {
+            lines.push(&rest[..i]);
+            rest = &rest[i + 2..];
+        }
+        lines.push(rest);
+        if lines.iter().any(|l| l.iter().any(|b| matches!(b, b'\r' | b'\n' | 0))) {
+            return Err("a line break or NUL inside a header line");
+        }
+        let request_line = lines[0].to_vec();
+        let parts: Vec<&[u8]> = request_line.split(|b| *b == b' ').collect();
+        let [method, target, version] = parts[..] else { return Err("a malformed request line") };
+        if !is_token(method) || target.is_empty() || !(version == b"HTTP/1.1" || version == b"HTTP/1.0") {
+            return Err("a malformed request line");
+        }
+        let mut out = Head {
+            target: String::from_utf8_lossy(target).into_owned(),
+            request_line: Vec::new(),
+            fields: Vec::new(),
+            framing: Framing::Length(0),
+            upgrade: false,
+            host: None,
+        };
+        let (mut length, mut encoding) = (None, None);
+        for line in &lines[1..] {
+            // A space before the colon, or a folded line, is where servers differ most
+            let Some(colon) = line.iter().position(|b| *b == b':').filter(|&i| is_token(&line[..i])) else { return Err("a malformed header line") };
+            let name = String::from_utf8_lossy(&line[..colon]).into_owned();
+            let value = String::from_utf8_lossy(&line[colon + 1..]).trim_matches([' ', '\t']).to_owned();
+            let once = |seen: bool| if seen { Err("a repeated Host, Content-Length or Transfer-Encoding") } else { Ok(()) };
+            if name.eq_ignore_ascii_case("content-length") {
+                once(length.is_some())?;
+                length = Some(digits(&value).ok_or("a Content-Length that isn't a number")?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                once(encoding.is_some())?;
+                encoding = Some(value);
+            } else if name.eq_ignore_ascii_case("host") {
+                once(out.host.is_some())?;
+                out.host = Some(value);
+            } else if name.eq_ignore_ascii_case("upgrade") {
+                out.upgrade = true;
+            }
+            out.fields.push(Field { name, line: line.to_vec() });
+        }
+        out.framing = match (length, encoding) {
+            (Some(_), Some(_)) => return Err("both Content-Length and Transfer-Encoding"),
+            (_, Some(e)) if !e.eq_ignore_ascii_case("chunked") || version == b"HTTP/1.0" => return Err("a Transfer-Encoding other than chunked"),
+            (_, Some(_)) => Framing::Chunked,
+            (n, None) => Framing::Length(n.unwrap_or(0)),
+        };
+        out.request_line = request_line;
+        Ok(out)
+    }
+
+    /// Whether the request is for `domain` itself. A target that is a whole URL counts over the Host header, so one
+    /// could name another site on a shared front end while Host names ours.
+    fn is_for(&self, domain: &str) -> bool {
+        self.target.starts_with('/') && self.host.as_deref().is_some_and(|h| same_host(h, domain))
+    }
+}
+
+/// The size a chunk-size line gives, if it can be read only one way.
+fn chunk_size(line: &[u8]) -> Option<u64> {
+    let line = line.strip_suffix(b"\r\n")?;
+    if line.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return None;
+    }
+    let size = std::str::from_utf8(line.split(|b| *b == b';').next()?).ok()?.trim_end_matches([' ', '\t']);
+    if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) { None } else { u64::from_str_radix(size, 16).ok() }
+}
 
 impl RequestRewriter {
     fn new(rule: &Rule, allowed: impl Fn() -> bool + Send + 'static) -> Self {
-        Self { domain: rule.domain.clone(), header: rule.header.clone(), value: rule.value.clone(), allowed: Box::new(allowed), state: State::Head(Vec::new()), injected: 0, withheld: 0 }
+        Self {
+            domain: rule.domain.clone(),
+            header: rule.header.clone(),
+            value: rule.value.clone(),
+            allowed: Box::new(allowed),
+            state: State::Head(Vec::new()),
+            injected: 0,
+            withheld: 0,
+            refused: None,
+        }
     }
 
     fn idle(&self) -> bool {
         matches!(&self.state, State::Head(b) if b.is_empty())
     }
 
+    fn refuse(&mut self, why: &'static str) {
+        self.refused = Some(why);
+        self.state = State::Refused;
+    }
+
+    /// What to send on for `input`. Check [`Self::refused`] after: once set, the connection must end.
     fn feed(&mut self, mut input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len() + 128);
         while !input.is_empty() {
             match &mut self.state {
+                State::Refused => return out,
                 State::Raw => {
                     out.extend_from_slice(input);
                     input = &[];
@@ -487,12 +635,21 @@ impl RequestRewriter {
                 State::Head(head) => {
                     head.extend_from_slice(input);
                     input = &[];
+                    // Empty lines before a request are allowed, and dropped
+                    while head.starts_with(b"\r\n") {
+                        head.drain(..2);
+                    }
                     if let Some(end) = find(head, b"\r\n\r\n") {
                         let rest = head.split_off(end + 4);
                         let head = std::mem::take(head);
-                        let (rewritten, next) = self.rewrite(&head);
-                        out.extend_from_slice(&rewritten);
-                        self.state = next;
+                        match Head::parse(&head) {
+                            Ok(head) => {
+                                let (rewritten, next) = self.rewrite(&head);
+                                out.extend_from_slice(&rewritten);
+                                self.state = next;
+                            }
+                            Err(why) => self.refuse(why),
+                        }
                         // re-feed what followed the head under the new state
                         let mut more = self.feed(&rest);
                         out.append(&mut more);
@@ -516,10 +673,12 @@ impl RequestRewriter {
                     input = &input[1..];
                     out.push(b);
                     line.push(b);
-                    if line.ends_with(b"\r\n") {
-                        let text = String::from_utf8_lossy(&line[..line.len() - 2]).into_owned();
-                        let size = u64::from_str_radix(text.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
-                        self.state = if size == 0 { State::Trailers(Vec::new()) } else { State::ChunkData(size + 2) };
+                    if b == b'\n' || line.len() > MAX_CHUNK_LINE {
+                        match chunk_size(line) {
+                            Some(0) => self.state = State::Trailers(Vec::new()),
+                            Some(n) => self.state = State::ChunkData(n),
+                            None => self.refuse("a malformed chunk size"),
+                        }
                     }
                 }
                 State::ChunkData(n) => {
@@ -528,6 +687,17 @@ impl RequestRewriter {
                     input = &input[take..];
                     *n -= take as u64;
                     if *n == 0 {
+                        self.state = State::ChunkEnd(Vec::new());
+                    }
+                }
+                State::ChunkEnd(seen) => {
+                    let b = input[0];
+                    input = &input[1..];
+                    out.push(b);
+                    seen.push(b);
+                    if !b"\r\n".starts_with(seen) {
+                        self.refuse("a chunk longer than its size");
+                    } else if seen.len() == 2 {
                         self.state = State::ChunkSize(Vec::new());
                     }
                 }
@@ -536,11 +706,11 @@ impl RequestRewriter {
                     input = &input[1..];
                     out.push(b);
                     line.push(b);
-                    if line.ends_with(b"\r\n") {
-                        if line.len() == 2 {
-                            self.state = State::Head(Vec::new());
-                        } else {
-                            line.clear();
+                    if b == b'\n' || line.len() > MAX_HEAD {
+                        match line.strip_suffix(b"\r\n") {
+                            Some([]) => self.state = State::Head(Vec::new()),
+                            Some(l) if !l.contains(&b'\r') => line.clear(),
+                            _ => self.refuse("a malformed trailer"),
                         }
                     }
                 }
@@ -550,48 +720,28 @@ impl RequestRewriter {
     }
 
     /// The head with our header set (replacing any the box sent), and how the body that follows is framed.
-    fn rewrite(&mut self, head: &[u8]) -> (Vec<u8>, State) {
-        let text = String::from_utf8_lossy(head);
-        let mut lines = text.split("\r\n").filter(|l| !l.is_empty());
-        let request_line = lines.next().unwrap_or_default();
-        let (mut length, mut chunked, mut upgrade) = (0u64, false, false);
-        let mut fronted = false;
-        let mut out = format!("{request_line}\r\n");
-        for line in lines {
-            let (name, value) = line.split_once(':').map(|(n, v)| (n.trim(), v.trim())).unwrap_or((line, ""));
-            if name.eq_ignore_ascii_case(&self.header) {
-                continue;
-            }
-            if name.eq_ignore_ascii_case("content-length") {
-                length = value.parse().unwrap_or(0);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") && value.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            } else if name.eq_ignore_ascii_case("upgrade") {
-                upgrade = true;
-            } else if name.eq_ignore_ascii_case("host") && !same_host(value, &self.domain) {
-                fronted = true; // a request for another site over this connection (domain fronting)
-            }
-            out.push_str(line);
-            out.push_str("\r\n");
+    fn rewrite(&mut self, head: &Head) -> (Vec<u8>, State) {
+        let mut out = head.request_line.clone();
+        out.extend_from_slice(b"\r\n");
+        for f in head.fields.iter().filter(|f| !f.name.eq_ignore_ascii_case(&self.header)) {
+            out.extend_from_slice(&f.line);
+            out.extend_from_slice(b"\r\n");
         }
-        if fronted || !(self.allowed)() {
-            // The key belongs to `domain` only; a request that names another host on a shared front end gets none
-            out.push_str("\r\n");
-            self.withheld += 1;
-        } else {
-            out.push_str(&format!("{}: {}\r\n\r\n", self.header, self.value));
+        // The key belongs to `domain` only; a request that names another host on a shared front end gets none
+        if head.is_for(&self.domain) && (self.allowed)() {
+            out.extend_from_slice(format!("{}: {}\r\n", self.header, self.value).as_bytes());
             self.injected += 1;
-        }
-        let next = if upgrade {
-            State::Raw
-        } else if chunked {
-            State::ChunkSize(Vec::new())
-        } else if length > 0 {
-            State::Body(length)
         } else {
-            State::Head(Vec::new())
+            self.withheld += 1;
+        }
+        out.extend_from_slice(b"\r\n");
+        let next = match head.framing {
+            _ if head.upgrade => State::Raw,
+            Framing::Chunked => State::ChunkSize(Vec::new()),
+            Framing::Length(0) => State::Head(Vec::new()),
+            Framing::Length(n) => State::Body(n),
         };
-        (out.into_bytes(), next)
+        (out, next)
     }
 }
 
@@ -820,10 +970,20 @@ mod tests {
 
     #[test]
     fn chunked_bodies() {
+        let input = b"POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\nGET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        for size in [1, 7, input.len()] {
+            let mut r = RequestRewriter::new(&rule(), || true);
+            let text: String = input.chunks(size).map(|c| String::from_utf8(r.feed(c)).unwrap()).collect();
+            assert_eq!(text.matches("x-api-key: REAL").count(), 2, "{text}");
+            assert!(r.idle() && r.refused.is_none() && text.contains("5;x=1\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\nGET"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_head_passes_as_it_was_apart_from_the_key() {
         let mut r = RequestRewriter::new(&rule(), || true);
-        let input = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n";
-        let text = String::from_utf8(r.feed(input)).unwrap();
-        assert_eq!(text.matches("x-api-key: REAL").count(), 2, "{text}");
+        let out = r.feed(b"\r\nPUT /a?b=c HTTP/1.1\r\nHost:api.example.com\r\nX-Bytes: caf\xe9 \t\r\nX-Empty:\r\nContent-Length: 2\r\n\r\nok");
+        assert_eq!(out, b"PUT /a?b=c HTTP/1.1\r\nHost:api.example.com\r\nX-Bytes: caf\xe9 \t\r\nX-Empty:\r\nContent-Length: 2\r\nx-api-key: REAL\r\n\r\nok");
         assert!(r.idle());
     }
 
