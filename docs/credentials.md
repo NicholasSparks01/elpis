@@ -30,7 +30,7 @@ Keys are stored in **Windows Credential Manager** as generic credentials named `
 
 Some agents can use a subscription (such as a Claude or ChatGPT plan) in place of an API key. If the box's kit describes how that sign-in works, Elpis can keep it on the host:
 
-1. Let the box use the service: say yes when `run` or the desktop app asks, or `elpis-run secret grant mybox SERVICE`. Do this **before** signing in, and restart the box if it's running.
+1. Let the box use the service: say yes when `run` asks, or use the dashboard's Keys tab or `elpis-run secret grant mybox SERVICE`. Do this **before** signing in, and restart the box if it's running.
 2. Sign in inside the box, the way the agent asks you to.
 
 The real tokens stay on Windows. The agent gets placeholders, saves those, and works as usual; Elpis refreshes the tokens when they run out. Every other box you allow the service starts signed in.
@@ -49,7 +49,7 @@ A box starts with no keys and no sign-ins. You give it one service at a time, in
 
 - **`elpis-run run`** asks, the first time it opens a box whose kit can use a key you have stored, or can sign in. Your answer is remembered either way. With no console to ask at, the answer is no.
 - **`--secret SERVICE`** on `run` or `create`, or `secret grant`, at any time.
-- **The Keys tab** in the [desktop app](gui.md#keys) and the [dashboard](tui.md#keys). The desktop app also asks when you make a box.
+- **The Keys tab** in the [dashboard](tui.md#keys), which opens after you make a box that could use one.
 
 What a grant covers:
 
@@ -61,7 +61,7 @@ Removing a key with `secret rm` leaves the grants, so the same boxes use the nex
 
 Grants are kept in `credential-grants.json` in the box's folder. If that file can't be read the box gets no keys, and changes are refused until you fix or delete it.
 
-Boxes made before grants existed have none: `run` asks when you next open them, and in the desktop app and the dashboard the box's log names each key it may not use yet.
+Boxes made before grants existed have none: `run` asks when you next open them, and in the dashboard the box's log names each key it may not use yet.
 
 ## What happens
 
@@ -81,7 +81,7 @@ To make the box trust the interception, at each start Elpis installs its CA cert
 
 ## Requirements and limits
 
-- The box must have networking (`--net`; `run`, TUI and GUI always do).
+- The box must have networking (`--net`; `run` and the TUI always do).
 - Only HTTPS to the kit's listed domains is handled, with HTTP/1.1 offered to the box.
 - A program that pins certificates or ships its own trust store and ignores the system store and those variables will refuse the connection.
 - Sign-ins are kept only for kits that describe them (an `oauth` block), and for providers that answer with JSON at the address the kit names. With any other agent, the sign-in lives in the box.

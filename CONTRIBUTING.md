@@ -43,9 +43,15 @@ Changes that affect booting, networking, disks or the guest can't be covered by 
 
 ## Documentation and the wiki
 
-`docs/*.md` is the only source for the documentation. The app's Help window embeds it, and the [GitHub Wiki](https://github.com/NicholasSparks01/elpis/wiki) is generated from it by `scripts/make-wiki.py`, which `.github/workflows/wiki.yml` runs when a change to `docs/` reaches `main`. Make edits in `docs/`: changes made to those pages in the wiki are overwritten.
+`docs/*.md` is the only source for the documentation. The [GitHub Wiki](https://github.com/NicholasSparks01/elpis/wiki) is generated from it by `scripts/make-wiki.py`, which `.github/workflows/wiki.yml` runs when a change to `docs/` reaches `main`. Make edits in `docs/`: changes made to those pages in the wiki are overwritten.
 
-To see the wiki pages before they are published (this also checks every link and anchor):
+A new document also goes in `PAGES` in that script. CI checks that, and that every link and anchor resolves. To run the same check:
+
+```bash
+python scripts/make-wiki.py --check
+```
+
+To see the wiki pages before they are published:
 
 ```bash
 python scripts/make-wiki.py target/wiki

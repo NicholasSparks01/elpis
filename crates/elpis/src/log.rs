@@ -1,5 +1,5 @@
 //! Timestamped, colored, tagged log lines from the engine. Where they go is up to the caller:
-//! the CLI prints them ([`Log::console`]), the GUI forwards them to its window.
+//! the CLI prints them ([`Log::console`]), the TUI shows them in its Logs tab.
 
 use std::io::Write;
 use std::path::PathBuf;

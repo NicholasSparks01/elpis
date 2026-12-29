@@ -7,17 +7,17 @@ It is a drop-in for sbx's `containerd-shim-nerdbox-v1.exe` + `sailor.dll`:
 - the same `containerd.task.v3.Task` API on a named pipe
 - the same JSON log pipe
 
-So the engine, CLI, TUI and GUI drive it unchanged.
+So the engine, CLI and TUI drive it unchanged.
 
 ```bash
 elpis-run.exe --work C:\Users\me\elpis\mybox --net --shim krun
 ```
 
 ```powershell
-$env:ELPIS_SHIM = 'krun'   # every elpis program (CLI subcommands, TUI, GUI) then uses it
+$env:ELPIS_SHIM = 'krun'   # every elpis program (CLI subcommands, TUI) then uses it
 ```
 
-`elpis-shim.exe` must sit beside the program that uses it, as `elpis-run.exe` must for the TUI and GUI.
+`elpis-shim.exe` must sit beside the program that uses it, as `elpis-run.exe` must for the TUI.
 
 ## Building
 

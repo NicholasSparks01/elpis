@@ -4,7 +4,7 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 
 ```
 ┌──────────────── Windows host ──────────────────────────────────────────┐
-│ elpis-run / elpis-tui / elpis-gui                                      │
+│ elpis-run / elpis-tui                                                  │
 │   └ elpis (engine library)                                             │
 │       ├ workdir, kits, registry, boxfile   boxes, images, setup        │
 │       ├ session                            shim lifecycle, Task client │
@@ -27,9 +27,8 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 | Crate / folder | Role |
 |---|---|
 | `crates/elpis` | The engine library. Everything the front ends do goes through it. |
-| `crates/elpis-run` | The CLI, and the `attach` helper the TUI and GUI use for terminals |
+| `crates/elpis-run` | The CLI, and the `attach` helper the TUI uses for terminals |
 | `crates/elpis-tui` | Terminal dashboard (ratatui) |
-| `crates/elpis-gui` | Desktop GUI (Tauri 2, WebView2) |
 | `crates/elpis-shim` | The containerd shim v2 with libkrun embedded |
 | `guest/` | Dockerfile for the guest kernel and VM rootfs, plus Elpis's vminitd plugin and the tools-VM init |
 | `patches/libkrun/` | Patches applied to the pinned libkrun by `scripts/fetch-libkrun.sh` |
@@ -56,7 +55,7 @@ The engine runs a box through two traits in `backend.rs`: `RuntimeBackend` (star
 
 Two backends exist today, both containerd shims driven over ttrpc by `Session`: **libkrun** (`elpis-shim.exe`) and **docker-sandbox** (an installed Docker Sandboxes shim). The shim you choose (`--shim`, `ELPIS_SHIM`) picks the backend.
 
-The traits stop where a box stops being the same everywhere. Making and deleting a box's folder (`workdir`) is common to every backend and needs no VM, so it isn't in them, and `exec` is not a method of its own: a running box hands out `Execs`, which also serves terminals and the commands other processes run with `elpis-run attach`. The desktop app still holds a concrete `Session`; the CLI and the TUI use the trait.
+The traits stop where a box stops being the same everywhere. Making and deleting a box's folder (`workdir`) is common to every backend and needs no VM, so it isn't in them, and `exec` is not a method of its own: a running box hands out `Execs`, which also serves terminals and the commands other processes run with `elpis-run attach`.
 
 ## Box states
 
@@ -120,6 +119,6 @@ The shim speaks the same command line, Task API and log format as Docker Sandbox
 
 - **[containerd/nerdbox](https://github.com/containerd/nerdbox)** (Apache-2.0): the guest protocol, `vminitd`, the kernel config and patches. The shim's setup, GPT and stream code are ports of its Go shim. The `io.containerd.nerdbox.*` annotations and `nerdbox.services.*` APIs keep their upstream names.
 - **[libkrun](https://github.com/containers/libkrun)** (Apache-2.0): the VMM, pinned and patched ([VMM](vmm.md)).
-- **smoltcp, rustls, rcgen, ratatui, Tauri** and the rest of `Cargo.lock`.
+- **smoltcp, rustls, rcgen, ratatui** and the rest of `Cargo.lock`.
 
 See [NOTICE](../NOTICE).

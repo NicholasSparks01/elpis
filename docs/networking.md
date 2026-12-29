@@ -2,7 +2,7 @@
 
 ## How a box reaches the network
 
-A box has no network until it's started with `--net` (`run`, the TUI and the GUI always use it). Its NIC is then wired to Elpis's own user-space network stack on the host, not to a Windows virtual switch:
+A box has no network until it's started with `--net` (`run` and the TUI always use it). Its NIC is then wired to Elpis's own user-space network stack on the host, not to a Windows virtual switch:
 
 ```
 container 172.17.0.1 ─ bridge in the VM ─ eth0 ─ virtio-net
@@ -36,7 +36,7 @@ Nothing is open by default. Every box gets an explicit `network-policy.json` whe
 | From an image (`create --image`) | `deny` | none: it is offline |
 | From a kit (`run`, `create --kit`) | `deny` | the kit's own domains |
 | From a Capsule | `deny` | exactly what you granted |
-| A kit box made in the TUI or the GUI | `ask` | the kit's own domains; anything else waits for your answer |
+| A kit box made in the TUI | `ask` | the kit's own domains; anything else waits for your answer |
 | A copy (`--from`) or template | the source's | the source's rules |
 
 `--network deny|ask|allow` on `run` and `create` picks another start (not for Capsules, whose grants are their whole network): `ask` suits a shell you are watching, `allow` a trusted environment. `allow` opens the internet and your LAN; see [hardening](#recommended-hardening). Change it later with `policy default`.

@@ -10,7 +10,6 @@ This guide takes you from a fresh clone to an agent running in its own microVM.
 | Rust stable, MSVC toolchain | Builds every crate | `rustup show` lists `x86_64-pc-windows-msvc` |
 | Git and a POSIX shell (Git Bash) | Runs the `scripts/*.sh` | `bash --version` |
 | Docker Desktop with buildx | Builds the guest kernel and rootfs **once** | `docker buildx version` |
-| WebView2 runtime | The GUI only; ships with current Windows | – |
 | Windows Terminal (`wt.exe`) | Optional; terminals open in it when present | – |
 
 Virtualization must be enabled in firmware. WHP coexists with Hyper-V and WSL2.
@@ -29,7 +28,7 @@ cargo build --release
 
 `fetch-libkrun.sh` clones libkrun at a pinned commit into `third_party/libkrun` and applies the patches in `patches/libkrun/`. Run it again after pulling a change to the pin or the patches; it is safe to repeat.
 
-The binaries land in `target\release\`: `elpis-run.exe` (CLI), `elpis-tui.exe`, `elpis-gui.exe` and `elpis-shim.exe`. Keep them together: the TUI and GUI start `elpis-run.exe` for terminals, and every program looks for `elpis-shim.exe` and the guest beside itself.
+The binaries land in `target\release\`: `elpis-run.exe` (CLI), `elpis-tui.exe` and `elpis-shim.exe`. Keep them together: the TUI starts `elpis-run.exe` for terminals, and every program looks for `elpis-shim.exe` and the guest beside itself.
 
 ## 3. Build the guest
 

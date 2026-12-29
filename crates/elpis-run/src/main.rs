@@ -1,5 +1,5 @@
 //! elpis-run: run coding agents in microVM sandboxes on Windows, with no daemon and no containerd,
-//! or attach to one that's already running (for example, one started by elpis-gui).
+//! or attach to one that's already running (for example, one started by elpis-tui).
 //!
 //! `elpis-run run opencode` works like `sbx run opencode`: it fetches the agent's kit from Docker Hub
 //! (`docker.io/sbx/opencode-kit`), pulls its image, makes a box for the current folder, and opens the agent.
@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Join a VM that's already running (e.g. started by elpis-gui) over the shim's ttrpc pipe
+    /// Join a VM that's already running (e.g. started by elpis-tui) over the shim's ttrpc pipe
     Attach(AttachArgs),
     /// Show or change a work folder's network egress policy (applies live to a running VM)
     Policy(PolicyArgs),
@@ -469,7 +469,7 @@ struct RunArgs {
 
 #[derive(Args)]
 struct AttachArgs {
-    /// The shim's ttrpc pipe (shown by elpis-gui and in the "shim serving ttrpc on ..." log line)
+    /// The shim's ttrpc pipe (in the "shim serving ttrpc on ..." log line)
     #[arg(long)]
     address: String,
     /// Work folder of the running VM (its bundle\config.json supplies the user, env and working directory)
@@ -1501,7 +1501,7 @@ fn approvals(name: &str) -> Result<i32> {
 mod tests {
     use clap::CommandFactory;
 
-    /// The command-line reference (`docs/cli.md`, also shown in the GUI's Help window) has to mention every command,
+    /// The command-line reference (`docs/cli.md`) has to mention every command,
     /// so adding one without documenting it fails here.
     #[test]
     fn the_cli_reference_documents_every_command() {
