@@ -21,7 +21,7 @@ Keep `elpis-run.exe` in the same folder: the TUI uses it to open agent and shell
 
 | Key | What it does |
 |---|---|
-| `Tab` / `Shift+Tab`, `1`–`8` | Next or previous tab; or jump to tab 1 to 8 |
+| `Tab` / `Shift+Tab`, `1`–`9` | Next or previous tab; or jump to tab 1 to 9 |
 | `←` `h` / `→` `l` | Focus the box list / the tab's content |
 | `↑` `k` / `↓` `j`, `PgUp` / `PgDn` | Move the selection (by 10 with the page keys) |
 | `s` / `x` | Start / stop the selected box |
@@ -35,7 +35,7 @@ Keep `elpis-run.exe` in the same folder: the TUI uses it to open agent and shell
 | `r` | Rescan the work folders |
 | `q` or `Ctrl+C` | Quit (stops the boxes started here) |
 
-The tabs are numbered: **1** Network activity, **2** Network rules, **3** Files, **4** Ports, **5** Logs, **6** Agents, **7** Capsules, **8** Templates.
+The tabs are numbered: **1** Network activity, **2** Network rules, **3** Files, **4** Ports, **5** Keys, **6** Logs, **7** Agents, **8** Capsules, **9** Templates.
 
 ## Tabs
 
@@ -67,6 +67,14 @@ The Windows folders shared into the box, and whether each is read-write or read-
 | Key | What it does |
 |---|---|
 | `space` or `m` | Toggle read-only (applies the next time the box starts) |
+
+### Keys
+
+The services the box's kit can use an API key for, whether you have stored one (`elpis-run secret set SERVICE`), whether this box may use it, and the only hosts it is sent to. This tab opens after you make a box that could use a key you have stored. See [Credentials](credentials.md#which-boxes-may-use-a-key).
+
+| Key | What it does |
+|---|---|
+| `space` | Let the box use the selected key (applies the next time it starts), or take it away (applies at its next request) |
 
 ### Ports
 

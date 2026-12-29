@@ -95,7 +95,7 @@ elpis-tui.exe
   - **Logs:** the engine, network and shim log, including the kit's setup steps.
   - **Agents** (all boxes): the kits on Docker Hub (`docker.io/sbx`), agents first, with what's pulled. Enter makes a box (name + workspace folder), `p` pulls only, `R` refreshes the list.
   - **Templates** (all boxes): saved templates. Enter makes a box from one, `d` deletes it. `T` saves the selected (stopped) box as a template.
-- **Keys:** `s`/`x` start and stop, `Enter` toggles, `o` the box's agent and `t` a shell (both open in Windows Terminal), `a` copy the box, `X` delete it, `Tab`/`1`–`7` tabs, arrows or `hjkl`, `r` rescan, `q` quit (stops running boxes). The mouse works on cards, tabs and rows.
+- **Keys:** `s`/`x` start and stop, `Enter` toggles, `o` the box's agent and `t` a shell (both open in Windows Terminal), `a` copy the box, `X` delete it, `Tab`/`1`–`9` tabs, arrows or `hjkl`, `r` rescan, `q` quit (stops running boxes). The mouse works on cards, tabs and rows.
 
 VMs run inside the TUI process, so quitting it stops them.
 
@@ -119,7 +119,7 @@ elpis-run.exe secret set anthropic
 ```
 
 ```bash
-elpis-run.exe secret ls
+elpis-run.exe secret grant mybox anthropic
 ```
 
 Like `sbx secret set`, this stores an API key for a kit **service** (`anthropic`, `openai`, `github`, `google`, `groq`, `openrouter`, `xai`, …) in Windows Credential Manager. The key never enters a box:
@@ -128,8 +128,9 @@ Like `sbx secret set`, this stores an API key for a kit **service** (`anthropic`
 
 To make that work:
 - **CA:** elpis makes a CA once (`%USERPROFILE%\elpis\proxy`). At each start it installs that CA in the box's trust store and sets `NODE_EXTRA_CA_CERTS`.
-- **Scope:** only the kit's listed domains are intercepted, and only for services with a stored secret. Everything else passes through untouched.
+- **Scope:** only the kit's listed domains are intercepted, and only for services with a stored secret that this box was granted. Everything else passes through untouched.
 - **Network:** this needs `--net` (the TUI and `run` always use it).
+- **Grants:** a box starts with no keys. `run` asks before a box first uses one you have stored; `secret grant`, `secret revoke` and `secret ls BOX` (or the Keys tab) change and show it. See [Credentials](docs/credentials.md#which-boxes-may-use-a-key).
 
 A secret applies to boxes started after it's set. `secret rm SERVICE` removes it. Subscription sign-in (OAuth tokens swapped by the proxy) isn't done yet.
 

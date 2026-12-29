@@ -21,7 +21,7 @@ folder's path short: a box's sockets live in it, and Windows limits a socket pat
 |---|---|
 | `tests/network/` | Policy files that must never mean open network; DNS answers that must not widen a rule (shared addresses, CNAMEs, forged records, rebinding); the Windows host's loopback being opt-in. VM: a box can't reach a host loopback service until a rule names it. |
 | `tests/filesystem/` | VM: a folder that wasn't shared can't be found from inside; a read-only share can't be written; what was just renamed isn't confused with whatever took its name; a file that loses one of its hard links is still reached by the others. Spec: flipping one share leaves the others alone. |
-| `tests/credentials/` | A key reaches only its kit's domains (suffix, subdomain and spelling tricks); nothing the guest receives contains a key or the CA's private key. |
+| `tests/credentials/` | A key reaches only its kit's domains (suffix, subdomain and spelling tricks); nothing the guest receives contains a key or the CA's private key; a box gets only the keys it was granted, on the hosts granted, until they're revoked; registry logins and signing keys never. |
 | `tests/capsules/` | Hostile payload archives (traversal, links, devices, setuid, bombs); signatures that can't claim a trusted key's identity, replay, or satisfy a namespace they aren't trusted for; tampering; a damaged trust file. |
 | `tests/virtualization/` | Two VMs can't share a writable layer; a box whose owner died is `recovery`, not `running`, and recovers without touching its disks. VM: a VM killed mid-write comes back clean. |
 | `tests/resource_exhaustion/` | The DNS table, the event stream and the event file stay bounded. VM: a guest or remote that never reads can't grow the host's memory; a guest can't open thousands of connections. |
@@ -40,6 +40,7 @@ and removes it, `elpis_run()` finds the built program).
 | Acting on a file that was renamed, or lost a hard link, never reaches the file that took its old name | VM `filesystem::shares` |
 | A read-only mount can't be modified | VM `filesystem::shares`, spec test in the same file |
 | An agent can't use a credential for an unauthorized service | `credentials::scope`, and the proxy's SNI and `Host` checks in `credproxy::tests` |
+| A box can't use a stored key it wasn't granted, or have it sent to a host its kit added later | `credentials::scope`; `credgrants::tests` in the engine |
 | A Capsule can't escape its extraction directory | `capsules::archives`, and `capsulestore` / `capsuleremote` unit tests |
 | An untrusted signature can't satisfy a trusted namespace | `capsules::signatures` |
 | A VM killed during disk writes recovers without corruption | VM `virtualization::lifecycle` |

@@ -204,6 +204,11 @@ impl Session {
         } else {
             None
         };
+        if config.network {
+            for line in crate::credgrants::withheld(&config.work) {
+                log.line("proxy", Color::Yellow, &line);
+            }
+        }
         crate::credproxy::apply_env(&spec, &config.work, proxy.as_deref())?;
         if let Some(p) = &proxy {
             p.set_events(events.clone());

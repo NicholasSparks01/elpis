@@ -3,7 +3,8 @@
 //!
 //! What to inject comes from the box's kit: each credential's `apiKey.inject` rules say "on requests to
 //! DOMAIN, set HEADER to FORMAT with %s = the key". A TCP flow to port 443 of such a domain (named by the box's
-//! own DNS lookups) gets an intercepting worker instead of a plain relay:
+//! own DNS lookups), for a service this box was granted ([`crate::credgrants`]), gets an intercepting worker
+//! instead of a plain relay:
 //!
 //! ```text
 //! box ──TLS (cert for the host, signed by elpis's CA)──► proxy ──TLS (verified, public roots)──► the API
@@ -14,6 +15,7 @@
 //! HTTP/1.1 is offered to the box, so every request head can be read and rewritten; responses pass through
 //! as they are.
 
+use crate::credgrants::Grants;
 use crate::kits::Kit;
 use crate::log::{Color, Log};
 use anyhow::{Context, Result, bail};
@@ -50,6 +52,8 @@ pub struct CredProxy {
     rules: Vec<Rule>,
     /// `NAME=proxy-managed` for the kit's proxy-managed key variables that have a secret
     env: Vec<String>,
+    /// What this box was granted, re-read as it changes: a rule only counts while its grant stands
+    grants: Arc<Grants>,
     ca: Ca,
     client: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
@@ -70,27 +74,28 @@ impl CredProxy {
         let _ = self.events.set(events);
     }
 
-    /// The proxy for a box made from a kit, if any of the kit's credentials has a secret stored.
+    /// The proxy for a box made from a kit, if the box was granted any of the kit's credentials that has a secret stored.
     pub fn for_box(work: &Path) -> Result<Option<Arc<CredProxy>>> {
-        let Some(kit) = crate::boxfile::BoxFile::load(work).and_then(|b| b.kit).and_then(|k: String| crate::kits::cached(k.as_str())) else {
-            return Ok(None);
-        };
-        Self::for_kit(&kit, crate::secrets::get)
+        let Some(kit) = crate::credgrants::kit_of(work) else { return Ok(None) };
+        let grants = Grants::load(work);
+        if let Some(fault) = grants.fault() {
+            bail!("{} can't be used ({fault}); fix or delete it, then grant the box its keys again", Grants::path_for(work).display());
+        }
+        Self::for_kit(&kit, grants, crate::secrets::get)
     }
 
-    /// The rules of `kit` for which `secret` has a value.
-    pub fn for_kit(kit: &Kit, secret: impl Fn(&str) -> Option<String>) -> Result<Option<Arc<CredProxy>>> {
+    /// The rules of `kit` that `grants` covers and for which `secret` has a value.
+    pub fn for_kit(kit: &Kit, grants: Arc<Grants>, secret: impl Fn(&str) -> Option<String>) -> Result<Option<Arc<CredProxy>>> {
         let (mut rules, mut env) = (Vec::new(), Vec::new());
         for c in &kit.credentials {
             let Some(key) = &c.api_key else { continue };
-            if key.inject.is_empty() {
+            // Checked before the secret is even read
+            let inject: Vec<_> = key.inject.iter().filter(|i| !i.domain.is_empty() && !i.header.is_empty() && grants.allows(&c.service, &i.domain)).collect();
+            if inject.is_empty() {
                 continue;
             }
             let Some(value) = secret(&c.service) else { continue };
-            for i in &key.inject {
-                if i.domain.is_empty() || i.header.is_empty() {
-                    continue;
-                }
+            for i in inject {
                 let format = if i.format.is_empty() { "%s" } else { &i.format };
                 rules.push(Rule {
                     domain: i.domain.to_ascii_lowercase(),
@@ -119,13 +124,13 @@ impl CredProxy {
         let mut server = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_cert_resolver(resolver);
         // HTTP/1.1 only, so every request head is ours to read
         server.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Some(Arc::new(CredProxy { rules, env, ca, client: Arc::new(client), server: Arc::new(server), events: std::sync::OnceLock::new() })))
+        Ok(Some(Arc::new(CredProxy { rules, env, grants, ca, client: Arc::new(client), server: Arc::new(server), events: std::sync::OnceLock::new() })))
     }
 
-    /// The rule for a host the box connects to (exact name match, case-insensitive).
+    /// The rule for a host the box connects to (exact name match, case-insensitive), if its grant still stands.
     pub fn rule_for(&self, host: &str) -> Option<&Rule> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.rules.iter().find(|r| r.domain == host)
+        self.rules.iter().find(|r| r.domain == host && self.grants.allows(&r.service, &r.domain))
     }
 
     pub fn services(&self) -> Vec<String> {
@@ -171,7 +176,8 @@ impl CredProxy {
         let name = ServerName::try_from(host.to_owned()).context("bad host name")?;
         let mut client = ClientConnection::new(self.client.clone(), name)?;
         let mut server = ServerConnection::new(self.server.clone())?;
-        let mut requests = RequestRewriter::new(&rule);
+        let (grants, r) = (self.grants.clone(), rule.clone());
+        let mut requests = RequestRewriter::new(&rule, move || grants.allows(&r.service, &r.domain));
         let mut buf = vec![0u8; 32 * 1024];
         let (mut guest_eof, mut upstream_eof, mut reaped) = (false, false, false);
         let mut injected_logged = false;
@@ -441,9 +447,11 @@ struct RequestRewriter {
     domain: String,
     header: String,
     value: String,
+    /// Asked at each request, so a grant taken away stops the next one even on an open connection
+    allowed: Box<dyn Fn() -> bool + Send>,
     state: State,
     injected: u64,
-    /// Requests whose Host header named another site: passed on without the credential
+    /// Requests whose Host header named another site, or made after the grant was taken away: passed on without the credential
     withheld: u64,
 }
 
@@ -460,8 +468,8 @@ fn same_host(value: &str, domain: &str) -> bool {
 const MAX_HEAD: usize = 256 * 1024;
 
 impl RequestRewriter {
-    fn new(rule: &Rule) -> Self {
-        Self { domain: rule.domain.clone(), header: rule.header.clone(), value: rule.value.clone(), state: State::Head(Vec::new()), injected: 0, withheld: 0 }
+    fn new(rule: &Rule, allowed: impl Fn() -> bool + Send + 'static) -> Self {
+        Self { domain: rule.domain.clone(), header: rule.header.clone(), value: rule.value.clone(), allowed: Box::new(allowed), state: State::Head(Vec::new()), injected: 0, withheld: 0 }
     }
 
     fn idle(&self) -> bool {
@@ -566,7 +574,7 @@ impl RequestRewriter {
             out.push_str(line);
             out.push_str("\r\n");
         }
-        if fronted {
+        if fronted || !(self.allowed)() {
             // The key belongs to `domain` only; a request that names another host on a shared front end gets none
             out.push_str("\r\n");
             self.withheld += 1;
@@ -642,7 +650,7 @@ fn base64_encode(data: &[u8]) -> String {
 
 /// Sets the box's proxy environment in its spec (`proxy`), or removes it (`None`), leaving the rest alone.
 pub fn apply_env(config_path: &Path, work: &Path, proxy: Option<&CredProxy>) -> Result<()> {
-    let kit = crate::boxfile::BoxFile::load(work).and_then(|b| b.kit).and_then(|k: String| crate::kits::cached(k.as_str()));
+    let kit = crate::credgrants::kit_of(work);
     let keys = managed_env_keys(kit.as_ref());
     let mut spec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config_path)?)?;
     let Some(env) = spec["process"]["env"].as_array_mut() else { return Ok(()) };
@@ -672,7 +680,7 @@ mod tests {
 
     #[test]
     fn rewrites_heads_across_bodies_and_pipelining() {
-        let mut r = RequestRewriter::new(&rule());
+        let mut r = RequestRewriter::new(&rule(), || true);
         let input = b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: proxy-managed\r\nContent-Length: 5\r\n\r\nhelloGET /two HTTP/1.1\r\nHost: API.example.com:443\r\n\r\n";
         // feed in awkward pieces
         let mut out = Vec::new();
@@ -688,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_request_for_another_host_gets_no_key() {
-        let mut r = RequestRewriter::new(&rule());
+        let mut r = RequestRewriter::new(&rule(), || true);
         let input = b"GET / HTTP/1.1\r\nHost: tenant.other.test\r\nX-Api-Key: guess\r\n\r\nGET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
         let text = String::from_utf8(r.feed(input)).unwrap();
         assert_eq!(text.matches("x-api-key: REAL").count(), 1, "{text}");
@@ -697,6 +705,19 @@ mod tests {
         assert_eq!((r.injected, r.withheld), (1, 1));
         assert!(same_host("API.Example.com.", "api.example.com") && same_host("api.example.com:8443", "api.example.com"));
         assert!(!same_host("api.example.com.evil.test", "api.example.com") && !same_host("xapi.example.com", "api.example.com"));
+    }
+
+    #[test]
+    fn a_grant_taken_away_stops_the_next_request_on_an_open_connection() {
+        let granted = Arc::new(AtomicBool::new(true));
+        let g = granted.clone();
+        let mut r = RequestRewriter::new(&rule(), move || g.load(Ordering::SeqCst));
+        let request = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: proxy-managed\r\n\r\n";
+        assert!(String::from_utf8(r.feed(request)).unwrap().contains("x-api-key: REAL"));
+        granted.store(false, Ordering::SeqCst);
+        let text = String::from_utf8(r.feed(request)).unwrap();
+        assert!(text.starts_with("GET / HTTP/1.1") && !text.contains("REAL"), "{text}");
+        assert_eq!((r.injected, r.withheld), (1, 1));
     }
 
     /// The box's side of a flow, as the network stack would drive it: what it reads leaves the queue.
@@ -755,7 +776,9 @@ mod tests {
             while tls.write_all(&[b'x'; 16 * 1024]).is_ok() {}
         });
 
-        let proxy = Arc::new(CredProxy { rules: vec![rule()], env: Vec::new(), ca, client: client.clone(), server, events: Default::default() });
+        let grants = Grants::load(&dir);
+        grants.grant("example", &["api.example.com".into()]).unwrap();
+        let proxy = Arc::new(CredProxy { rules: vec![rule()], env: Vec::new(), grants, ca, client: client.clone(), server, events: Default::default() });
         let (to_proxy, from_guest) = std::sync::mpsc::sync_channel(16);
         let (to_guest, from_proxy) = std::sync::mpsc::channel();
         let (done, queued) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
@@ -797,7 +820,7 @@ mod tests {
 
     #[test]
     fn chunked_bodies() {
-        let mut r = RequestRewriter::new(&rule());
+        let mut r = RequestRewriter::new(&rule(), || true);
         let input = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n";
         let text = String::from_utf8(r.feed(input)).unwrap();
         assert_eq!(text.matches("x-api-key: REAL").count(), 2, "{text}");

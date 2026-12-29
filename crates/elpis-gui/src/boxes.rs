@@ -408,6 +408,56 @@ pub fn fs_toggle(id: String, target: String) -> Res<String> {
     Ok(format!("{target} is now {} — applies on next start", if rule.read_only { "read-write" } else { "read-only" }))
 }
 
+// ---------------------------------------------------------------- keys
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyDto {
+    pub service: String,
+    /// Where the key is sent, or would be
+    pub hosts: Vec<String>,
+    pub stored: bool,
+    /// "granted", "partly", "declined" or "undecided"
+    pub standing: &'static str,
+    /// Hosts the kit wants the key sent to that the grant doesn't cover
+    pub not_on: Vec<String>,
+}
+
+fn key_dto(o: elpis::credgrants::Offer) -> KeyDto {
+    use elpis::credgrants::Standing;
+    let hosts = o.sent_to();
+    let (standing, not_on) = match o.standing {
+        Standing::Granted => ("granted", Vec::new()),
+        Standing::Partly(new) => ("partly", new),
+        Standing::Declined => ("declined", Vec::new()),
+        Standing::Undecided => ("undecided", Vec::new()),
+    };
+    KeyDto { service: o.service, hosts, stored: o.stored, standing, not_on }
+}
+
+/// The stored keys this box's kit can use, and whether the box may.
+#[tauri::command]
+pub fn keys_list(id: String) -> Res<Vec<KeyDto>> {
+    let work = work_of(&id)?;
+    let grants = elpis::credgrants::Grants::load(&work);
+    if let Some(fault) = grants.fault() {
+        return Err(format!("{} can't be used ({fault}). The box gets no keys until it is fixed or deleted.", elpis::credgrants::Grants::path_for(&work).display()));
+    }
+    Ok(elpis::credgrants::offers(&work).into_iter().map(key_dto).collect())
+}
+
+/// Let a box use a stored key, or stop it.
+#[tauri::command]
+pub fn key_set(id: String, service: String, allow: bool) -> Res<String> {
+    let work = work_of(&id)?;
+    if allow {
+        let hosts = elpis::credgrants::grant(&work, &service).map_err(err)?;
+        return Ok(format!("{id} may use your {service} key on {} — applies on next start", hosts.join(", ")));
+    }
+    elpis::credgrants::Grants::load(&work).revoke(&service).map_err(err)?;
+    Ok(format!("{id} may not use your {service} key"))
+}
+
 // ---------------------------------------------------------------- auto-stop
 
 /// Switch a box between auto-stop (the default grace period) and keeping it running. Returns the new setting.
@@ -741,6 +791,16 @@ mod tests {
         assert_eq!(dto.rules.iter().map(|r| (r.action.as_str(), r.pattern.as_str())).collect::<Vec<_>>(), vec![("allow", "example.com"), ("deny", "*.evil.test")]);
         assert!(policy.add("example.org", Action::Ask).is_err(), "ask is only a default");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_says_where_it_may_not_go() {
+        use elpis::credgrants::{Offer, Standing};
+        let offer = |standing| Offer { service: "anthropic".into(), domains: vec!["api.anthropic.com".into(), "new.test".into()], stored: true, standing };
+        let partly = key_dto(offer(Standing::Partly(vec!["new.test".into()])));
+        assert_eq!((partly.standing, partly.not_on.as_slice()), ("partly", ["new.test".to_owned()].as_slice()));
+        assert_eq!(partly.hosts, ["api.anthropic.com"]);
+        assert_eq!(key_dto(offer(Standing::Undecided)).standing, "undecided");
     }
 
     #[test]

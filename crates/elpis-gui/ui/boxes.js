@@ -166,6 +166,7 @@ const PANES = {
   rules: { build: buildRules, fill: fillRules },
   ports: { build: buildPorts, fill: fillPorts },
   files: { build: buildFiles, fill: fillFiles },
+  keys: { build: buildKeys, fill: fillKeys },
 };
 
 /** Build the pane's skeleton when the box or tab changed, then re-fill its list (cheap when nothing changed). */
@@ -322,6 +323,46 @@ async function fillFiles(id, list) {
     h('td', { class: 'act' }, h('button', { class: 'small', text: r.readOnly ? 'Make writable' : 'Make read-only', onclick: () => act(invoke('fs_toggle', { id, target: r.target }), refreshPane) })))))], JSON.stringify(rules));
 }
 
+// ---- Keys
+
+function buildKeys() {
+  return [h('div', { class: 'formline' },
+    h('span', { class: 'note', text: 'API keys stored on Windows that this box may use. The box never sees a key, but anything in it can make requests with it to the hosts listed.' }),
+    helpBtn(() => helpTopic('credentials#which-boxes-may-use-a-key'), 'Help with keys'))];
+}
+
+async function fillKeys(id, list) {
+  const keys = await invoke('keys_list', { id });
+  if (id !== current) return;
+  if (!keys.length) { setList(list, [emptyState('No use for keys', h('div', { text: 'Only boxes made from a kit that lists some can use stored keys.' }))], '[]'); return; }
+  const may = (k) => k.standing === 'granted' ? h('b', { class: 'allow', text: 'may use it' })
+    : k.standing === 'partly' ? h('span', { class: 'ask', text: 'not yet on ' + k.notOn.join(', ') })
+    : h('span', { class: 'dimtext', text: 'may not' });
+  const set = (k, allow) => act(invoke('key_set', { id, service: k.service, allow }), refreshPane);
+  setList(list, [table([th('Service'), th('Key'), th('This box'), th('Sent only to'), th('')], keys.map((k) => h('tr', null,
+    h('td', null, h('b', { text: k.service })),
+    h('td', { class: k.stored ? '' : 'dimtext', text: k.stored ? 'stored' : 'none stored', title: k.stored ? '' : 'Store one with: elpis-run secret set ' + k.service }),
+    h('td', null, may(k)),
+    h('td', { class: 'dimtext', text: k.hosts.join(', ') }),
+    h('td', { class: 'act' },
+      k.standing !== 'granted' && h('button', { class: 'small', text: k.standing === 'partly' ? 'Allow there too' : 'Let it use this key', onclick: () => set(k, true) }),
+      (k.standing === 'granted' || k.standing === 'partly') && h('button', { class: 'small danger', text: 'Take away', onclick: () => set(k, false) })))))], JSON.stringify(keys));
+}
+
+/** After making a box: ask about each stored key its kit has a use for. Closing the question decides nothing (which is no). */
+async function askAboutKeys(id) {
+  let keys;
+  try { keys = await invoke('keys_list', { id }); } catch { return; }
+  for (const k of keys.filter((k) => k.stored && k.standing === 'undecided')) {
+    await new Promise((resolve) => dialog(`Use your ${k.service} key?`, h('div', null,
+      h('div', null, h('b', { text: id }), ' can use your stored ', h('b', { text: k.service }), ' key.'),
+      h('div', { class: 'note', style: 'margin-top:6px', text: `The box never sees it, but anything in the box can make requests with it to ${k.hosts.join(', ')}. You can change this on the box's Keys tab.` })), [
+      { label: 'Don\'t allow', onClick: async () => { await invoke('key_set', { id, service: k.service, allow: false }); } },
+      { label: 'Let it use the key', primary: true, onClick: async () => { toast(await invoke('key_set', { id, service: k.service, allow: true }), 'ok'); } },
+    ], { onClose: resolve }));
+  }
+}
+
 // ---------------------------------------------------------------- approvals: a box waiting on a host no rule covers
 
 let approving = false;
@@ -386,6 +427,7 @@ async function newBoxDialog(kind, name) {
       toast(`created ${made}: press Start, then Agent…`, 'ok');
       await refreshBoxes(made);
       showView('box');
+      if (kind !== 'copy') setTimeout(() => askAboutKeys(made)); // once this dialog has closed
     } }], { onClose: () => stop() });
   return api;
 }

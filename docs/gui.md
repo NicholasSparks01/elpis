@@ -19,7 +19,7 @@ It needs Windows Hypervisor Platform and the WebView2 runtime (part of current W
 
 ## Boxes
 
-Select a box on the left and use the **Box** tab. Under the buttons, a line shows the box's state, size and what it was made from, and sub-tabs show everything about it: **Logs**, **Network activity**, **Network rules**, **Ports** and **Files**.
+Select a box on the left and use the **Box** tab. Under the buttons, a line shows the box's state, size and what it was made from, and sub-tabs show everything about it: **Logs**, **Network activity**, **Network rules**, **Ports**, **Files** and **Keys**.
 
 | Control | What it does |
 |---|---|
@@ -58,6 +58,10 @@ An unanswered request is dropped after two minutes.
 ### Ports and files
 
 **Ports** publishes a port from the box to Windows: `HOST:BOX` (`8080:80`), just `BOX` (`3000`), or `IP:HOST:BOX` (`0.0.0.0:8080:80` for your whole network). It applies at once when the box is running, is saved with the box, and shows *live*, *on start* or *not published (port in use?)*. **Files** lists the Windows folders shared into the box; **Make read-only** and **Make writable** apply the next time the box starts.
+
+### Keys
+
+**Keys** lists the services the box's kit can use an API key for, whether you have stored one (`elpis-run secret set SERVICE`), whether this box may use it, and the only hosts it is sent to. **Let it use this key** applies the next time the box starts; **Take away** applies at the box's next request, even while it runs. After you make a box from an agent or a template, a dialog asks about each stored key it could use; closing it leaves the box without the key. See [Credentials](credentials.md#which-boxes-may-use-a-key).
 
 ### Making and removing boxes
 

@@ -79,6 +79,7 @@ const DIALOG_HELP = [
   { title: 'New box', help: 'gui#making-and-removing-boxes' },
   { title: 'Save as template', help: 'gui#templates' },
   { title: 'Delete box', help: 'gui#making-and-removing-boxes' },
+  { title: 'Use your', help: 'credentials#which-boxes-may-use-a-key' },
   { title: 'Allow this connection', help: 'gui#network-rules-and-approvals' },
 ];
 

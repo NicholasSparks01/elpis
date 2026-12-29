@@ -192,11 +192,14 @@ pub struct NewBox {
     /// How much network the box starts with: None is `Locked` (deny, plus a kit's domains). A Capsule's grants
     /// are its whole network whatever this says.
     pub network: Option<NetProfile>,
+    /// Services whose stored keys the box may use (kit boxes). A copy or a box from a template starts with none,
+    /// whatever its source had.
+    pub credentials: Vec<String>,
 }
 
 impl NewBox {
     pub fn new(name: impl Into<String>, source: Source) -> NewBox {
-        NewBox { name: name.into(), source, workspace: None, cpus: None, memory_mb: None, docker: None, docker_size: None, ports: Vec::new(), network: None }
+        NewBox { name: name.into(), source, workspace: None, cpus: None, memory_mb: None, docker: None, docker_size: None, ports: Vec::new(), network: None, credentials: Vec::new() }
     }
 }
 
@@ -236,6 +239,9 @@ pub fn create_box(new: NewBox) -> Result<PathBuf> {
             Source::Capsule(c) => fill_from_image(&work, &new, &c.image, None, Some(c)),
             Source::Template(name) => fill_from_template(&work, &new, name).and_then(|()| inherit_policy(&work, new.network)),
         }?;
+        for service in &new.credentials {
+            crate::credgrants::grant(&work, service)?;
+        }
         make_ext4(&work.join("rwlayer.img"), LAYER_SIZE, "rwlayer")?;
         finish_disks(&work, &new)
     })();
@@ -853,6 +859,18 @@ mod tests {
         // writable layer, then top-first: the image's layers, the payload last, then the overlay
         assert_eq!(&sources[1..4], ["C:/layers/top.erofs", "C:/layers/base.erofs", "C:/layers/payload.erofs"]);
         assert!(mounts[4]["options"].as_array().unwrap().iter().any(|o| o == "lowerdir={{ overlay 1 3 }}"));
+    }
+
+    #[test]
+    fn a_copy_keeps_the_policy_but_not_the_keys() {
+        let (from, to) = (temp_box("keys-from"), temp_box("keys-to"));
+        let c = launch("", Grants::default());
+        fill_from_image(&from, &new_box(&from, None), &c.image, None, None).unwrap();
+        crate::credgrants::Grants::load(&from).grant("example", &["api.example.com".into()]).unwrap();
+        fill_from_copy(&to, &NewBox::new("copy", Source::Copy(from.clone())), &from).unwrap();
+        assert!(Policy::path_for(&to).exists());
+        assert!(!crate::credgrants::Grants::load(&to).allows("example", "api.example.com"));
+        assert!(!crate::credgrants::Grants::path_for(&to).exists());
     }
 
     #[test]

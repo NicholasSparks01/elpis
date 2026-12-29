@@ -54,6 +54,7 @@ Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at t
 | `rwlayer.img` | The writable layer: sparse ext4 with a journal |
 | `box.json` | Where the box came from (kit, image, template), the agent command, workspace, Docker, ports, auto-stop, kit setup steps |
 | `network-policy.json` | Egress policy (created on first use) |
+| `credential-grants.json` | Which stored keys the box may use, and on which hosts ([Credentials](credentials.md#which-boxes-may-use-a-key)). No file means none; one that can't be read means none until it's fixed or deleted |
 | `capsule.lock` | Boxes made by `capsule run`: the Capsule and digest, what it requested, and what was granted |
 | `docker.img` | Docker's disk at `/var/lib/docker`, for boxes with Docker |
 | `vol-N.img` | Sized volumes a kit asks for |
