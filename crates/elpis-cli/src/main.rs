@@ -851,7 +851,9 @@ async fn exec(args: ExecArgs) -> Result<i32> {
                 return;
             }
             match line.color.name() {
+                "white" if line.more => print!("{}", line.text),
                 "white" => println!("{}", line.text),
+                "darkyellow" if line.more => eprint!("{}", line.text),
                 "darkyellow" => eprintln!("{}", line.text),
                 "red" => eprintln!("elpis: {}", line.text),
                 _ => {}

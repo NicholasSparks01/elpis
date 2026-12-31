@@ -60,6 +60,8 @@ pub struct Line<'a> {
     pub tag: &'a str,
     pub color: Color,
     pub text: &'a str,
+    /// The text goes on in the tag's next line: a box wrote more than fits in one (see [`crate::stdio::Lines`])
+    pub more: bool,
 }
 
 type Sink = dyn Fn(&Line) + Send + Sync;
@@ -74,7 +76,12 @@ impl Log {
     }
 
     pub fn line(&self, tag: &str, color: Color, text: &str) {
-        (self.0)(&Line { time: crate::sys::local_time(), tag, color, text });
+        self.part(tag, color, text, false);
+    }
+
+    /// A line, or with `more` the first part of one.
+    pub fn part(&self, tag: &str, color: Color, text: &str, more: bool) {
+        (self.0)(&Line { time: crate::sys::local_time(), tag, color, text, more });
     }
 
     /// Prints with ANSI colors. While a TTY session owns the console, lines go to its log file instead.
