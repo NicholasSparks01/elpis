@@ -49,6 +49,7 @@ and removes it, `elpis()` finds the built program).
 | A VM killed during disk writes recovers without corruption | VM `virtualization::lifecycle` |
 | Two VMs can't share a writable layer | `virtualization::lifecycle` (lifecycle claim, with a locked layer standing in for a VM), and VM test with real VMs; an interrupted box whose VM is still up, in `lifecycle::tests` |
 | A box can't obtain a sign-in's tokens, use one it wasn't granted, or replace it with another account's | `credentials::sign_in`; `oauth::tests` and `credproxy::tests` in the engine, with a stand-in provider |
+| A box can't exhaust host memory by printing without ever ending a line | `resource_exhaustion::output`, and a VM test there |
 | A guest can't exhaust host memory through network buffers | VM `resource_exhaustion::network`; downloads through the credential proxy in `credproxy::tests`; the bounded structures in `resource_exhaustion::bounds` |
 
 Where a guest's request can't be forged from inside a box (it takes a hostile guest kernel), the test is in the libkrun

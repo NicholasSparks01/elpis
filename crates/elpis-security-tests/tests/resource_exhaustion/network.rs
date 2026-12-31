@@ -16,13 +16,19 @@ fn memory_mb(pid: u32) -> Option<u64> {
 /// for `seconds`, and returns how much that process's memory grew.
 fn growth_during(b: &TestBox, port: u16, script: &str, seconds: u64) -> u64 {
     assert!(vm::run(&["policy", "--work", &b.work().to_string_lossy(), "allow", &format!("host.docker.internal:{port}")]).status.success());
+    growth_of(b, script, seconds)
+}
+
+/// The same without the network. The process is stopped once it has grown far enough to fail any test, before the machine
+/// runs out of memory.
+pub fn growth_of(b: &TestBox, script: &str, seconds: u64) -> u64 {
     let mut owner = vm::command().args(["exec", &b.name, "--", "sh", "-c", script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    std::thread::sleep(Duration::from_secs(20)); // boot and connect
+    std::thread::sleep(Duration::from_millis(200)); // it starts small; the boot adds a few MB
     let before = memory_mb(owner.id()).expect("measuring the owner process");
     let mut peak = before;
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(seconds) {
-        std::thread::sleep(Duration::from_secs(2));
+    while start.elapsed() < Duration::from_secs(20 + seconds) && peak < before + 2 * LIMIT_MB {
+        std::thread::sleep(Duration::from_millis(100));
         peak = peak.max(memory_mb(owner.id()).unwrap_or(peak));
     }
     let _ = owner.kill();
@@ -72,8 +78,8 @@ fn a_remote_sending_to_a_guest_that_never_reads_cannot_grow_host_memory() {
             let _ = conn.read(&mut sink);
         }
     });
-    // Connect and then sleep: the guest never reads
-    let grew = growth_during(&b, port, &format!("nc host.docker.internal {port} < /dev/null & sleep 3600"), 30);
+    // Connect, and pass what comes to a program that never reads, so soon the guest doesn't either
+    let grew = growth_during(&b, port, &format!("nc host.docker.internal {port} < /dev/null | sleep 3600"), 30);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(grew < LIMIT_MB, "the host process grew by {grew} MB while a remote flooded a guest that wasn't reading");
     let _ = flood.join();
