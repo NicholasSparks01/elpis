@@ -703,7 +703,8 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
                 if buf.is_empty() {
                     return (0, ());
                 }
-                match flow.link.to_real.try_send(buf.to_vec()) {
+                let Some(to_real) = &flow.link.to_real else { return (buf.len(), ()) };
+                match to_real.try_send(buf.to_vec()) {
                     Ok(()) => {
                         up = buf.len() as u64;
                         (buf.len(), ())
@@ -716,6 +717,11 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
                 stats.on_bytes(&flow.host, up, 0);
                 flow.last_active = Instant::now();
             }
+        }
+
+        // The guest has finished sending, and all of it is on its way: the real side may be waiting to hear that
+        if matches!(socket.state(), tcp::State::CloseWait | tcp::State::Closing | tcp::State::LastAck | tcp::State::TimeWait) && !socket.can_recv() {
+            flow.link.to_real = None;
         }
 
         // real -> guest (flush any leftover first, then pull more)
@@ -765,7 +771,8 @@ const LINGER: Duration = Duration::from_secs(10);
 
 /// The box's end of a connection, for the worker that owns the real one.
 pub struct Guest {
-    /// What the box sends. Disconnected when there will be no more
+    /// What the box sends. Disconnected when there will be no more, though the box may still be waiting for an answer:
+    /// see [`Guest::gone`]
     pub from: Receiver<Vec<u8>>,
     pub to: Sender<Vec<u8>>,
     /// Bytes sent `to` the box that the stack hasn't taken yet: count them before sending, and hold back over [`DOWNLOAD_QUEUE`]
@@ -784,7 +791,8 @@ impl Guest {
 
 /// The stack's side of a [`Guest`].
 pub(crate) struct Link {
-    pub to_real: SyncSender<Vec<u8>>,
+    /// None once the box has finished sending
+    pub to_real: Option<SyncSender<Vec<u8>>>,
     pub from_real: Receiver<Vec<u8>>,
     pub queued: Arc<AtomicUsize>,
     pub done: Arc<AtomicBool>,
@@ -796,7 +804,7 @@ pub(crate) fn link() -> (Link, Guest) {
     let (to, from_real) = channel();
     let (queued, done, flow) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(()));
     let guest = Guest { from, to, queued: queued.clone(), done: done.clone(), flow: Arc::downgrade(&flow) };
-    (Link { to_real, from_real, queued, done, _flow: flow }, guest)
+    (Link { to_real: Some(to_real), from_real, queued, done, _flow: flow }, guest)
 }
 
 /// Owns the real TCP socket of a connection the box opened.
@@ -1304,7 +1312,7 @@ mod tests {
         });
         let start = Instant::now();
         for n in 0..40 {
-            link.to_real.send(vec![n]).unwrap();
+            link.to_real.as_ref().unwrap().send(vec![n]).unwrap();
             assert_eq!(link.from_real.recv_timeout(Duration::from_secs(5)).unwrap(), [n]);
         }
         assert!(start.elapsed() < Duration::from_millis(800), "40 round trips took {:?}", start.elapsed()); // was up to 50 ms each
@@ -1324,7 +1332,7 @@ mod tests {
         });
         assert_eq!(link.from_real.iter().flatten().collect::<Vec<_>>(), b"all I have to say");
         for _ in 0..100 {
-            link.to_real.send(vec![1; 10_000]).unwrap(); // after the real side finished
+            link.to_real.as_ref().unwrap().send(vec![1; 10_000]).unwrap(); // after the real side finished
         }
         drop(link.to_real);
         assert_eq!(real.join().unwrap(), 1_000_000);
@@ -1337,7 +1345,7 @@ mod tests {
         // Doesn't read, write or close until told
         let (link, real, bridge) = bridged(Duration::from_millis(300), move |s| { let _ = over.recv(); drop(s); });
         let mut sent = 0;
-        while link.to_real.try_send(vec![0; 1 << 20]).is_ok() || sent < 32 {
+        while link.to_real.as_ref().unwrap().try_send(vec![0; 1 << 20]).is_ok() || sent < 32 {
             sent += 1; // until it is stuck writing
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1350,6 +1358,62 @@ mod tests {
         }
         drop(over_tx);
         real.join().unwrap();
+    }
+
+    #[test]
+    fn a_box_that_has_finished_sending_still_gets_its_answer() {
+        let (mut us, mut guest) = (end(1, GATEWAY_V4), end(2, GUEST_V4));
+        us.sockets.get_mut::<tcp::Socket>(us.tcp).listen(80).unwrap();
+        guest.sockets.get_mut::<tcp::Socket>(guest.tcp).connect(guest.iface.context(), (IpAddress::Ipv4(GATEWAY_V4), 80), (IpAddress::Ipv4(GUEST_V4), 40000)).unwrap();
+        let (link, real) = link();
+        let flow = Flow { handle: us.tcp, host: "real".into(), link, pending: Vec::new(), half_closed: false, blocked: false, last_active: Instant::now(), idle: Some(TCP_IDLE) };
+        let mut flows = HashMap::from([((GUEST_V4, 40000, GATEWAY_V4, 80), flow)]);
+        let stats = Arc::new(NetStats::default());
+
+        let (mut asked, mut answered, mut request, mut answer) = (false, false, Vec::new(), Vec::new());
+        let mut real = Some(real);
+        let start = Instant::now();
+        while !flows.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1)); // acknowledgements wait a little
+            us.device.inbox.extend(guest.sent.try_iter());
+            us.iface.poll(now(), &mut us.device, &mut us.sockets);
+            service_flows(&mut us.sockets, &mut flows, &stats);
+            us.iface.poll(now(), &mut us.device, &mut us.sockets);
+            guest.device.inbox.extend(us.sent.try_iter());
+            guest.iface.poll(now(), &mut guest.device, &mut guest.sockets);
+
+            let socket = guest.sockets.get_mut::<tcp::Socket>(guest.tcp);
+            if socket.can_send() && !asked {
+                socket.send_slice(b"question").unwrap();
+                socket.close();
+                asked = true;
+            }
+            if socket.can_recv() {
+                socket.recv(|b| { answer.extend_from_slice(b); (b.len(), ()) }).unwrap();
+            }
+            // The real side answers only once it has it all
+            if let Some(r) = &real {
+                loop {
+                    match r.from.try_recv() {
+                        Ok(data) => request.extend(data),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            assert!(!r.gone(), "the box is waiting for the answer");
+                            r.queued.fetch_add(6, Ordering::SeqCst);
+                            r.to.send(b"answer".to_vec()).unwrap();
+                            r.done.store(true, Ordering::SeqCst);
+                            answered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if answered {
+                real = None;
+            }
+        }
+        assert_eq!((request.as_slice(), answer.as_slice()), (&b"question"[..], &b"answer"[..]));
+        assert!(flows.is_empty(), "both are done, so the connection is");
     }
 
     #[test]
