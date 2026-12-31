@@ -22,7 +22,7 @@ use crate::eventbus::{Destination, ElpisEvent, EventBus};
 use crate::policy::{Action, Decision, Policy};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
@@ -45,6 +45,8 @@ const GATEWAY_IP: &str = "172.17.0.0";
 const GATEWAY_V4: Ipv4Address = Ipv4Address::new(172, 17, 0, 0);
 const GUEST_V4: Ipv4Address = Ipv4Address::new(172, 17, 0, 1);
 const MTU: usize = 1500;
+/// How many packets each connection may send the guest before we look at what the guest has sent
+const PACKETS_PER_TURN: usize = 64;
 const FLOW_BUF: usize = 256 * 1024;
 /// An unanswered approval request is dropped after this; the guest's connection has usually given up by then
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -427,19 +429,11 @@ fn run_stack(
     let reader_handle = std::thread::spawn(move || deframe(reader, &rx_tx, &rstop2, &rlog));
 
     let mut device = FramedDevice { inbox: VecDeque::new(), tx: tx_tx };
-    let mut iface = {
-        let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(gw_mac)));
-        config.random_seed = seed() as u64;
-        let mut iface = Interface::new(config, &mut device, now());
-        iface.update_ip_addrs(|a| {
-            let _ = a.push(IpCidr::new(IpAddress::Ipv4(GATEWAY_V4), 31));
-        });
-        // any_ip only accepts a packet for a foreign address when a route to it goes via one of our own
-        // addresses, so route everything via ourselves: that is what makes us a NAT gateway.
-        iface.set_any_ip(true);
-        let _ = iface.routes_mut().add_default_ipv4_route(GATEWAY_V4);
-        iface
-    };
+    let mut iface = interface(gw_mac, GATEWAY_V4, &mut device);
+    // any_ip only accepts a packet for a foreign address when a route to it goes via one of our own
+    // addresses, so route everything via ourselves: that is what makes us a NAT gateway.
+    iface.set_any_ip(true);
+    let _ = iface.routes_mut().add_default_ipv4_route(GATEWAY_V4);
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<FlowKey, Flow> = HashMap::new();
     let mut relays: HashMap<UdpKey, UdpRelay> = HashMap::new();
@@ -472,19 +466,11 @@ fn run_stack(
         service_flows(&mut sockets, &mut flows, stats);
         service_udp(&mut sockets, &mut relays, stats);
 
-        while let Ok(mut frame) = tx_rx.try_recv() {
-            debug_frame(log, "tx->", &frame);
-            // Pad to Ethernet's 60-byte minimum (without FCS); short frames may be dropped on the NIC path
-            if frame.len() < 60 {
-                frame.resize(60, 0);
-            }
-            let len = (frame.len() as u32).to_be_bytes();
-            if conn_w.write_all(&len).and_then(|_| conn_w.write_all(&frame)).is_err() {
-                stop.store(true, Ordering::SeqCst);
-                break;
-            }
+        match send_to_guest(&mut iface, &mut device, &mut sockets, &tx_rx, &mut conn_w, log) {
+            Ok(Sent::All) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(Sent::Some) => {}
+            Err(_) => stop.store(true, Ordering::SeqCst),
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
 
     rstop.store(true, Ordering::SeqCst);
@@ -492,6 +478,47 @@ fn run_stack(
     let _ = reader_handle.join();
     log.line("net", Color::Blue, "gateway offline");
     Ok(())
+}
+
+fn interface(mac: [u8; 6], ip: Ipv4Address, device: &mut FramedDevice) -> Interface {
+    let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    config.random_seed = seed() as u64;
+    let mut iface = Interface::new(config, device, now());
+    iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::Ipv4(ip), 31));
+    });
+    iface
+}
+
+#[derive(Debug, PartialEq)]
+enum Sent {
+    All,
+    /// There may be more, but the guest's own frames have waited long enough
+    Some,
+}
+
+/// Sends the guest the frames made so far and what the sockets have for it. smoltcp sends one packet per socket each time
+/// it is asked, so asking once a turn of the loop would hold a download to a packet per millisecond.
+fn send_to_guest(iface: &mut Interface, device: &mut FramedDevice, sockets: &mut SocketSet, frames: &Receiver<Vec<u8>>, nic: &mut impl Write, log: &Log) -> std::io::Result<Sent> {
+    let mut out = Vec::new();
+    for _ in 0..PACKETS_PER_TURN {
+        let more = iface.poll_egress(now(), device, sockets) == PollResult::SocketStateChanged;
+        out.clear();
+        while let Ok(mut frame) = frames.try_recv() {
+            debug_frame(log, "tx->", &frame);
+            // Pad to Ethernet's 60-byte minimum (without FCS); short frames may be dropped on the NIC path
+            if frame.len() < 60 {
+                frame.resize(60, 0);
+            }
+            out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            out.extend_from_slice(&frame);
+        }
+        nic.write_all(&out)?;
+        if !more {
+            return Ok(Sent::All);
+        }
+    }
+    Ok(Sent::Some)
 }
 
 type FlowKey = (Ipv4Address, u16, Ipv4Address, u16); // src, sport, dst, dport
@@ -1199,4 +1226,72 @@ fn gw_mac_bytes(mac: &str) -> [u8; 6] {
         out[i] = u8::from_str_radix(part, 16).unwrap_or(0);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One end of a cable: an interface, and the frames it sent.
+    struct End {
+        iface: Interface,
+        device: FramedDevice,
+        sent: Receiver<Vec<u8>>,
+        sockets: SocketSet<'static>,
+        tcp: SocketHandle,
+    }
+
+    fn end(mac: u8, ip: Ipv4Address) -> End {
+        let (tx, sent) = channel();
+        let mut device = FramedDevice { inbox: VecDeque::new(), tx };
+        let iface = interface([2, 0, 0, 0, 0, mac], ip, &mut device);
+        let mut sockets = SocketSet::new(Vec::new());
+        let tcp = sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0; FLOW_BUF]), tcp::SocketBuffer::new(vec![0; FLOW_BUF])));
+        End { iface, device, sent, sockets, tcp }
+    }
+
+    /// The frames in what was written to the NIC.
+    fn frames(mut wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut found = Vec::new();
+        while let Some((len, rest)) = wire.split_first_chunk::<4>() {
+            let (frame, rest) = rest.split_at(u32::from_be_bytes(*len) as usize);
+            found.push(frame.to_vec());
+            wire = rest;
+        }
+        found
+    }
+
+    #[test]
+    fn a_connection_sends_all_it_may_in_a_turn_and_the_data_arrives_whole() {
+        let (mut us, mut guest, log) = (end(1, GATEWAY_V4), end(2, GUEST_V4), Log::new(|_| {}));
+        guest.sockets.get_mut::<tcp::Socket>(guest.tcp).listen(8000).unwrap();
+        us.sockets.get_mut::<tcp::Socket>(us.tcp).connect(us.iface.context(), (IpAddress::Ipv4(GUEST_V4), 8000), (IpAddress::Ipv4(GATEWAY_V4), 50000)).unwrap();
+
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i / 7) as u8).collect();
+        let (mut offered, mut got, mut most, mut turns) = (0, Vec::new(), 0, 0);
+        while got.len() < data.len() {
+            turns += 1;
+            assert!(turns < 200, "{} bytes in {turns} turns", got.len());
+            us.device.inbox.extend(guest.sent.try_iter());
+            us.iface.poll(now(), &mut us.device, &mut us.sockets);
+            let socket = us.sockets.get_mut::<tcp::Socket>(us.tcp);
+            if socket.can_send() {
+                offered += socket.send_slice(&data[offered..]).unwrap();
+            }
+            let mut wire = Vec::new();
+            send_to_guest(&mut us.iface, &mut us.device, &mut us.sockets, &us.sent, &mut wire, &log).unwrap();
+            let sent = frames(&wire);
+            assert!(sent.iter().all(|f| f.len() >= 60));
+            assert!(sent.len() <= PACKETS_PER_TURN + 4, "the guest gets its turn: {}", sent.len());
+            most = most.max(sent.len());
+            guest.device.inbox.extend(sent);
+            guest.iface.poll(now(), &mut guest.device, &mut guest.sockets);
+            let socket = guest.sockets.get_mut::<tcp::Socket>(guest.tcp);
+            while socket.can_recv() {
+                socket.recv(|b| { got.extend_from_slice(b); (b.len(), ()) }).unwrap();
+            }
+        }
+        assert!(got == data);
+        assert!(most > 20, "at most {most} packets a turn");
+    }
 }
