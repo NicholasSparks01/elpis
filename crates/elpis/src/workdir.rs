@@ -85,6 +85,26 @@ pub fn spec_path(work: &Path) -> PathBuf {
     work.join("bundle").join("config.json")
 }
 
+/// What a box's container runs: it just idles, and agents and shells run through Exec. As a container's first process it
+/// gets only the signals it handles, so where the image has no tini to pass them on, the shell does: asked to stop, it
+/// waits for the box's other processes, which were asked too, and ends. (A `sleep` that can't is an error, not a loop.)
+const IDLE: &str = "command -v tini >/dev/null 2>&1 && exec tini -s -- sleep infinity; \
+    trap 'kill $!; while set -- /proc/[0-9]*; [ $# -gt 1 ]; do sleep 0.1; done; exit 0' TERM; \
+    while :; do sleep infinity & wait $!; [ $? -gt 128 ] || exit 1; done";
+
+/// The same before it handled signals: without tini, every stop took the 10 s until the container was killed.
+const DEAF_IDLE: &str = "command -v tini >/dev/null 2>&1 && exec tini -s -- sleep infinity; exec sleep infinity";
+
+/// Gives a box made by an older version today's [`IDLE`].
+pub(crate) fn update_idle(work: &Path) -> Result<()> {
+    let mut spec = read_spec(work)?;
+    if spec["process"]["args"] == json!(["sh", "-c", DEAF_IDLE]) {
+        spec["process"]["args"][2] = IDLE.into();
+        write_spec(work, &spec)?;
+    }
+    Ok(())
+}
+
 fn read_spec(work: &Path) -> Result<Value> {
     Ok(serde_json::from_str(&std::fs::read_to_string(spec_path(work))?)?)
 }
@@ -367,8 +387,7 @@ fn fill_from_image(work: &Path, new: &NewBox, image: &Image, kit: Option<&Kit>, 
         None if !image.config.working_dir.is_empty() => image.config.working_dir.clone().into(),
         None => "/".into(),
     };
-    // The container just idles (reaped by tini when the image has it); agents and shells run through Exec
-    process["args"] = json!(["sh", "-c", "command -v tini >/dev/null 2>&1 && exec tini -s -- sleep infinity; exec sleep infinity"]);
+    process["args"] = json!(["sh", "-c", IDLE]);
     write_spec(work, &spec)?;
 
     let layer = |l: &Path| json!({ "type": "erofs", "source": l.to_string_lossy(), "options": ["ro", "loop"] });
@@ -798,6 +817,17 @@ mod tests {
     fn new_box(work: &Path, workspace: Option<&str>) -> NewBox {
         let image = Image::default();
         NewBox { workspace: workspace.map(PathBuf::from), ..NewBox::new(work.file_name().unwrap().to_string_lossy(), Source::Image(image)) }
+    }
+
+    #[test]
+    fn a_box_from_an_older_version_learns_to_stop() {
+        let work = temp_box("old-idle");
+        let args = |of: &str| json!({ "process": { "args": ["sh", "-c", of], "cwd": "/" } });
+        for (before, after) in [(DEAF_IDLE, IDLE), (IDLE, IDLE), ("exec my-server", "exec my-server")] {
+            write_spec(&work, &args(before)).unwrap();
+            update_idle(&work).unwrap();
+            assert_eq!(read_spec(&work).unwrap(), args(after));
+        }
     }
 
     #[test]

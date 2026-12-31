@@ -235,6 +235,7 @@ impl Session {
         for dir in [bundle.join("rootfs"), bundle.join("work"), config.work.join("state")] {
             std::fs::create_dir_all(dir)?;
         }
+        crate::workdir::update_idle(&config.work)?;
         log.line("run", Color::White, &format!("shim:   {}", config.shim.display()));
         log.line("run", Color::White, &format!("bundle: {}   id: {}   namespace: {}", bundle.display(), config.id, config.namespace));
 
