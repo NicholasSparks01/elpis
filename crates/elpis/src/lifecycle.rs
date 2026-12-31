@@ -117,7 +117,7 @@ pub fn observe(work: &Path) -> Option<Observed> {
 
 /// Whether the process a record names is still the one that wrote it, not a later one that got the same id.
 fn owner_alive(facts: &Facts, pid: u32) -> bool {
-    facts.record.as_ref().is_some_and(|r| crate::win::process_running_since(pid, r.since_ms))
+    facts.record.as_ref().is_some_and(|r| crate::sys::process_running_since(pid, r.since_ms))
 }
 
 /// What the disk says about a box.
@@ -173,27 +173,30 @@ pub fn derive(facts: &Facts, alive: &dyn Fn(u32) -> bool) -> Option<Observed> {
     })
 }
 
-/// Files a running box leaves behind that a dead owner can't remove.
-const LEFTOVERS: [&str; 4] = ["state/running.json", "state/approvals.json", "events.sock", "net.sock"];
+/// Files a running box leaves behind that a dead owner can't remove: in its own folder, and beside its sockets.
+const LEFTOVERS: [&str; 2] = ["state/running.json", "state/approvals.json"];
+const LEFTOVER_SOCKETS: [&str; 2] = ["events.sock", "net.sock"];
 
 /// Cleans up after an interrupted run and records the box as stopped. Returns what it removed. Does not touch
 /// disks: the writable layer is journaled ext4 and replays its journal at the next boot.
 pub fn recover(work: &Path) -> Result<Vec<String>> {
     let mut removed = Vec::new();
-    for leftover in LEFTOVERS {
-        let path = work.join(leftover);
+    let sockets = crate::sys::socket_dir(work)?;
+    for (dir, leftover) in LEFTOVERS.map(|l| (work, l)).into_iter().chain(LEFTOVER_SOCKETS.map(|l| (sockets.as_path(), l))) {
+        let path = dir.join(leftover);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
             removed.push(leftover.to_owned());
         }
     }
-    if let Ok(entries) = std::fs::read_dir(work.join("sockets")) {
+    if let Ok(entries) = std::fs::read_dir(sockets.join("sockets")) {
         for entry in entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "sock")) {
             if std::fs::remove_file(entry.path()).is_ok() {
                 removed.push(format!("sockets/{}", entry.file_name().to_string_lossy()));
             }
         }
     }
+    crate::sys::remove_socket_dir(work);
     Ok(removed)
 }
 
@@ -409,9 +412,12 @@ mod tests {
     fn an_interrupted_box_is_recovered_when_started() {
         let work = temp("recover");
         std::fs::create_dir_all(work.join("state")).unwrap();
-        std::fs::create_dir_all(work.join("sockets")).unwrap();
-        for f in ["state/running.json", "state/approvals.json", "events.sock", "net.sock", "sockets/tcp-80.sock"] {
-            std::fs::write(work.join(f), "x").unwrap();
+        let sockets = crate::sys::socket_path(&work, "sockets").unwrap();
+        std::fs::create_dir_all(&sockets).unwrap();
+        let socket = |name| crate::sys::socket_dir(&work).unwrap().join(name);
+        let leftovers = [work.join("state/running.json"), work.join("state/approvals.json"), socket("events.sock"), socket("net.sock"), socket("sockets/tcp-80.sock")];
+        for f in &leftovers {
+            std::fs::write(f, "x").unwrap();
         }
         std::fs::write(work.join("rwlayer.img"), "precious").unwrap();
         std::fs::write(record_path(&work), serde_json::to_string(&record(BoxState::Running, 424242)).unwrap()).unwrap();
@@ -421,8 +427,8 @@ mod tests {
         let sub = bus.subscribe();
         let l = Lifecycle::begin_start_with(&work, bus, &|_| false, &|_| false).unwrap();
         assert_eq!(l.state(), BoxState::Starting);
-        for f in ["state/running.json", "state/approvals.json", "events.sock", "net.sock", "sockets/tcp-80.sock"] {
-            assert!(!work.join(f).exists(), "{f} should be cleaned up");
+        for f in &leftovers {
+            assert!(!f.exists(), "{} should be cleaned up", f.display());
         }
         assert_eq!(std::fs::read_to_string(work.join("rwlayer.img")).unwrap(), "precious", "disks are never touched");
         let mut reasons = Vec::new();
@@ -440,13 +446,14 @@ mod tests {
     fn an_interrupted_box_whose_vm_is_still_up_is_not_started_again() {
         let work = temp("orphan");
         std::fs::create_dir_all(work.join("state")).unwrap();
-        std::fs::write(work.join("net.sock"), "x").unwrap();
+        let socket = crate::sys::socket_path(&work, "net.sock").unwrap();
+        std::fs::write(&socket, "x").unwrap();
         let before = serde_json::to_string(&record(BoxState::Running, 424242)).unwrap();
         std::fs::write(record_path(&work), &before).unwrap();
         let bus = Arc::new(EventBus::new("mybox"));
         let err = Lifecycle::begin_start_with(&work, bus.clone(), &|_| false, &|_| true).err().unwrap();
         assert!(format!("{err}").contains("still has its disk open"), "{err}");
-        assert!(work.join("net.sock").exists() && std::fs::read_to_string(record_path(&work)).unwrap() == before, "nothing is cleaned up under a live VM");
+        assert!(socket.exists() && std::fs::read_to_string(record_path(&work)).unwrap() == before, "nothing is cleaned up under a live VM");
         assert!(Lifecycle::begin_start_with(&work, bus, &|_| false, &|_| false).is_ok());
     }
 

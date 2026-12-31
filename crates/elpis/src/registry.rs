@@ -596,7 +596,7 @@ pub fn pull(reference: &str, progress: &dyn Fn(&str)) -> Result<Image> {
         },
         passwd,
         group,
-        pulled: crate::win::local_time(),
+        pulled: crate::sys::local_time(),
     };
     std::fs::write(images_root().join(format!("{}.json", reference.key())), serde_json::to_string_pretty(&image)?)?;
     progress(&format!("pulled {reference} ({} on disk)", mb(image.size)));

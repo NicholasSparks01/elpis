@@ -494,7 +494,12 @@ struct AttachArgs {
 }
 
 fn main() {
-    let Some(command) = Cli::parse().command else { std::process::exit(dashboard()) };
+    let command = Cli::parse().command;
+    if let Err(e) = elpis::session::prepare_data_folder() {
+        eprintln!("elpis: {e:#}");
+        std::process::exit(1);
+    }
+    let Some(command) = command else { std::process::exit(dashboard()) };
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let log = Log::console();
     console::enable_vt_output();
@@ -567,7 +572,7 @@ async fn boot(args: BootArgs, log: &Log) -> Result<i32> {
     {
         let stop = stop.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
+            if elpis::sys::stop_requested().await.is_ok() {
                 stop.send_replace(true);
             }
         });
@@ -580,7 +585,11 @@ async fn boot(args: BootArgs, log: &Log) -> Result<i32> {
         execs.run(command).await;
     }
     if let Some(command) = &args.tty {
-        execs.run_tty(command, &session.config().work.join("tty-session.log")).await;
+        let (log_path, mut stopped) = (session.config().work.join("tty-session.log"), stop.subscribe());
+        tokio::select! {
+            _ = execs.run_tty(command, &log_path) => {}
+            _ = stopped.wait_for(|&s| s) => {} // asked to stop from outside: the terminal has Ctrl-C itself
+        }
         stop.send_replace(true);
     } else if args.then_stop {
         stop.send_replace(true);
@@ -637,7 +646,7 @@ async fn attach(args: AttachArgs, log: &Log) -> Result<i32> {
     let client = Client::connect(&args.address, &args.namespace)
         .await
         .with_context(|| format!("is the VM still running? could not reach {}", args.address))?;
-    let spec = args.work.join(r"bundle\config.json");
+    let spec = workdir::spec_path(&args.work);
     // A distinct prefix keeps these exec ids apart from the ones the VM's owner creates
     let prefix = format!("attach{}-", std::process::id());
     let execs = Execs::new(client, &args.id, &spec, &prefix, log)?;
@@ -662,7 +671,7 @@ fn progress(line: &str) {
 /// The work folder of an existing box.
 fn box_path(name: &str) -> Result<PathBuf> {
     let path = debug_root().join(name);
-    if !path.join(r"bundle\config.json").exists() {
+    if !workdir::spec_path(&path).exists() {
         anyhow::bail!("no box named {name} (elpis ls lists them)");
     }
     Ok(path)
@@ -722,7 +731,7 @@ async fn run_agent(args: AgentArgs, log: &Log) -> Result<i32> {
     };
     let existing = debug_root().join(&args.agent);
     let mut created = false;
-    let work = if args.name.is_none() && existing.join(r"bundle\config.json").exists() {
+    let work = if args.name.is_none() && workdir::spec_path(&existing).exists() {
         existing
     } else {
         let folder = workspace.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "root".into());
@@ -732,7 +741,7 @@ async fn run_agent(args: AgentArgs, log: &Log) -> Result<i32> {
             format!("{kit_name}-{folder}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect()
         });
         let path = debug_root().join(&name);
-        if path.join(r"bundle\config.json").exists() {
+        if workdir::spec_path(&path).exists() {
             path
         } else {
             println!("creating box {name} for {} from kit {}", workspace.display(), args.agent);
@@ -783,7 +792,15 @@ async fn start_and_open(work: &Path, shell: bool, log: &Log) -> Result<i32> {
         _ => workdir::shell_command(work),
     };
     let session = elpis::backend::start(config, log.clone()).await?;
-    session.execs().run_tty(&command, &work.join("tty-session.log")).await;
+    let (execs, log_path) = (session.execs(), work.join("tty-session.log"));
+    tokio::select! {
+        _ = execs.run_tty(&command, &log_path) => {}
+        // Asked to stop from outside (the terminal has Ctrl-C itself): the VM is ours, so end it in order
+        _ = elpis::sys::stop_requested() => {
+            session.stop().await;
+            return Ok(0);
+        }
+    }
     // Other terminals attached to this box (from the TUI, or `exec -it`) keep it running, then the auto-stop
     // grace period applies, as sbx keeps a sandbox for about 30 s after its last session
     let activity = session.activity();
@@ -801,7 +818,7 @@ async fn start_and_open(work: &Path, shell: bool, log: &Log) -> Result<i32> {
         };
         tokio::select! {
             _ = wait => log.line("run", Color::White, "no terminals left; stopping"),
-            _ = tokio::signal::ctrl_c() => {}
+            _ = elpis::sys::stop_requested() => {}
         }
     }
     session.stop().await;
@@ -846,7 +863,7 @@ async fn exec(args: ExecArgs) -> Result<i32> {
         Some((address, id, ns)) => {
             let client = Client::connect(&address, &ns).await.context("the box looks running, but its shim didn't answer")?;
             let prefix = format!("exec{}-", std::process::id());
-            (Execs::new(client, &id, &work.join(r"bundle\config.json"), &prefix, &quiet)?, None)
+            (Execs::new(client, &id, &workdir::spec_path(&work), &prefix, &quiet)?, None)
         }
         None => {
             let name = args.r#box.clone();
@@ -1125,19 +1142,12 @@ fn read_secret(prompt: &str) -> Result<String> {
         std::io::stdin().read_line(&mut line)?;
         return Ok(line);
     }
-    use windows_sys::Win32::System::Console::{ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode};
     eprint!("{prompt}");
-    // SAFETY: plain console mode calls on this process's stdin handle
-    unsafe {
-        let h = GetStdHandle(STD_INPUT_HANDLE);
-        let mut mode = 0;
-        GetConsoleMode(h, &mut mode);
-        SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT);
-        let read = std::io::stdin().read_line(&mut line);
-        SetConsoleMode(h, mode);
-        eprintln!();
-        read?;
-    }
+    let hidden = console::HiddenInput::enter();
+    let read = std::io::stdin().read_line(&mut line);
+    drop(hidden);
+    eprintln!();
+    read?;
     Ok(line)
 }
 
@@ -1424,7 +1434,7 @@ async fn capsule_run(args: CapsuleRunArgs, log: &Log) -> Result<i32> {
     }
 
     let work = debug_root().join(&name);
-    if work.join(r"bundle\config.json").exists() {
+    if workdir::spec_path(&work).exists() {
         return match Lock::load(&work) {
             Some(lock) if lock.digest == built.digest => {
                 println!("using box {name} ({})", lock.capsule);
@@ -1502,7 +1512,7 @@ fn approvals(name: &str) -> Result<i32> {
         println!("{name} isn't running");
         return Ok(0);
     }
-    let text = std::fs::read_to_string(work.join(r"state\approvals.json")).unwrap_or_else(|_| "[]".into());
+    let text = std::fs::read_to_string(work.join("state").join("approvals.json")).unwrap_or_else(|_| "[]".into());
     let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
     if list.is_empty() {
         println!("{name} isn't waiting on any host");

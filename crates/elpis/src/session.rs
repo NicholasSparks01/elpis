@@ -7,7 +7,7 @@ use crate::log::{Color, Log};
 use crate::pb::{self, Fields, Pb};
 use crate::ttrpc::Client;
 use crate::unixsock::Listener;
-use crate::{TASK_SERVICE, events, hostports, shimlog, stdio, win};
+use crate::{TASK_SERVICE, events, hostports, pipe, shimlog, stdio, sys};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,7 +17,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
 const GRPC_ADDRESS: &str = r"\\.\pipe\elpis-unused-grpc";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShimLog {
@@ -68,21 +67,23 @@ impl Config {
     }
 }
 
-/// Where boxes, images, kits, templates and the proxy CA live: `ELPIS_HOME`, else `%USERPROFILE%\elpis`.
+/// Where boxes, images, kits, templates and the proxy CA live: `ELPIS_HOME`, else `%USERPROFILE%\elpis` on Windows and
+/// `~/.local/share/elpis` on Linux.
 pub fn debug_root() -> PathBuf {
     if let Some(home) = std::env::var_os("ELPIS_HOME").filter(|h| !h.is_empty()) {
         return PathBuf::from(home);
     }
-    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("elpis")
+    sys::data_folder()
 }
 
-/// Docker Sandboxes' `libexec` folder: its shim, Sailor, the guest kernel and rootfs, and `mkfs.*`.
-pub fn sbx_libexec() -> PathBuf {
-    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join(r"DockerSandboxes\libexec")
+/// Makes the data folder, for this user alone, if it isn't there. An existing one keeps the access it has.
+pub fn prepare_data_folder() -> Result<()> {
+    let root = debug_root();
+    sys::create_private_dir(&root).with_context(|| format!("making the data folder {}; set ELPIS_HOME to use another", root.display()))
 }
 
 /// The shim to drive: `ELPIS_SHIM` (`krun`, `sbx` or a path), else elpis's own when it's installed with
-/// its guest (`elpis-shim.exe` and `elpis-rootfs-x86_64.erofs` beside this program), else sbx's.
+/// its guest (`elpis-shim` and `elpis-rootfs-x86_64.erofs` beside this program), else sbx's where there is one.
 pub fn default_shim() -> PathBuf {
     let choice = std::env::var("ELPIS_SHIM").unwrap_or_default();
     if choice.is_empty() && own_guest_installed() {
@@ -97,27 +98,28 @@ pub fn own_guest_installed() -> bool {
     shim.exists() && shim.with_file_name("elpis-rootfs-x86_64.erofs").exists() && shim.with_file_name("elpis-kernel-x86_64").exists()
 }
 
-/// A shim choice: `krun` (elpis-shim.exe), `sbx` or empty (sbx's shim), or a path.
+/// A shim choice: `krun` (elpis's own), `sbx` or empty (sbx's shim, on an OS that has it), or a path.
 pub fn resolve_shim(choice: &str) -> PathBuf {
-    if choice.eq_ignore_ascii_case("krun") {
-        elpis_shim()
-    } else if choice.is_empty() || choice.eq_ignore_ascii_case("sbx") {
-        let libexec = sbx_libexec();
-        let real = libexec.join("containerd-shim-nerdbox-v1.real.exe");
-        if real.exists() { real } else { libexec.join("containerd-shim-nerdbox-v1.exe") }
-    } else {
-        PathBuf::from(choice)
+    let sbx = choice.eq_ignore_ascii_case("sbx");
+    match sys::sbx_libexec() {
+        Some(libexec) if sbx || choice.is_empty() => {
+            let real = libexec.join("containerd-shim-nerdbox-v1.real.exe");
+            if real.exists() { real } else { libexec.join("containerd-shim-nerdbox-v1.exe") }
+        }
+        None if choice.is_empty() => elpis_shim(),
+        _ if choice.eq_ignore_ascii_case("krun") => elpis_shim(),
+        _ => PathBuf::from(choice),
     }
 }
 
 /// Whether `shim` is elpis's own (libkrun) shim rather than sbx's.
 pub fn is_elpis_shim(shim: &Path) -> bool {
-    shim.file_name().is_some_and(|n| n.eq_ignore_ascii_case("elpis-shim.exe"))
+    shim.file_name().is_some_and(|n| n.eq_ignore_ascii_case(sys::exe_name("elpis-shim")))
 }
 
-/// `elpis-shim.exe` beside the running program.
+/// `elpis-shim` beside the running program.
 pub fn elpis_shim() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("elpis-shim.exe"))).unwrap_or_default()
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(sys::exe_name("elpis-shim")))).unwrap_or_default()
 }
 
 pub struct Session {
@@ -136,6 +138,7 @@ pub struct Session {
     net: Option<Arc<crate::netstack::NetProbe>>,
     events: Arc<EventBus>,
     lifecycle: Arc<Lifecycle>,
+    _leash: sys::Leash,
 }
 
 impl Session {
@@ -144,10 +147,15 @@ impl Session {
     /// backend-neutral [`crate::backend::RunningBox`].
     pub async fn start(config: Config, log: Log) -> Result<Session> {
         let work = std::path::absolute(&config.work)?;
-        let config = Config { work, ..config };
+        // The shim starts in the bundle, where a path relative to here would name something else
+        let shim = std::path::absolute(&config.shim).unwrap_or_default();
+        let config = Config { work, shim, ..config };
         let (spec, rootfs) = (config.spec(), config.work.join("rootfs.json"));
         if !spec.exists() || !rootfs.exists() {
             bail!("missing {} or {}; make the box with `elpis create` or `run`", spec.display(), rootfs.display());
+        }
+        if !config.shim.is_file() {
+            bail!("there is no shim at {}; build it with `cargo build --release` and its guest with ./scripts/build-guest.sh --install", config.shim.display());
         }
         // Claim the box: refuses one that is already running, and cleans up after one that was interrupted
         std::fs::create_dir_all(config.work.join("state"))?;
@@ -174,15 +182,15 @@ impl Session {
         log.line("run", Color::White, &format!("bundle: {}   id: {}   namespace: {}", bundle.display(), config.id, config.namespace));
 
         // The event socket containerd normally serves
-        let events_path = config.work.join("events.sock");
+        let events_path = sys::socket_path(&config.work, "events.sock")?;
         let activity = Arc::new(crate::events::Activity::default());
         let events_listener = events::serve(&events_path, &log, activity.clone())?;
 
-        // Host ports: a Windows unix socket per port, relayed to 127.0.0.1:PORT. sbx's shim reaches them through
+        // Host ports: a unix socket per port, relayed to 127.0.0.1:PORT. sbx's shim reaches them through
         // a shared folder (Sailor's uds-forward); elpis-shim through containerd/nerdbox socket forwarding
         let krun = crate::backend::Flavor::of(&config.shim) == crate::backend::Flavor::Libkrun;
         let mut ports = Vec::new();
-        let dir = config.work.join("sockets");
+        let dir = sys::socket_path(&config.work, "sockets")?;
         if !config.host_ports.is_empty() {
             std::fs::create_dir_all(&dir)?;
             for &port in &config.host_ports {
@@ -224,7 +232,7 @@ impl Session {
         };
 
         let events_path = events_path.to_string_lossy().into_owned();
-        let (address, shim_pid) = launch_shim(&config, &events_path, &log).await?;
+        let (address, shim_pid, leash) = launch_shim(&config, &events_path, &log).await?;
         // Lets `elpis exec BOX` find the running box (removed again on stop)
         let _ = std::fs::write(
             running_path(&config.work),
@@ -253,6 +261,7 @@ impl Session {
             net,
             events,
             lifecycle,
+            _leash: leash,
         };
         if let Err(e) = session.create_and_start(&rootfs).await {
             session.log.line("run", Color::Red, &format!("{e:#}"));
@@ -301,7 +310,7 @@ impl Session {
             let stderr_pipe = format!("elpis-io-{}-stderr", config.id);
             stdio::serve(&stdout_pipe, "ctr".into(), Color::Cyan, &self.log)?;
             stdio::serve(&stderr_pipe, "ctr".into(), Color::DarkCyan, &self.log)?;
-            create = create.str(6, &stdio::path(&stdout_pipe)).str(7, &stdio::path(&stderr_pipe));
+            create = create.str(6, &pipe::address(&stdout_pipe)?).str(7, &pipe::address(&stderr_pipe)?);
         }
 
         // containerd sends Create first; Connect is only for re-attaching and fails until the VM exists
@@ -432,6 +441,9 @@ impl Session {
         }
         self.teardown().await;
         self.lifecycle.set(BoxState::Stopped, None);
+        let work = self.config.work.clone();
+        drop(self); // closes our sockets
+        sys::remove_socket_dir(&work);
     }
 
     /// Clean up the way containerd does: Delete, Shutdown, then make sure the shim process is gone.
@@ -448,14 +460,14 @@ impl Session {
         {
             self.log.line("run", Color::Yellow, "shim still running; running its delete action");
             let config = &self.config;
-            let delete = tokio::process::Command::new(&config.shim)
+            let mut delete = tokio::process::Command::new(&config.shim);
+            delete
                 .args(["-namespace", &config.namespace, "-address", GRPC_ADDRESS, "-id", &config.id])
                 .args(["-bundle", &config.bundle().to_string_lossy(), "delete"])
                 .current_dir(config.bundle())
-                .env("TTRPC_ADDRESS", &self.events_path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            let _ = tokio::time::timeout(Duration::from_secs(30), delete).await;
+                .env("TTRPC_ADDRESS", &self.events_path);
+            sys::no_window(delete.as_std_mut());
+            let _ = tokio::time::timeout(Duration::from_secs(30), delete.status()).await;
         }
         let _ = std::fs::remove_file(running_path(&self.config.work));
         self.log.line("run", Color::White, "shim exited; done");
@@ -473,14 +485,14 @@ pub fn running_path(work: &Path) -> PathBuf {
 pub fn running(work: &Path) -> Option<(String, String, String)> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(running_path(work)).ok()?).ok()?;
     let pid = v["pid"].as_u64()? as u32;
-    // A crashed owner leaves the file behind; its shim died with it (the job object)
-    if !win::process_exists(pid) {
+    // A crashed owner leaves the file behind; its shim died with it (the leash)
+    if !sys::process_exists(pid) {
         return None;
     }
     Some((v["address"].as_str()?.to_owned(), v["id"].as_str()?.to_owned(), v["namespace"].as_str()?.to_owned()))
 }
 
-async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(String, Option<u32>)> {
+async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(String, Option<u32>, sys::Leash)> {
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let state = config.work.join("state").to_string_lossy().into_owned();
     let mut args: Vec<&str> = Vec::new();
@@ -489,7 +501,9 @@ async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(S
     }
     args.extend(["-namespace", &config.namespace, "-address", GRPC_ADDRESS, "-publish-binary", &exe, "-id", &config.id, "start"]);
     let libexec = config.shim.parent().context("shim path has no folder")?;
-    let path = format!("{};{};{}", libexec.display(), libexec.join("lib").display(), std::env::var("PATH").unwrap_or_default());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // Its own libraries first. A folder that can't be in a PATH only costs the shim that
+    let path = std::env::join_paths([libexec.to_owned(), libexec.join("lib")].into_iter().chain(std::env::split_paths(&path))).unwrap_or(path);
     // Same fields sbx's containerd sends (decoded from a captured launch)
     let start_options = Pb::new()
         .str(1, &config.id)
@@ -504,7 +518,9 @@ async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(S
     let shim_name = config.shim.file_name().unwrap_or_default().to_string_lossy();
     log.line("run", Color::White, &format!("> {shim_name} {}", args.join(" ")));
     let clock = Instant::now();
-    let mut launcher = tokio::process::Command::new(&config.shim)
+    let mut leash = sys::Leash::new().context("preparing to start the shim")?;
+    let mut launcher = tokio::process::Command::new(&config.shim);
+    launcher
         .args(&args)
         .current_dir(config.bundle())
         .env_remove("GOMAXPROCS")
@@ -515,8 +531,9 @@ async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(S
         .env("PATH", path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+        .stderr(Stdio::piped());
+    leash.prepare(launcher.as_std_mut());
+    let mut launcher = launcher
         .spawn()
         .with_context(|| format!("starting {}", config.shim.display()))?;
     let launcher_pid = launcher.id().unwrap_or(0);
@@ -529,42 +546,43 @@ async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(S
     if !output.status.success() {
         bail!("shim start failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr));
     }
-    let (address, protocol) = parse_bootstrap(&output.stdout)?;
+    let (address, protocol, told_pid) = parse_bootstrap(&output.stdout)?;
     log.line(
         "run",
         Color::White,
         &format!("launcher pid {launcher_pid} exited in {} ms; shim serving {protocol} on {address}", clock.elapsed().as_millis()),
     );
-    let shim_pid = win::find_child(launcher_pid, &config.shim.file_name().unwrap_or_default().to_string_lossy());
+    let shim_pid = told_pid.or_else(|| sys::find_child(launcher_pid, &shim_name));
     // The shim (and the VM inside it) must not outlive us if we're killed or our window is closed
-    match shim_pid.map(|pid| (pid, win::tie_to_this_process(pid))) {
-        Some((pid, Ok(()))) => log.line("run", Color::Gray, &format!("shim pid {pid} will end with this process")),
-        Some((pid, Err(e))) => log.line("run", Color::Yellow, &format!("couldn't tie shim pid {pid} to this process ({e}); it may outlive us")),
-        None => log.line("run", Color::Yellow, "couldn't find the shim process; it may outlive us"),
+    let who = shim_pid.map_or_else(|| "the shim".to_owned(), |pid| format!("shim pid {pid}"));
+    match leash.hold(shim_pid) {
+        Ok(()) => log.line("run", Color::Gray, &format!("{who} will end with this process")),
+        Err(e) => log.line("run", Color::Yellow, &format!("couldn't tie {who} to this process ({e}); it may outlive us")),
     }
-    Ok((address, shim_pid))
+    Ok((address, shim_pid, leash))
 }
 
-/// The shim's reply to "start": protobuf (version, address, protocol), or JSON in older shims.
-fn parse_bootstrap(data: &[u8]) -> Result<(String, String)> {
+/// The shim's reply to "start": protobuf (version, address, protocol), or JSON in older shims and ours, which adds its pid.
+fn parse_bootstrap(data: &[u8]) -> Result<(String, String, Option<u32>)> {
     let text = String::from_utf8_lossy(data);
     let text = text.trim();
     if text.starts_with('{') {
         let j: serde_json::Value = serde_json::from_str(text)?;
         let address = j["address"].as_str().context("bootstrap has no address")?;
-        return Ok((address.to_owned(), j["protocol"].as_str().unwrap_or("ttrpc").to_owned()));
+        let pid = j["pid"].as_u64().and_then(|p| p.try_into().ok());
+        return Ok((address.to_owned(), j["protocol"].as_str().unwrap_or("ttrpc").to_owned(), pid));
     }
     let fields = pb::parse(data)?;
     let address = fields.str(2);
     if address.is_empty() {
         bail!("shim start printed no address: {text}");
     }
-    Ok((address, fields.str(3)))
+    Ok((address, fields.str(3), None))
 }
 
 async fn wait_for_exit(pid: u32, limit: Duration) -> bool {
     let clock = Instant::now();
-    while win::process_exists(pid) {
+    while sys::process_exists(pid) {
         if clock.elapsed() > limit {
             return false;
         }

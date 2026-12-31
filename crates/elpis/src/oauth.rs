@@ -25,8 +25,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
 
 /// A refresh is answered here when the stored access token has at least this long left.
 const FRESH_FOR_MS: u64 = 10 * 60 * 1000;
@@ -115,17 +113,17 @@ impl FileStore {
 
 impl TokenStore for FileStore {
     fn load(&self, service: &str) -> Option<Tokens> {
-        let sealed = std::fs::read(self.path(service)?).ok()?;
-        serde_json::from_slice(&dpapi(&sealed, service, false).ok()?).ok()
+        let file = std::fs::read(self.path(service)?).ok()?;
+        serde_json::from_slice(&sealed(&file, service, false).ok()?).ok()
     }
 
     fn save(&self, service: &str, tokens: &Tokens) -> Result<()> {
         let path = self.path(service).with_context(|| format!("{service:?} isn't a service boxes can sign in to"))?;
-        let sealed = dpapi(&serde_json::to_vec(tokens)?, service, true).context("encrypting the sign-in")?;
-        std::fs::create_dir_all(&self.dir)?;
+        let sealed = sealed(&serde_json::to_vec(tokens)?, service, true).context("encrypting the sign-in")?;
+        crate::sys::create_private_dir(&self.dir)?;
         // Replaced whole: other boxes read it at any time
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let written = std::fs::write(&tmp, &sealed).and_then(|()| std::fs::rename(&tmp, &path));
+        let written = crate::sys::write_private(&tmp, &sealed).and_then(|()| std::fs::rename(&tmp, &path));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -134,7 +132,7 @@ impl TokenStore for FileStore {
 
     fn lock(&self, service: &str) -> Option<std::fs::File> {
         let path = self.path(service)?.with_extension("lock");
-        std::fs::create_dir_all(&self.dir).ok()?;
+        crate::sys::create_private_dir(&self.dir).ok()?;
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
         let start = Instant::now();
         // Not forever: a refresh that hangs mustn't stop every box, and at worst this one is asked to sign in again
@@ -148,27 +146,10 @@ impl TokenStore for FileStore {
     }
 }
 
-/// Encrypts (`seal`) or decrypts `data` for this Windows account. Tied to `service`, so one service's file
+/// Encrypts (`seal`) or decrypts `data` for this user. Tied to `service`, so one service's file
 /// can't stand in for another's.
-fn dpapi(data: &[u8], service: &str, seal: bool) -> Result<Vec<u8>> {
-    let service = format!("elpis sign-in {}", service.to_ascii_lowercase());
-    let blob = |b: &[u8]| CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 };
-    let (input, entropy) = (blob(data), blob(service.as_bytes()));
-    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
-    // SAFETY: the input blobs outlive the call; on success `out` is memory freed with LocalFree below
-    let ok = unsafe {
-        if seal {
-            CryptProtectData(&input, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-        } else {
-            CryptUnprotectData(&input, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-        }
-    };
-    if ok == 0 {
-        bail!("{}", std::io::Error::last_os_error());
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
-    unsafe { LocalFree(out.pbData as _) };
-    Ok(bytes)
+fn sealed(data: &[u8], service: &str, seal: bool) -> Result<Vec<u8>> {
+    crate::sys::seal(data, &format!("elpis sign-in {}", service.to_ascii_lowercase()), seal)
 }
 
 pub fn now_ms() -> u64 {
@@ -771,6 +752,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "sign-ins can't be kept on this OS yet")]
     fn files_hold_large_tokens_encrypted_per_service() {
         let dir = elpis_testdir::temp_dir("sign-ins");
         let store = FileStore { dir: dir.clone() };

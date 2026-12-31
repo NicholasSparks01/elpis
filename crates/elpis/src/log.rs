@@ -74,7 +74,7 @@ impl Log {
     }
 
     pub fn line(&self, tag: &str, color: Color, text: &str) {
-        (self.0)(&Line { time: crate::win::local_time(), tag, color, text });
+        (self.0)(&Line { time: crate::sys::local_time(), tag, color, text });
     }
 
     /// Prints with ANSI colors. While a TTY session owns the console, lines go to its log file instead.

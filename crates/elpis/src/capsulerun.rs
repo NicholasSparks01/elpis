@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(box_name(&["x".repeat(60).as_str()]).len(), 40);
         assert_eq!(box_name(&["!!", "??"]), "");
         let c = capsule("");
-        assert_eq!(default_box_name(&c, Some(Path::new(r"C:\code\My App"))), "code-reviewer-My-App");
+        assert_eq!(default_box_name(&c, Some(&Path::new("code").join("My App"))), "code-reviewer-My-App");
         assert_eq!(default_box_name(&c, None), "code-reviewer");
     }
 

@@ -535,7 +535,7 @@ impl Ca {
     /// `dir\ca.pem` and `dir\ca.key.pem`, made on first use.
     fn load_or_create(dir: &Path) -> Result<Ca> {
         let (cert_path, key_path) = (dir.join("ca.pem"), dir.join("ca.key.pem"));
-        std::fs::create_dir_all(dir)?;
+        crate::sys::create_private_dir(dir)?;
         // Two boxes started for the first time together must not read each other's half-written files, or end up with
         // one's key and the other's certificate
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("ca.lock"))?;
@@ -551,7 +551,7 @@ impl Ca {
         let key = rcgen::KeyPair::generate()?;
         let cert = Self::params().self_signed(&key)?;
         let ca = Ca { cert_pem: cert.pem(), key_pem: key.serialize_pem() };
-        std::fs::write(&key_path, &ca.key_pem)?;
+        crate::sys::write_private(&key_path, ca.key_pem.as_bytes())?;
         std::fs::write(&cert_path, &ca.cert_pem)?;
         Ok(ca)
     }

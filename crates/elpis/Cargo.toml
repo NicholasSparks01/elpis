@@ -24,7 +24,13 @@ serde_json.workspace = true
 smoltcp.workspace = true
 socket2.workspace = true
 tokio.workspace = true
+
+# Only src/sys may use these
+[target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 elpis-testdir.workspace = true

@@ -462,6 +462,7 @@ dependencies = [
  "anyhow",
  "elpis-testdir",
  "flate2",
+ "libc",
  "rcgen",
  "ring",
  "rustls",
@@ -489,7 +490,6 @@ dependencies = [
  "ratatui",
  "serde_json",
  "tokio",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

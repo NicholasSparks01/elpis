@@ -29,7 +29,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Which shim drives a box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flavor {
-    /// `elpis-shim.exe`: libkrun on Windows Hypervisor Platform, Elpis's own guest
+    /// `elpis-shim`: libkrun on the host's hypervisor, Elpis's own guest
     Libkrun,
     /// Docker Sandboxes' installed shim (`--shim sbx`), under its own terms
     DockerSandbox,
@@ -146,13 +146,14 @@ mod tests {
 
     #[test]
     fn the_shim_picks_the_backend() {
-        assert_eq!(Flavor::of(&PathBuf::from(r"C:\tools\elpis-shim.exe")), Flavor::Libkrun);
-        assert_eq!(Flavor::of(&PathBuf::from(r"C:\tools\ELPIS-SHIM.EXE")), Flavor::Libkrun);
-        assert_eq!(Flavor::of(&PathBuf::from(r"C:\x\containerd-shim-nerdbox-v1.exe")), Flavor::DockerSandbox);
-        let mut config = Config::new(r"C:\Users\me\elpis\mybox", "mybox", "mybox");
-        config.shim = PathBuf::from(r"C:\tools\elpis-shim.exe");
+        let (ours, sbx) = (PathBuf::from("tools").join(crate::sys::exe_name("elpis-shim")), PathBuf::from("x").join("containerd-shim-nerdbox-v1.exe"));
+        assert_eq!(Flavor::of(&ours), Flavor::Libkrun);
+        assert_eq!(Flavor::of(&PathBuf::from(ours.to_string_lossy().to_uppercase())), Flavor::Libkrun);
+        assert_eq!(Flavor::of(&sbx), Flavor::DockerSandbox);
+        let mut config = Config::new("mybox", "mybox", "mybox");
+        config.shim = ours;
         assert_eq!(backend_for(&config).name(), "libkrun");
-        config.shim = PathBuf::from(r"C:\x\containerd-shim-nerdbox-v1.exe");
+        config.shim = sbx;
         assert_eq!(backend_for(&config).name(), "docker-sandbox");
     }
 }

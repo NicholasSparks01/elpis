@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::oneshot;
 
 pub const REQUEST: u8 = 1;
@@ -107,28 +106,10 @@ impl std::fmt::Display for RpcError {
 
 impl std::error::Error for RpcError {}
 
-/// Opens a named pipe, retrying while it doesn't exist yet or all its instances are busy.
-pub async fn open_pipe(address: &str, patience: Duration) -> Result<NamedPipeClient> {
-    const ERROR_PIPE_BUSY: i32 = 231;
-    let started = Instant::now();
-    loop {
-        match ClientOptions::new().open(address) {
-            Ok(pipe) => return Ok(pipe),
-            Err(e)
-                if (e.raw_os_error() == Some(ERROR_PIPE_BUSY) || e.kind() == io::ErrorKind::NotFound)
-                    && started.elapsed() < patience =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
-            Err(e) => return Err(e).with_context(|| format!("opening {address}")),
-        }
-    }
-}
-
 type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>;
 type Streams = Arc<Mutex<HashMap<u32, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>;
 
-/// Any two-way byte stream a ttrpc client can run over (a named pipe, a bridged AF_UNIX socket, …).
+/// Any two-way byte stream a ttrpc client can run over (a pipe, a bridged AF_UNIX socket, …).
 pub trait Transport: AsyncRead + AsyncWrite + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + 'static> Transport for T {}
 
@@ -143,7 +124,7 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(address: &str, namespace: &str) -> Result<Arc<Self>> {
-        let pipe = open_pipe(address, Duration::from_secs(10)).await?;
+        let pipe = crate::pipe::connect(address, Duration::from_secs(10)).await.with_context(|| format!("opening {address}"))?;
         Ok(Self::over(pipe, namespace))
     }
 

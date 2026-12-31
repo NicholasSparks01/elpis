@@ -61,7 +61,7 @@ pub fn list() -> Vec<WorkDir> {
     let Ok(entries) = std::fs::read_dir(debug_root()) else { return found };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !(path.join(r"bundle\config.json").is_file() && path.join("rootfs.json").is_file()) {
+        if !(spec_path(&path).is_file() && path.join("rootfs.json").is_file()) {
             continue;
         }
         let annotations = read_spec(&path).ok().map(|s| s["annotations"].clone()).unwrap_or(Value::Null);
@@ -80,12 +80,17 @@ pub fn list() -> Vec<WorkDir> {
     found
 }
 
+/// Where a box keeps its OCI spec.
+pub fn spec_path(work: &Path) -> PathBuf {
+    work.join("bundle").join("config.json")
+}
+
 fn read_spec(work: &Path) -> Result<Value> {
-    Ok(serde_json::from_str(&std::fs::read_to_string(work.join(r"bundle\config.json"))?)?)
+    Ok(serde_json::from_str(&std::fs::read_to_string(spec_path(work))?)?)
 }
 
 fn write_spec(work: &Path, spec: &Value) -> Result<()> {
-    std::fs::write(work.join(r"bundle\config.json"), serde_json::to_string_pretty(spec)?)?;
+    std::fs::write(spec_path(work), serde_json::to_string_pretty(spec)?)?;
     Ok(())
 }
 
@@ -141,8 +146,7 @@ fn validate_name(name: &str) -> Result<()> {
 
 /// Whether a file is open elsewhere (a running VM holds its writable layer open).
 pub fn file_busy(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    path.exists() && std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(path).is_err()
+    crate::sys::file_in_use(path)
 }
 
 // ---------------------------------------------------------------- creating boxes
@@ -424,7 +428,7 @@ fn new_disk(disk: &Path, new: &NewBox, size: u64, label: &str, keep_template_dat
         _ => None,
     };
     match saved {
-        Some(from) => crate::win::sparse_copy(&from, disk).with_context(|| format!("copying the template's {label} disk")),
+        Some(from) => crate::sys::sparse_copy(&from, disk).with_context(|| format!("copying the template's {label} disk")),
         None => make_ext4(disk, size, label),
     }
 }
@@ -537,15 +541,14 @@ fn lowers_of(work: &Path) -> Result<Vec<Value>> {
     Ok(mounts[1..mounts.len() - 1].to_vec())
 }
 
-/// A sparse file formatted ext4 with sbx's own mkfs.ext4.exe. Journaled (`-j`): an unjournaled layer that
+/// A sparse file formatted as ext4. Journaled (`-j`): an unjournaled layer that
 /// loses its VM abruptly can come back corrupt, and the guest then mounts the whole root read-only.
 fn make_ext4(path: &Path, size: u64, label: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::fs::File::create(path)?;
+    let file = std::fs::File::create(path)?;
     // Sparse first, so setting the length doesn't allocate the whole size
-    let _ = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(path).creation_flags(CREATE_NO_WINDOW).output();
-    std::fs::OpenOptions::new().write(true).open(path)?.set_len(size)?;
+    let _ = crate::sys::mark_sparse(&file);
+    file.set_len(size)?;
+    drop(file);
     crate::mkfs::ext4(path, label)
 }
 
@@ -602,10 +605,10 @@ pub fn save_template(work: &Path, name: &str) -> Result<Template> {
     std::fs::create_dir_all(&dir)?;
     let saved = (|| -> Result<Template> {
         let layer = dir.join("layer.img");
-        crate::win::sparse_copy(&rw, &layer).context("copying the writable layer")?;
+        crate::sys::sparse_copy(&rw, &layer).context("copying the writable layer")?;
         lowers.insert(0, json!({ "type": "ext4", "source": layer.to_string_lossy(), "options": ["ro", "loop", "noload"] }));
         std::fs::write(dir.join("lowers.json"), serde_json::to_string_pretty(&lowers)?)?;
-        std::fs::copy(work.join(r"bundle\config.json"), dir.join("config.json"))?;
+        std::fs::copy(spec_path(work), dir.join("config.json"))?;
         let source = match BoxFile::load(work) {
             Some(mut file) => {
                 file.installed = true; // its install steps' results are in the frozen layer
@@ -621,16 +624,16 @@ pub fn save_template(work: &Path, name: &str) -> Result<Template> {
         // so they're copied whole; each box made from the template gets its own copy
         for disk in &extra {
             let name = disk.file_name().unwrap_or_default();
-            crate::win::sparse_copy(disk, &dir.join(name)).with_context(|| format!("copying {}", name.to_string_lossy()))?;
+            crate::sys::sparse_copy(disk, &dir.join(name)).with_context(|| format!("copying {}", name.to_string_lossy()))?;
         }
         let template = Template {
             name: name.to_owned(),
-            created: crate::win::local_time(),
+            created: crate::sys::local_time(),
             from: work.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             source,
             size: std::iter::once(layer.clone())
                 .chain(extra.iter().map(|d| dir.join(d.file_name().unwrap_or_default())))
-                .filter_map(|p| crate::win::allocated_size(&p))
+                .filter_map(|p| crate::sys::allocated_size(&p))
                 .sum(),
             path: dir.clone(),
         };
@@ -728,6 +731,7 @@ pub fn remove_box(work: &Path) -> Result<()> {
     if file_busy(&work.join("rwlayer.img")) {
         bail!("stop the box first");
     }
+    crate::sys::remove_socket_dir(work);
     std::fs::remove_dir_all(work)?;
     Ok(())
 }
