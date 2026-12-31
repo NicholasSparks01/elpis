@@ -2,7 +2,6 @@ use elpis::eventbus::EventBus;
 use elpis::lifecycle::{BoxState, Lifecycle, observe, record_path};
 use elpis_security_tests::temp_dir;
 use elpis_security_tests::vm::{self, TestBox};
-#[cfg(windows)]
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -15,22 +14,30 @@ fn make_box_folder(tag: &str) -> std::path::PathBuf {
 }
 
 /// The id of a process that has already exited.
-#[cfg(windows)]
 fn dead_pid() -> u32 {
+    #[cfg(windows)]
     let mut child = Command::new("cmd").args(["/C", "exit", "0"]).stdout(Stdio::null()).spawn().unwrap();
+    #[cfg(not(windows))]
+    let mut child = Command::new("true").spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
     pid
 }
 
-/// Holds a file the way a running VM holds its writable layer: open with no sharing.
+/// Holds a file the way a running VM holds its writable layer: open with no sharing, or locked.
+#[cfg(not(windows))]
+fn lock_like_a_vm(path: &Path) -> std::fs::File {
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap();
+    file.lock().unwrap();
+    file
+}
+
 #[cfg(windows)]
 fn lock_like_a_vm(path: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(path).unwrap()
 }
 
-#[cfg(windows)]
 #[test]
 fn two_vms_cannot_be_started_on_the_same_writable_layer() {
     let work = make_box_folder("two-vms");
@@ -43,7 +50,6 @@ fn two_vms_cannot_be_started_on_the_same_writable_layer() {
     assert_eq!(first.state(), BoxState::Starting, "the refused start must not disturb the first");
 }
 
-#[cfg(windows)]
 #[test]
 fn a_box_whose_owner_died_is_recovery_and_recovers_when_started() {
     let work = make_box_folder("owner-died");
@@ -51,7 +57,8 @@ fn a_box_whose_owner_died_is_recovery_and_recovers_when_started() {
     let record = serde_json::json!({ "state": "running", "since_ms": 1, "owner_pid": dead_pid(), "error": null });
     std::fs::write(record_path(&work), record.to_string()).unwrap();
     std::fs::write(work.join("state").join("running.json"), "{}").unwrap();
-    std::fs::write(work.join("net.sock"), "").unwrap();
+    let socket = elpis::sys::socket_path(&work, "net.sock").unwrap();
+    std::fs::write(&socket, "").unwrap();
     std::fs::write(work.join("rwlayer.img"), "the box's disk").unwrap();
 
     let seen = observe(&work).unwrap();
@@ -60,7 +67,7 @@ fn a_box_whose_owner_died_is_recovery_and_recovers_when_started() {
 
     let started = Lifecycle::begin_start(&work, Arc::new(EventBus::new("mybox"))).expect("an interrupted box can be started again");
     assert_eq!(started.state(), BoxState::Starting);
-    assert!(!work.join("state").join("running.json").exists() && !work.join("net.sock").exists(), "stale files are cleaned up");
+    assert!(!work.join("state").join("running.json").exists() && !socket.exists(), "stale files are cleaned up");
     assert_eq!(std::fs::read_to_string(work.join("rwlayer.img")).unwrap(), "the box's disk", "recovery never touches disks");
 }
 

@@ -243,7 +243,7 @@ impl Policy {
         self.update(|file| {
             file.rules.retain(|r| r.pattern != pattern);
             let id = file.rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-            let rule = Rule { id, pattern: pattern.clone(), action, created: crate::win::local_time() };
+            let rule = Rule { id, pattern: pattern.clone(), action, created: crate::sys::local_time() };
             file.rules.push(rule.clone());
             rule
         })

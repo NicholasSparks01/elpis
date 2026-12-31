@@ -264,4 +264,5 @@ container 172.17.0.1 → bridge in the VM → eth0 → Sailor → <work>\net.soc
 | `ttrpc.rs`, `pb.rs` | ttrpc framing, the Task client, a minimal protobuf codec |
 | `events.rs`, `shimlog.rs`, `stdio.rs` | The event socket, the shim log pipe, container stdio pipes |
 | `hostports.rs`, `unixsock.rs` | Host-port relays and AF_UNIX listeners |
-| `console.rs`, `log.rs`, `win.rs` | Raw console, log lines, Windows process and memory helpers |
+| `console.rs`, `log.rs`, `pipe.rs` | Raw console, log lines, the pipes between the engine, the shim and `attach` |
+| `sys/` | Everything that depends on the host's OS: processes, files, pipes, the console, stored secrets |

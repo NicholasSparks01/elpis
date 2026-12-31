@@ -62,8 +62,7 @@ pub fn guest_files() -> Result<(PathBuf, PathBuf)> {
         if beside.exists() {
             return Ok(beside);
         }
-        let sbx = elpis::session::sbx_libexec().join(sbx_name);
-        if sbx.exists() {
+        if let Some(sbx) = elpis::sys::sbx_libexec().map(|d| d.join(sbx_name)).filter(|p| p.exists()) {
             return Ok(sbx);
         }
         bail!("can't find {name}: set {var} or put it beside elpis-shim.exe (scripts/build-guest.sh --install)")

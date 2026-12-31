@@ -56,6 +56,21 @@ Two backends exist today, both containerd shims driven over ttrpc by `Session`: 
 
 The traits stop where a box stops being the same everywhere. Making and deleting a box's folder (`workdir`) is common to every backend and needs no VM, so it isn't in them, and `exec` is not a method of its own: a running box hands out `Execs`, which also serves terminals and the commands other processes run with `elpis attach`.
 
+## Host operating systems
+
+Boxes run on Windows. The engine and the `elpis` program also build on Linux, as groundwork for running boxes there; the shim doesn't yet.
+
+What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` for what every Unix has, and `linux.rs` for what only Linux has. Nothing else in the engine or the program asks which OS it runs on, and a test enforces that.
+
+| | Windows | Linux |
+|---|---|---|
+| Data folder (without `ELPIS_HOME`) | `%USERPROFILE%\elpis` | `$XDG_DATA_HOME/elpis`, else `~/.local/share/elpis`, made for the user alone |
+| Pipes to the shim | Named pipes | Unix sockets in `$XDG_RUNTIME_DIR/elpis`, else `/tmp/elpis-UID`, which must be the user's own with mode 0700 |
+| A box's sockets | In the box's folder | In a folder there named after a hash of the box's path, which can be too long for a socket |
+| The shim ends with its owner | A kill-on-close job object | A pipe: the engine holds the writing end, and the shim is to exit when it closes |
+| One VM per disk | The disk is opened without sharing | A file lock the shim is to hold |
+| Stored keys and sign-ins | Credential Manager, DPAPI | Not supported yet: storing one fails |
+
 ## Box states
 
 A box's configuration is on disk; what is happening to it is recorded by whoever runs it in `state\lifecycle.json` (the state, when it began, the owning process and, for a failure, why). `elpis::lifecycle::observe` combines the two and checks whether the owner is still alive (the same process, not a later one that was given its id).

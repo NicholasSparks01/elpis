@@ -6,7 +6,7 @@ use crate::TASK_SERVICE;
 use crate::console::{self, RawConsole};
 use crate::log::{Color, Log};
 use crate::pb::{self, Fields, Pb};
-use crate::stdio;
+use crate::{pipe, stdio};
 use crate::ttrpc::Client;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -140,8 +140,8 @@ impl Execs {
         let clock = Instant::now();
         let request = self
             .ids(exec_id)
-            .str(5, &stdio::path(&stdout_name))
-            .str(6, &stdio::path(&stderr_name))
+            .str(5, &pipe::address(&stdout_name)?)
+            .str(6, &pipe::address(&stderr_name)?)
             .msg(7, Self::spec(&process));
         self.call("Exec", request, SHORT).await?;
         let started = self.call("Start", self.ids(exec_id), SHORT).await?;
@@ -196,8 +196,7 @@ impl Execs {
         // With a TTY there's no separate stderr; input and output each get a two-way pipe
         let stdin_name = format!("elpis-io-{}-{exec_id}-stdin", self.id);
         let stdout_name = format!("elpis-io-{}-{exec_id}-stdout", self.id);
-        let stdin = stdio::create_pipe(&stdin_name)?;
-        let mut stdout = stdio::create_pipe(&stdout_name)?;
+        let (stdin, stdout) = (pipe::listen(&stdin_name)?, pipe::listen(&stdout_name)?);
 
         self.log.line(
             exec_id,
@@ -210,12 +209,12 @@ impl Execs {
         let request = self
             .ids(exec_id)
             .bool(3, true)
-            .str(4, &stdio::path(&stdin_name))
-            .str(5, &stdio::path(&stdout_name))
+            .str(4, &pipe::address(&stdin_name)?)
+            .str(5, &pipe::address(&stdout_name)?)
             .msg(7, Self::spec(&process));
         self.call("Exec", request, SHORT).await?;
         self.call("Start", self.ids(exec_id), SHORT).await?;
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::try_join!(stdin.connect(), stdout.connect()) })
+        let (stdin, mut stdout) = tokio::time::timeout(Duration::from_secs(10), async { tokio::try_join!(stdin.accept_one(), stdout.accept_one()) })
             .await
             .context("shim didn't connect the TTY pipes")??;
 

@@ -125,7 +125,7 @@ impl NetStats {
             Action::Deny => e.blocked += 1,
             Action::Ask => {}
         }
-        e.last_seen = crate::win::local_time();
+        e.last_seen = crate::sys::local_time();
         e.last_action = Some(decision.action);
         e.rule = decision.rule.clone();
         drop(h);
@@ -167,7 +167,7 @@ impl NetStats {
             let entry = map.entry(host.to_owned()).or_insert_with(|| Approval {
                 host: host.to_owned(),
                 ports: Default::default(),
-                first_seen: crate::win::local_time(),
+                first_seen: crate::sys::local_time(),
                 attempts: 0,
                 since: Some(Instant::now()),
                 dismissed: false,
@@ -330,7 +330,7 @@ impl NetProbe {
 
 /// `proxy`: the credential proxy for this box, which takes over HTTPS flows to its injection domains.
 pub fn probe(config_path: &Path, work: &Path, log: &Log, proxy: Option<Arc<crate::credproxy::CredProxy>>, events: Arc<EventBus>) -> Result<NetProbe> {
-    let socket_path = work.join("net.sock");
+    let socket_path = crate::sys::socket_path(work, "net.sock")?;
     let id = net_id();
     // Three distinct MACs: the VM's virtio NIC (network.mac == ctr.network.vmmac, the "host link" the
     // shim looks up), the container's interface on the VM's internal bridge (ctr.network.mac), and our
@@ -1026,25 +1026,10 @@ fn learn_names(msg: &[u8], stats: &NetStats) {
 
 /// The host's first configured DNS server (ELPIS_DNS overrides; 1.1.1.1 if none is found).
 fn host_dns() -> SocketAddr {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
     if let Some(ip) = std::env::var("ELPIS_DNS").ok().and_then(|v| v.parse::<IpAddr>().ok()) {
         return (ip, 53).into();
     }
-    unsafe {
-        let mut len: u32 = 0;
-        GetNetworkParams(std::ptr::null_mut(), &mut len);
-        let words = (len.max(size_of::<FIXED_INFO_W2KSP1>() as u32) as usize).div_ceil(8);
-        let mut buf = vec![0u64; words]; // u64 storage keeps the struct's pointers aligned
-        let info = buf.as_mut_ptr() as *mut FIXED_INFO_W2KSP1;
-        if GetNetworkParams(info, &mut len) == 0 {
-            let raw = &(*info).DnsServerList.IpAddress.String;
-            let text: String = raw.iter().take_while(|&&c| c != 0).map(|&c| c as u8 as char).collect();
-            if let Ok(ip) = text.trim().parse::<IpAddr>() {
-                return (ip, 53).into();
-            }
-        }
-    }
-    ([1, 1, 1, 1], 53).into()
+    (crate::sys::dns_server().unwrap_or(Ipv4Addr::new(1, 1, 1, 1).into()), 53).into()
 }
 
 /// With ELPIS_NET_DEBUG set, log IPv4/ARP frames in both directions (hex for ARP).

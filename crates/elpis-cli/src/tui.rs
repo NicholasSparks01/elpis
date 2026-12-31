@@ -19,7 +19,7 @@ use elpis::events::Activity;
 use elpis::netstack::{HostStat, NetProbe, NetStats};
 use elpis::policy::{Action, Policy};
 use elpis::workdir::{self, FsRule, NewBox, Source, Template, WorkDir};
-use elpis::{Color as LogColor, Config, Log, ShimLog, win};
+use elpis::{Color as LogColor, Config, Log, ShimLog, sys};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -32,7 +32,6 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Ta
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::os::windows::process::CommandExt;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -76,7 +75,7 @@ struct Runtime {
     activity: Option<Arc<Activity>>,
     stop: Option<tokio::sync::mpsc::Sender<()>>,
     started: Option<Instant>,
-    sample: Option<win::ProcessSample>,
+    sample: Option<sys::ProcessSample>,
     cpu: f64,
     ram: u64,
     /// Not run by this TUI, but its disk is open in another process (another elpis, or a VM left over)
@@ -605,7 +604,7 @@ impl App {
         self.terminal(&command);
     }
 
-    /// Open an interactive terminal into the running box (Windows Terminal + `elpis attach`).
+    /// Open an interactive terminal into the running box (a new terminal window running `elpis attach`).
     fn terminal(&mut self, command: &str) {
         let Some(entry) = self.current() else { return };
         let (address, work, name) = (entry.rt.lock().unwrap().address.clone(), entry.work.path.clone(), entry.work.name.clone());
@@ -614,21 +613,16 @@ impl App {
             return;
         };
         let Some(run) = std::env::current_exe().ok().filter(|p| p.exists()) else {
-            self.say("elpis.exe has been moved or deleted; restart it", BAD);
+            self.say("the elpis program has been moved or deleted; restart it", BAD);
             return;
         };
-        let spawned = std::process::Command::new("wt.exe")
-            .args(["new-tab", "--title", &format!("elpis: {name}")])
-            .arg(&run)
-            .args(["attach", "--address", &address, "--work"])
-            .arg(&work)
-            // wt.exe splits its own command line on ';' (one tab per part); '\;' is a literal semicolon
-            .args(["--id", &name, "--ns", &name, "--tty", &command.replace(';', r"\;")])
-            .creation_flags(0x0800_0000)
-            .spawn();
-        match spawned {
-            Ok(_) => self.say(format!("opened a terminal into {name}"), GOOD),
-            Err(e) => self.say(format!("couldn't start Windows Terminal: {e}"), BAD),
+        let mut args: Vec<std::ffi::OsString> = ["attach", "--address", &address, "--work"].map(Into::into).into();
+        args.push(work.into());
+        args.extend(["--id", &name, "--ns", &name, "--tty", command].map(Into::into));
+        match sys::open_terminal(&format!("elpis: {name}"), &run, &args) {
+            Some(Ok(())) => self.say(format!("opened a terminal into {name}"), GOOD),
+            Some(Err(e)) => self.say(format!("couldn't open a terminal: {e}"), BAD),
+            None => self.say(format!("in another terminal, run: elpis exec -it {name} sh"), WARN),
         }
     }
 
@@ -820,9 +814,9 @@ impl App {
                 r.elsewhere = matches!(r.status, Status::Stopped | Status::Failed(_)) && workdir::file_busy(&b.work.path.join("rwlayer.img"));
             }
             let Some(pid) = r.shim_pid else { continue };
-            if let Some(now) = win::sample_process(pid) {
+            if let Some(now) = sys::sample_process(pid) {
                 if let Some(prev) = r.sample {
-                    r.cpu = win::cpu_percent(&prev, &now);
+                    r.cpu = sys::cpu_percent(&prev, &now);
                 }
                 r.ram = now.private_bytes;
                 r.sample = Some(now);
@@ -1331,7 +1325,7 @@ impl App {
     fn draw_boxes(&mut self, f: &mut Frame, area: Rect) {
         self.hits.left = Some(area);
         let focused = self.focus == Focus::Boxes;
-        let (total, avail) = win::host_memory();
+        let (total, avail) = sys::host_memory();
         let title = Line::from(vec![" elpis ".bold().fg(ACCENT), format!("· {} running ", self.running_count()).fg(DIM)]);
         let outer = Block::bordered()
             .border_type(BorderType::Rounded)

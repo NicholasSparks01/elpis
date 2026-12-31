@@ -33,15 +33,16 @@ pub mod mkfs;
 pub mod netstack;
 pub mod oauth;
 pub mod pb;
+pub mod pipe;
 pub mod policy;
 pub mod registry;
 pub mod secrets;
 pub mod session;
 pub mod shimlog;
 pub mod stdio;
+pub mod sys;
 pub mod ttrpc;
 pub mod unixsock;
-pub mod win;
 pub mod workdir;
 
 pub use log::{Color, Log};

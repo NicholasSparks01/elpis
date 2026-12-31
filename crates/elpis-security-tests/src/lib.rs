@@ -53,13 +53,13 @@ pub mod vm {
     }
 
     pub fn elpis() -> PathBuf {
-        let exe = target_dir().join("elpis.exe");
+        let exe = target_dir().join(elpis::sys::exe_name("elpis"));
         assert!(exe.exists(), "{} not found: run `cargo build --release` first (or set ELPIS_TARGET_DIR)", exe.display());
         exe
     }
 
     pub fn shim() -> PathBuf {
-        let exe = target_dir().join("elpis-shim.exe");
+        let exe = target_dir().join(elpis::sys::exe_name("elpis-shim"));
         assert!(exe.exists(), "{} not found: run `cargo build --release` and `scripts/build-guest.sh --install` first", exe.display());
         exe
     }

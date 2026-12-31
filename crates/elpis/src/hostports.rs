@@ -74,8 +74,7 @@ pub fn share_policy_bind(config_path: &Path, host_dir: &Path, target: &str) -> R
         .unwrap_or_default();
     binds.retain(|b| b["target"] != target);
     let full = std::path::absolute(host_dir)?.to_string_lossy().into_owned();
-    // C:\x\y -> /c/x/y
-    let guest_subpath = format!("/{}{}", full[..1].to_lowercase(), full[2..].replace('\\', "/"));
+    let guest_subpath = crate::workdir::guest_path(Path::new(&full));
     binds.push(json!({ "source": full, "guestSubpath": guest_subpath, "target": target, "readOnly": false }));
     annotations.insert("io.containerd.nerdbox.policybinds".into(), Value::String(serde_json::to_string(&binds)?));
     std::fs::write(config_path, serde_json::to_string_pretty(&spec)?)?;

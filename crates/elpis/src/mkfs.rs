@@ -5,66 +5,57 @@
 //! else on the host. Otherwise Docker Sandboxes' `mkfs.erofs.exe` and `mkfs.ext4.exe` do it.
 //! `ELPIS_MKFS=vm|sbx` picks one explicitly.
 
+use crate::sys;
 use anyhow::{Context, Result, bail};
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const ERROR_ACCESS_DENIED: i32 = 5;
-const ERROR_SHARING_VIOLATION: i32 = 32;
-
 enum Tool {
-    /// elpis-shim.exe
+    /// elpis's own shim
     Vm(PathBuf),
     /// Docker Sandboxes' libexec folder
     Sbx(PathBuf),
 }
 
-fn tool() -> Tool {
-    let shim = crate::session::elpis_shim();
-    match std::env::var("ELPIS_MKFS").as_deref() {
-        Ok("vm") => Tool::Vm(shim),
-        Ok("sbx") => Tool::Sbx(crate::session::sbx_libexec()),
-        _ if crate::session::own_guest_installed() => Tool::Vm(shim),
-        _ => Tool::Sbx(crate::session::sbx_libexec()),
+fn tool() -> Result<Tool> {
+    let choice = std::env::var("ELPIS_MKFS").unwrap_or_default();
+    if choice == "vm" || (choice != "sbx" && crate::session::own_guest_installed()) {
+        return Ok(Tool::Vm(crate::session::elpis_shim()));
     }
+    // Only where Docker Sandboxes exists
+    sys::sbx_libexec().map(Tool::Sbx).context("making disks needs elpis's guest beside this program; build it with ./scripts/build-guest.sh --install")
 }
 
 fn run(mut cmd: Command, what: &str) -> Result<()> {
     let program = cmd.get_program().to_string_lossy().into_owned();
-    let out = cmd.creation_flags(CREATE_NO_WINDOW).output().with_context(|| format!("running {program}"))?;
+    sys::no_window(&mut cmd);
+    let out = cmd.output().with_context(|| format!("running {program}"))?;
     if !out.status.success() {
         bail!("{what} failed: {}{}", String::from_utf8_lossy(&out.stderr).trim(), String::from_utf8_lossy(&out.stdout).trim());
     }
     Ok(())
 }
 
-/// Held while a shared file is being made; another thread or process making the same one waits for it.
+/// Held while a shared file is being made; another thread or process making the same one waits for it. An interrupted
+/// pull never leaves it locked.
 struct Making {
     path: PathBuf,
     file: Option<std::fs::File>,
 }
 
 impl Making {
-    /// Windows closes the file if its owner dies, so an interrupted pull never leaves it locked.
     fn lock(out: &Path, waiting: &dyn Fn()) -> Result<Self> {
         let path = out.with_extension("lock");
-        let (mut told, mut denied) = (false, 0);
+        let mut told = false;
         loop {
-            match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path) {
-                Ok(file) => return Ok(Self { path, file: Some(file) }),
-                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
-                    if !told {
-                        waiting();
-                        told = true;
-                    }
-                }
-                // What a lock file in the middle of being deleted gives; for longer than that, it's a real refusal
-                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) && denied < 20 => denied += 1,
-                Err(e) => return Err(e).with_context(|| format!("locking {}; check that you can write to its folder", path.display())),
+            let claimed = sys::claim_file(&path).with_context(|| format!("locking {}; check that you can write to its folder", path.display()))?;
+            if claimed.is_some() {
+                return Ok(Self { path, file: claimed });
+            }
+            if !told {
+                waiting();
+                told = true;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -73,9 +64,9 @@ impl Making {
 
 impl Drop for Making {
     fn drop(&mut self) {
-        self.file = None;
-        // Fails if someone waiting has it already, and then it's theirs to delete
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(file) = self.file.take() {
+            sys::release_claim(file, &self.path);
+        }
     }
 }
 
@@ -96,7 +87,7 @@ pub fn make_once(out: &Path, ready: &dyn Fn() -> bool, waiting: &dyn Fn(), make:
 
 /// An OCI layer tar → an erofs image at `out`, with `.wh.` whiteouts turned into overlayfs ones.
 pub fn erofs_from_tar(tar: &Path, out: &Path) -> Result<()> {
-    match tool() {
+    match tool()? {
         Tool::Vm(shim) => {
             let mut cmd = Command::new(shim);
             cmd.args(["mkfs", "erofs"]).arg(tar).arg(out);
@@ -112,7 +103,7 @@ pub fn erofs_from_tar(tar: &Path, out: &Path) -> Result<()> {
 
 /// Formats `disk` (an existing, sized file) as journaled ext4.
 pub fn ext4(disk: &Path, label: &str) -> Result<()> {
-    match tool() {
+    match tool()? {
         Tool::Vm(shim) => {
             let mut cmd = Command::new(shim);
             cmd.args(["mkfs", "ext4"]).arg(disk).arg(label);

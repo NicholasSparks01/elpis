@@ -6,25 +6,28 @@
 
 use crate::log::{Color, Log};
 use crate::session::ShimLog;
-use crate::ttrpc::open_pipe;
+use crate::pipe;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const SKIP: [&str; 8] = ["time", "level", "msg", "version", "trace_id", "namespace", "runtime", "component"];
 
 pub async fn follow(pipe_name: String, level: ShimLog, log: Log) {
-    let address = format!(r"\\.\pipe\{pipe_name}");
-    let pipe = match open_pipe(&address, Duration::from_secs(30)).await {
-        Ok(pipe) => pipe,
+    let open = async {
+        let address = pipe::address(&pipe_name)?;
+        std::io::Result::Ok((pipe::connect(&address, Duration::from_secs(30)).await?, address))
+    };
+    let (stream, address) = match open.await {
+        Ok(open) => open,
         Err(e) => {
-            log.line("shim", Color::Yellow, &format!("could not open log pipe: {e:#}"));
+            log.line("shim", Color::Yellow, &format!("could not open log pipe {pipe_name}: {e}"));
             return;
         }
     };
     if level != ShimLog::Off {
         log.line("shim", Color::Green, &format!("reading log pipe {address}"));
     }
-    let mut lines = BufReader::new(pipe).lines();
+    let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if level != ShimLog::Off {
             print(&line, level == ShimLog::Warn, &log);
