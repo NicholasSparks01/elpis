@@ -1,0 +1,378 @@
+virtio-fs: refuse guest names that aren't a single directory entry.
+
+The FUSE server only checked names for NUL bytes, and the Linux passthrough
+hands them to openat, mkdirat, unlinkat, renameat2 and the like, relative to a
+directory of the share. A guest kernel resolves "." and ".." itself and never
+sends a "/", but a hostile one could send "../x" or "/etc/passwd" and look up,
+make, remove or move host files outside the shared directory, with the rights of
+the user running libkrun. Check every name in the shared server, so that every
+host's passthrough gets it, and answer EINVAL. A symlink's target isn't a name
+and stays unchecked: only the guest resolves it.
+
+diff --git a/src/devices/src/virtio/fs/server.rs b/src/devices/src/virtio/fs/server.rs
+index d4d77b6c..2703fae6 100644
+--- a/src/devices/src/virtio/fs/server.rs
++++ b/src/devices/src/virtio/fs/server.rs
+@@ -197,6 +197,9 @@ impl<F: FileSystem + Sync> Server<F> {
+         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+ 
+         let name = bytes_to_cstr(buf.as_ref())?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
+ 
+         match self
+             .fs
+@@ -312,11 +315,17 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
+ 
++        // The target is not checked: only the guest ever resolves it.
++        let name = bytes_to_cstr(name)?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
+         match self.fs.symlink(
+             Context::from(in_header),
+             bytes_to_cstr(linkname)?,
+             in_header.nodeid.into(),
+-            bytes_to_cstr(name)?,
++            name,
+             extensions,
+         ) {
+             Ok(entry) => {
+@@ -347,10 +356,15 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+ 
++        let name = bytes_to_cstr(name)?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
+         match self.fs.mknod(
+             Context::from(in_header),
+             in_header.nodeid.into(),
+-            bytes_to_cstr(name)?,
++            name,
+             mode,
+             rdev,
+             umask,
+@@ -382,10 +396,15 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+ 
++        let name = bytes_to_cstr(name)?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
+         match self.fs.mkdir(
+             Context::from(in_header),
+             in_header.nodeid.into(),
+-            bytes_to_cstr(name)?,
++            name,
+             mode,
+             umask,
+             extensions,
+@@ -407,11 +426,15 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+ 
+-        match self.fs.unlink(
+-            Context::from(in_header),
+-            in_header.nodeid.into(),
+-            bytes_to_cstr(&name)?,
+-        ) {
++        let name = bytes_to_cstr(&name)?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
++        match self
++            .fs
++            .unlink(Context::from(in_header), in_header.nodeid.into(), name)
++        {
+             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
+             Err(e) => reply_error(e, in_header.unique, w),
+         }
+@@ -425,11 +448,15 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+ 
+-        match self.fs.rmdir(
+-            Context::from(in_header),
+-            in_header.nodeid.into(),
+-            bytes_to_cstr(&name)?,
+-        ) {
++        let name = bytes_to_cstr(&name)?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
++        match self
++            .fs
++            .rmdir(Context::from(in_header), in_header.nodeid.into(), name)
++        {
+             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
+             Err(e) => reply_error(e, in_header.unique, w),
+         }
+@@ -460,13 +487,17 @@ impl<F: FileSystem + Sync> Server<F> {
+             .ok_or(Error::MissingParameter)?;
+ 
+         let (oldname, newname) = buf.split_at(split_pos);
++        let (oldname, newname) = (bytes_to_cstr(oldname)?, bytes_to_cstr(newname)?);
++        if !is_plain_name(oldname) || !is_plain_name(newname) {
++            return reply_error(einval(), in_header.unique, w);
++        }
+ 
+         match self.fs.rename(
+             Context::from(in_header),
+             in_header.nodeid.into(),
+-            bytes_to_cstr(oldname)?,
++            oldname,
+             newdir.into(),
+-            bytes_to_cstr(newname)?,
++            newname,
+             flags,
+         ) {
+             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
+@@ -500,11 +531,16 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+ 
++        let name = bytes_to_cstr(&name)?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
+         match self.fs.link(
+             Context::from(in_header),
+             oldnodeid.into(),
+             in_header.nodeid.into(),
+-            bytes_to_cstr(&name)?,
++            name,
+         ) {
+             Ok(entry) => {
+                 let out = EntryOut::from(entry);
+@@ -1144,12 +1180,17 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+ 
++        let name = bytes_to_cstr(name)?;
++        if !is_plain_name(name) {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
+         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
+ 
+         match self.fs.create(
+             Context::from(in_header),
+             in_header.nodeid.into(),
+-            bytes_to_cstr(name)?,
++            name,
+             mode,
+             kill_priv,
+             flags,
+@@ -1510,6 +1551,14 @@ fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
+     CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
+ }
+ 
++/// Whether a name sent by the guest is a single directory entry. The filesystems resolve names
++/// relative to a host directory, so anything else (`..`, `../x`, `/etc`) would let a hostile
++/// guest reach files outside the shared directory. The guest kernel resolves `.` and `..` itself.
++fn is_plain_name(name: &CStr) -> bool {
++    let name = name.to_bytes();
++    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/')
++}
++
+ fn add_dirent(
+     cursor: &mut Writer,
+     max: u32,
+@@ -1679,3 +1728,185 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
+ 
+     Ok(extensions)
+ }
++
++#[cfg(all(test, target_os = "linux"))]
++mod tests {
++    use std::fs;
++    use std::path::{Path, PathBuf};
++
++    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
++
++    use super::super::descriptor_utils::{DescriptorType, create_descriptor_chain};
++    use super::super::inode_alloc::InodeAllocator;
++    use super::super::passthrough::{Config, PassthroughFs};
++    use super::*;
++
++    const REQUEST: u64 = 0x1000;
++    const REPLY_SIZE: u32 = 0x400;
++
++    /// A share next to files that the guest must not reach.
++    struct Host {
++        dir: PathBuf,
++        server: Server<PassthroughFs>,
++    }
++
++    impl Host {
++        fn new(tag: &str) -> Host {
++            let dir = std::env::temp_dir().join(format!("krun-fs-{tag}-{}", std::process::id()));
++            let _ = fs::remove_dir_all(&dir);
++            fs::create_dir_all(dir.join("share/sub")).unwrap();
++            fs::create_dir(dir.join("empty")).unwrap();
++            fs::write(dir.join("share/inside"), "inside").unwrap();
++            fs::write(dir.join("outside"), "outside").unwrap();
++            let cfg = Config {
++                root_dir: dir.join("share").to_str().unwrap().to_owned(),
++                ..Default::default()
++            };
++            let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
++            fs.init(FsOptions::empty()).unwrap();
++            Host {
++                dir,
++                server: Server::new(fs),
++            }
++        }
++
++        /// Sends one request on the share's root, as a guest kernel would, and returns the
++        /// error in the reply (0 for success).
++        fn send(&self, opcode: Opcode, args: &[u8], names: &[&str]) -> i32 {
++            let mut body = args.to_vec();
++            for name in names {
++                body.extend_from_slice(name.as_bytes());
++                body.push(0);
++            }
++            let header = InHeader {
++                len: (size_of::<InHeader>() + body.len()) as u32,
++                opcode: opcode as u32,
++                unique: 1,
++                nodeid: ROOT_ID,
++                ..Default::default()
++            };
++            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
++            let request = [header.as_slice(), &body].concat();
++            mem.write_slice(&request, GuestAddress(REQUEST)).unwrap();
++            let chain = create_descriptor_chain(
++                &mem,
++                GuestAddress(0),
++                GuestAddress(REQUEST),
++                vec![
++                    (DescriptorType::Readable, request.len() as u32),
++                    (DescriptorType::Writable, REPLY_SIZE),
++                ],
++                0,
++            )
++            .unwrap();
++            let r = Reader::new(&mem, chain.clone()).unwrap();
++            let w = Writer::new(&mem, chain).unwrap();
++            let len = self
++                .server
++                .handle_message(r, w, false, &None, &Arc::new(AtomicI32::new(0)))
++                .expect("a reply");
++            assert!(len >= size_of::<OutHeader>());
++            let reply: OutHeader = mem
++                .read_obj(GuestAddress(REQUEST + request.len() as u64))
++                .unwrap();
++            reply.error
++        }
++    }
++
++    impl Drop for Host {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.dir);
++        }
++    }
++
++    fn refused(error: i32) {
++        assert_eq!(error, -libc::EINVAL);
++    }
++
++    fn missing(path: &Path) {
++        assert!(path.symlink_metadata().is_err(), "{path:?} was made");
++    }
++
++    #[test]
++    fn plain_names_work() {
++        let host = Host::new("plain");
++        assert_eq!(host.send(Opcode::Lookup, &[], &["inside"]), 0);
++        assert_eq!(host.send(Opcode::Lookup, &[], &["..."]), -libc::ENOENT);
++        let rename = RenameIn { newdir: ROOT_ID };
++        let names = ["inside", "..moved"];
++        assert_eq!(host.send(Opcode::Rename, rename.as_slice(), &names), 0);
++        assert!(host.dir.join("share/..moved").exists());
++        // Only the link's own name is checked: what it points at is the guest's to resolve.
++        assert_eq!(host.send(Opcode::Symlink, &[], &["link", "../../x"]), 0);
++    }
++
++    #[test]
++    fn lookup_stays_in_the_share() {
++        let host = Host::new("lookup");
++        let absolute = host.dir.join("outside");
++        for name in [
++            "..",
++            ".",
++            "",
++            "../outside",
++            "sub/../../outside",
++            "sub/",
++            absolute.to_str().unwrap(),
++        ] {
++            assert_eq!(
++                host.send(Opcode::Lookup, &[], &[name]),
++                -libc::EINVAL,
++                "{name:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn nothing_is_made_outside_the_share() {
++        let host = Host::new("make");
++        let made = host.dir.join("made");
++        let mkdir = MkdirIn {
++            mode: 0o755,
++            umask: 0,
++        };
++        refused(host.send(Opcode::Mkdir, mkdir.as_slice(), &["../made"]));
++        missing(&made);
++        let mknod = MknodIn {
++            mode: libc::S_IFREG | 0o644,
++            ..Default::default()
++        };
++        refused(host.send(Opcode::Mknod, mknod.as_slice(), &["../made"]));
++        missing(&made);
++        let create = CreateIn {
++            flags: libc::O_RDWR as u32,
++            mode: 0o644,
++            ..Default::default()
++        };
++        refused(host.send(Opcode::Create, create.as_slice(), &["../made"]));
++        missing(&made);
++        refused(host.send(Opcode::Symlink, &[], &["../made", "target"]));
++        missing(&made);
++        let link = LinkIn { oldnodeid: ROOT_ID };
++        refused(host.send(Opcode::Link, link.as_slice(), &["../made"]));
++        missing(&made);
++    }
++
++    #[test]
++    fn nothing_is_removed_or_moved_outside_the_share() {
++        let host = Host::new("remove");
++        refused(host.send(Opcode::Unlink, &[], &["../outside"]));
++        refused(host.send(Opcode::Rmdir, &[], &["../empty"]));
++        let rename = RenameIn { newdir: ROOT_ID };
++        refused(host.send(Opcode::Rename, rename.as_slice(), &["../outside", "taken"]));
++        refused(host.send(Opcode::Rename, rename.as_slice(), &["inside", "../given"]));
++        let rename2 = Rename2In {
++            newdir: ROOT_ID,
++            ..Default::default()
++        };
++        refused(host.send(Opcode::Rename2, rename2.as_slice(), &["inside", "../given"]));
++        assert!(host.dir.join("outside").exists());
++        assert!(host.dir.join("empty").exists());
++        assert!(host.dir.join("share/inside").exists());
++        missing(&host.dir.join("given"));
++    }
++}

@@ -100,8 +100,8 @@ pub mod vm {
         /// Makes a box from `image` with the given extra `create` arguments.
         pub fn create(tag: &str, image: &str, extra: &[&str]) -> TestBox {
             let name = format!("{tag}-{}", std::process::id());
-            // The shim's sockets are in the box's folder, and Windows takes 107 bytes of path
-            let socket = home().join(&name).join(r"bundle\vm\run_vminitd.sock");
+            // Where the shim's sockets are in the box's folder, their paths are limited to 107 bytes
+            let socket = elpis::sys::shim_socket_path(&home().join(&name), "run_vminitd.sock").unwrap();
             assert!(socket.as_os_str().len() < 108, "{} is too long for a socket: set ELPIS_TEST_HOME to a folder with a shorter path", socket.display());
             let mut args = vec!["create", &name, "--image", image];
             args.extend_from_slice(extra);

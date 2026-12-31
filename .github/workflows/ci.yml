@@ -34,7 +34,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked -- -D clippy::correctness
 
-  # The engine and the elpis program on Linux. The shim is left out: it only builds for Windows so far.
+  # The same on Linux, where the security tests also run libkrun's own for our patches to its shared folders
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -43,14 +43,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # Cargo reads the whole workspace's manifests, the shim's libkrun included
       - name: Fetch libkrun
         run: ./scripts/fetch-libkrun.sh
       - name: Build
-        run: cargo build --release --locked --workspace --exclude elpis-shim
+        run: cargo build --release --locked
       - name: Test
-        run: cargo test --release --locked --workspace --exclude elpis-security-tests --exclude elpis-shim
+        run: cargo test --release --locked --workspace --exclude elpis-security-tests
       - name: Security tests
         run: ./scripts/security-tests.sh
       - name: Clippy
-        run: cargo clippy --release --locked --workspace --exclude elpis-shim -- -D clippy::correctness
+        run: cargo clippy --release --locked -- -D clippy::correctness

@@ -1,12 +1,15 @@
-//! elpis-shim: a containerd shim (v2, ttrpc) that runs the container in a microVM on libkrun over Windows
-//! Hypervisor Platform. A drop-in for sbx's `containerd-shim-nerdbox-v1.exe` + `sailor.dll`: same command
+//! elpis-shim: a containerd shim (v2, ttrpc) that runs the container in a microVM on libkrun, over Windows
+//! Hypervisor Platform or KVM. A drop-in for sbx's `containerd-shim-nerdbox-v1.exe` + `sailor.dll`: same command
 //! line, same Task API on a named pipe, same log pipe, so the elpis engine drives it unchanged.
 //!
 //! What the shim does itself (as containerd/nerdbox's Go shim does): boot the VM with the right disks, shares
 //! and NIC ([`setup`], [`vm`]), give vminitd the bundle and mounts, and turn stdio pipes into vsock streams
 //! ([`streams`]). Every other Task call is forwarded to vminitd, which serves `containerd.task.v3.Task` itself.
+//!
+//! What depends on the host's OS is in [`host`], or in the engine's `sys` where both need it.
 
 mod gpt;
+mod host;
 mod mkfs;
 mod setup;
 mod streams;
@@ -16,11 +19,9 @@ use anyhow::{Context, Result, bail};
 use elpis::pb::{self, Fields, Pb};
 use elpis::ttrpc::{Client, REQUEST, RESPONSE, RpcError, read_frame_async, write_frame_async};
 use std::io::{BufRead, Write};
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
 const TASK: &str = "containerd.task.v3.Task";
 const BUNDLE: &str = "containerd.vminitd.services.bundle.v1.Bundle";
@@ -29,7 +30,6 @@ const VM_EVENTS: &str = "nerdbox.services.vmevents.v1.Events";
 const EVENTS: &str = "containerd.services.events.ttrpc.v1.Events";
 const CLOCK: &str = "containerd.vminitd.services.clock.v1.Clock";
 const SOCKET_FORWARD: &str = "nerdbox.services.socketforward.v1.SocketForward";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // gRPC status codes, as ttrpc carries them
 const UNIMPLEMENTED: u64 = 12;
@@ -67,6 +67,7 @@ fn parse_args() -> Result<Args> {
 }
 
 fn main() {
+    host::prepare_process();
     // Tool actions take plain positional arguments, not containerd's flags
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(action) = argv.first().filter(|a| *a == "mkfs" || *a == "mkfs-vm") {
@@ -93,31 +94,21 @@ fn main() {
 /// containerd's "start": launch the long-lived shim, wait until it serves, print its address, exit.
 fn start(args: &Args) -> Result<()> {
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); // the start options; we don't need them
-    // Our caller waits for our stdout to close; the child must not inherit it
-    unsafe {
-        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-        use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-        for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0);
-        }
-    }
+    host::keep_stdio_to_ourselves();
     let mut serve_args: Vec<String> = args.raw.iter().filter(|a| *a != "start").cloned().collect();
     serve_args.push("serve".into());
-    let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(&serve_args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .context("starting the shim server")?;
+    let mut server = std::process::Command::new(std::env::current_exe()?);
+    server.args(&serve_args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    elpis::sys::no_window(&mut server);
+    let mut child = server.spawn().context("starting the shim server")?;
     let mut line = String::new();
     std::io::BufReader::new(child.stdout.take().context("no stdout")?).read_line(&mut line)?;
     let Some(address) = line.trim().strip_prefix("READY ") else {
         let _ = child.kill();
-        bail!("the shim server didn't start (said {:?}); see vm\\shim.log in the bundle", line.trim());
+        bail!("the shim server didn't start (said {:?}); see shim.log in the bundle's vm folder", line.trim());
     };
-    print!("{}", serde_json::json!({ "version": 3, "address": address, "protocol": "ttrpc" }));
+    // The pid is our addition: once we have exited, the engine can't tell on every OS which process we started
+    print!("{}", serde_json::json!({ "version": 3, "address": address, "protocol": "ttrpc", "pid": child.id() }));
     std::io::stdout().flush()?;
     Ok(())
 }
@@ -162,6 +153,7 @@ fn boot_test() -> Result<()> {
             shares: if flag("BOOT_TEST_NOFS") { Vec::new() } else { p.shares.clone() },
             nics: Vec::new(),
             init_args: Vec::new(),
+            sockets: vm::Sockets::of(&bundle)?,
             state,
         };
         let conn = if in_blocking {
@@ -216,13 +208,11 @@ impl Logger {
 fn logger(namespace: &str, id: &str, state: &std::path::Path) -> Logger {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let file = std::fs::create_dir_all(state).ok().and_then(|_| std::fs::File::create(state.join("shim.log")).ok());
-    let address = format!(r"\\.\pipe\containerd-shim-{namespace}-{id}-log");
+    let name = format!("containerd-shim-{namespace}-{id}-log");
     tokio::spawn(async move {
         // Lines wait in the channel until the engine connects
-        let Ok(mut pipe) = ServerOptions::new().first_pipe_instance(true).create(&address) else { return };
-        if pipe.connect().await.is_err() {
-            return;
-        }
+        let Ok(listener) = elpis::pipe::listen(&name) else { return };
+        let Ok(mut pipe) = listener.accept_one().await else { return };
         use tokio::io::AsyncWriteExt;
         while let Some(line) = rx.recv().await {
             if pipe.write_all(format!("{line}\n").as_bytes()).await.is_err() {
@@ -240,6 +230,7 @@ struct Shim {
     id: String,
     bundle: PathBuf,
     state: PathBuf,
+    sockets: vm::Sockets,
     log: Logger,
     vm: tokio::sync::OnceCell<Arc<Client>>,
     creating: tokio::sync::Mutex<()>,
@@ -252,6 +243,7 @@ struct Shim {
 type Reply = std::result::Result<Vec<u8>, (u64, String)>;
 
 fn serve(args: Args) -> Result<()> {
+    host::end_with_owner();
     let bundle = std::env::current_dir()?;
     let state = bundle.join("vm");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -260,6 +252,7 @@ fn serve(args: Args) -> Result<()> {
         let shim = Arc::new(Shim {
             namespace: args.namespace.clone(),
             id: args.id.clone(),
+            sockets: vm::Sockets::of(&bundle)?,
             bundle,
             state,
             log,
@@ -268,21 +261,20 @@ fn serve(args: Args) -> Result<()> {
             socket_owners: Mutex::new(Vec::new()),
             process: Mutex::new(serde_json::Value::Null),
         });
-        let address = format!(r"\\.\pipe\elpis-shim-{}-{}", args.namespace, args.id);
-        let mut server = ServerOptions::new().first_pipe_instance(true).create(&address).with_context(|| format!("creating {address}"))?;
+        let name = format!("elpis-shim-{}-{}", args.namespace, args.id);
+        let address = elpis::pipe::address(&name)?;
+        let mut server = elpis::pipe::listen(&name).with_context(|| format!("creating {address}"))?;
         println!("READY {address}");
         std::io::stdout().flush()?;
         shim.log.info("shim serving", &[("address", address.clone()), ("pid", std::process::id().to_string())]);
         loop {
-            server.connect().await?;
-            let conn = server;
-            server = ServerOptions::new().create(&address)?;
+            let conn = server.accept().await?;
             tokio::spawn(connection(conn, shim.clone()));
         }
     })
 }
 
-async fn connection(conn: NamedPipeServer, shim: Arc<Shim>) {
+async fn connection(conn: elpis::pipe::ServerStream, shim: Arc<Shim>) {
     let (mut reader, writer) = tokio::io::split(conn);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     while let Ok(Some((stream, kind, data))) = read_frame_async(&mut reader).await {
@@ -394,6 +386,7 @@ impl Shim {
                 shares: p.shares.clone(),
                 nics: p.nics.clone(),
                 init_args: p.init_args.clone(),
+                sockets: shim.sockets.clone(),
                 state: shim.state.clone(),
             };
             let conn = vm::boot(spec, &shim.log)?;
@@ -453,7 +446,7 @@ impl Shim {
     }
 
     async fn stdio(&self, prefix: &str, stdin: &str, stdout: &str, stderr: &str) -> std::result::Result<streams::Stdio, (u64, String)> {
-        let (sock, prefix) = (self.state.join("streaming.sock"), prefix.to_owned());
+        let (sock, prefix) = (self.sockets.stream.clone(), prefix.to_owned());
         let (stdin, stdout, stderr) = (stdin.to_owned(), stdout.to_owned(), stderr.to_owned());
         tokio::task::spawn_blocking(move || streams::forward(&sock, &prefix, &stdin, &stdout, &stderr))
             .await
@@ -551,7 +544,7 @@ impl Shim {
                 let error = match table.get(&forward_id) {
                     None => format!("unknown forward ID: {forward_id}"),
                     Some(host) => {
-                        let (host, sock, sid) = (host.clone(), shim.state.join("streaming.sock"), stream_id.clone());
+                        let (host, sock, sid) = (host.clone(), shim.sockets.stream.clone(), stream_id.clone());
                         match tokio::task::spawn_blocking(move || relay_socket(&host, &sock, &sid)).await {
                             Ok(Ok(())) => String::new(),
                             Ok(Err(e)) => format!("{e:#}"),
@@ -609,7 +602,7 @@ impl Shim {
         Ok(pb::parse(&waited).map(|f| f.u(1)).unwrap_or(u64::MAX))
     }
 
-    /// Keeps the guest's clock right when the host's jumps: after Windows sleeps (the wall clock moves on while
+    /// Keeps the guest's clock right when the host's jumps: after the host sleeps (the wall clock moves on while
     /// this process is frozen) or when someone sets the time. Every 2 s it compares how far the wall clock moved
     /// with how long it slept; a mismatch asks vminitd to resync from virtio-rtc (`Clock/Resync`), as sbx's
     /// shim does on resume.
@@ -623,7 +616,7 @@ impl Shim {
             let mut last = (wall(), std::time::Instant::now());
             let mut last_sync = std::time::Instant::now();
             let mut reason = Some("boot".to_owned());
-            let mut resumed = resume_notifications(&shim.log);
+            let mut resumed = host::resume_notifications(&shim.log);
             loop {
                 if reason.is_none() {
                     tokio::select! {
@@ -679,39 +672,6 @@ impl Shim {
         });
         Ok(Vec::new())
     }
-}
-
-/// Windows resume events (`PBT_APMRESUMEAUTOMATIC`, `PBT_APMRESUMESUSPEND`), from
-/// `PowerRegisterSuspendResumeNotification`, which needs no window. The registration lives as long as the
-/// process; if it fails, the clock-jump watcher still catches most sleeps.
-fn resume_notifications(log: &Logger) -> tokio::sync::mpsc::UnboundedReceiver<()> {
-    use windows_sys::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, PowerRegisterSuspendResumeNotification};
-    use windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
-    const PBT_APMRESUMESUSPEND: u32 = 7;
-    const PBT_APMRESUMEAUTOMATIC: u32 = 18;
-
-    unsafe extern "system" fn on_power(context: *const core::ffi::c_void, kind: u32, _setting: *const core::ffi::c_void) -> u32 {
-        if kind == PBT_APMRESUMEAUTOMATIC || kind == PBT_APMRESUMESUSPEND {
-            // SAFETY: context is the leaked sender below, alive for the whole process
-            let tx = unsafe { &*(context as *const tokio::sync::mpsc::UnboundedSender<()>) };
-            let _ = tx.send(());
-        }
-        0
-    }
-
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let context: &'static tokio::sync::mpsc::UnboundedSender<()> = Box::leak(Box::new(tx));
-    let params: &'static mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
-        Callback: Some(on_power),
-        Context: context as *const _ as *mut core::ffi::c_void,
-    }));
-    let mut handle: *mut core::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: params and its context are leaked, so they outlive the registration
-    let err = unsafe { PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, params as *mut _ as _, &mut handle) };
-    if err != 0 {
-        log.warn("couldn't register for resume notifications", &[("error", err.to_string())]);
-    }
-    rx
 }
 
 /// Dials the host socket, opens vsock stream `stream_id`, and copies both ways on threads (each direction's

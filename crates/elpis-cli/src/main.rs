@@ -880,18 +880,31 @@ async fn exec(args: ExecArgs) -> Result<i32> {
     };
     show.store(true, Ordering::SeqCst);
 
-    let result = if args.tty {
-        let command: Vec<String> = args.command.iter().map(|a| elpis::boxfile::shell_quote(a)).collect();
-        execs.run_tty_with(&command.join(" "), &work.join("exec-session.log"), &opts).await
-    } else {
-        execs.run_argv(&args.command, &opts).await
+    let command = async {
+        if args.tty {
+            let command: Vec<String> = args.command.iter().map(|a| elpis::boxfile::shell_quote(a)).collect();
+            execs.run_tty_with(&command.join(" "), &work.join("exec-session.log"), &opts).await
+        } else {
+            execs.run_argv(&args.command, &opts).await
+        }
+    };
+    // A box started for this command ends with it: asked to stop (Ctrl-C), stop it in order, so it loses no data
+    let stop = async {
+        if session.is_none() || elpis::sys::stop_requested().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let result = tokio::select! {
+        result = command => Some(result),
+        _ = stop => None,
     };
     if let Some(session) = session {
         session.stop().await;
     }
     Ok(match result {
-        Ok(status) => status as i32,
-        Err(e) => {
+        None => 130, // as a shell reports Ctrl-C
+        Some(Ok(status)) => status as i32,
+        Some(Err(e)) => {
             let text = format!("{e:#}");
             eprintln!("elpis: {text}");
             if text.contains("not found") || text.contains("no such file") { 127 } else { 125 }

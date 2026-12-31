@@ -133,6 +133,26 @@ pub fn guest_path(host: &Path) -> String {
     }
 }
 
+/// Refuses a workspace that would cover a part of the system in the box. On Linux a folder has the same path in the box
+/// as on the host, so sharing `/`, `/usr` or something in `/etc` would hide the box's own.
+fn check_workspace(host: &Path, guest: &str) -> Result<()> {
+    const SYSTEM: [&str; 19] =
+        ["bin", "boot", "dev", "etc", "home", "lib", "lib64", "media", "mnt", "opt", "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var"];
+    if !host.is_dir() {
+        bail!("the workspace {} isn't a folder", host.display());
+    }
+    let parts: Vec<&str> = guest.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let covers = match parts[..] {
+        [] => true,
+        [top] => SYSTEM.contains(&top),
+        [top, ..] => ["dev", "etc", "proc", "run", "sys"].contains(&top) || parts.contains(&".."),
+    };
+    if covers {
+        bail!("{} can't be the workspace: it would be {guest} in the box, which the box needs for its own system; share a folder inside it, or another one", host.display());
+    }
+    Ok(())
+}
+
 fn validate_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 40
@@ -334,6 +354,7 @@ fn fill_from_image(work: &Path, new: &NewBox, image: &Image, kit: Option<&Kit>, 
         env.push(format!("{k}={v}"));
     }
     if let Some((host, guest)) = &workspace {
+        check_workspace(host, guest)?;
         env.push(format!("WORKSPACE_DIR={guest}"));
         let binds = json!([{ "guestSubpath": guest, "readOnly": workspace_ro, "source": host.to_string_lossy(), "target": guest }]);
         spec["annotations"][POLICYBINDS] = Value::String(binds.to_string());
@@ -731,7 +752,7 @@ pub fn remove_box(work: &Path) -> Result<()> {
     if file_busy(&work.join("rwlayer.img")) {
         bail!("stop the box first");
     }
-    crate::sys::remove_socket_dir(work);
+    crate::session::remove_traces(work);
     std::fs::remove_dir_all(work)?;
     Ok(())
 }
@@ -777,6 +798,17 @@ mod tests {
     fn new_box(work: &Path, workspace: Option<&str>) -> NewBox {
         let image = Image::default();
         NewBox { workspace: workspace.map(PathBuf::from), ..NewBox::new(work.file_name().unwrap().to_string_lossy(), Source::Image(image)) }
+    }
+
+    #[test]
+    fn a_box_whose_owner_was_killed_is_removed_with_its_sockets() {
+        let work = temp_box("killed");
+        for name in ["events.sock", "net.sock", crate::session::SHIM_SOCKETS[0]] {
+            std::fs::write(crate::sys::socket_path(&work, name).unwrap(), "").unwrap();
+        }
+        let sockets = crate::sys::socket_dir(&work).unwrap();
+        remove_box(&work).unwrap();
+        assert!(!work.exists() && !sockets.join("net.sock").exists());
     }
 
     #[test]
@@ -900,11 +932,12 @@ mod tests {
     fn the_capsule_chooses_where_the_workspace_appears() {
         let work = temp_box("ws");
         let c = launch("  interfaces:\n    workspace: { path: /work, access: ro }\n", Grants::default());
-        fill_from_image(&work, &new_box(&work, Some(r"C:\code\app")), &c.image, None, Some(&c)).unwrap();
+        let shared = temp_box("shared").to_string_lossy().into_owned();
+        fill_from_image(&work, &new_box(&work, Some(&shared)), &c.image, None, Some(&c)).unwrap();
         let spec = read_spec(&work).unwrap();
         let binds: Vec<Value> = serde_json::from_str(spec["annotations"][POLICYBINDS].as_str().unwrap()).unwrap();
         assert_eq!((binds[0]["target"].as_str(), binds[0]["readOnly"].as_bool()), (Some("/work"), Some(true)));
-        assert_eq!(binds[0]["source"], r"C:\code\app");
+        assert_eq!(binds[0]["source"], shared.as_str());
         assert_eq!(BoxFile::load(&work).unwrap().workspace.as_deref(), Some("/work"));
         assert_eq!(spec["process"]["cwd"], "/work");
     }
@@ -940,5 +973,20 @@ mod tests {
     fn guest_paths() {
         assert_eq!(guest_path(Path::new(r"E:\Project")), "/e/Project");
         assert_eq!(guest_path(Path::new(r"C:\Users\me\code\")), "/c/Users/me/code");
+    }
+
+    #[test]
+    fn a_workspace_never_covers_the_boxs_own_system() {
+        let dir = elpis_testdir::temp_dir("workspace");
+        for guest in ["/", "//", "/home", "/usr/", "/./etc", "/etc/ssl", "/proc/1", "/run/user/1000/x", "/dev/shm", "/home/../etc"] {
+            assert!(check_workspace(&dir, guest).is_err(), "{guest}");
+        }
+        for guest in ["/home/me/code", "/e/", "/e/Project", "/tmp/x", "/data", "/etcetera/x"] {
+            check_workspace(&dir, guest).unwrap();
+        }
+        let file = dir.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(check_workspace(&file, "/home/me/file").unwrap_err().to_string().contains("isn't a folder"));
+        assert!(check_workspace(&dir.join("missing"), "/home/me/x").is_err());
     }
 }

@@ -11,6 +11,8 @@ use tokio::net::{UnixListener, UnixStream};
 /// What the listening side gets for each client.
 pub type ServerStream = UnixStream;
 pub type ClientStream = UnixStream;
+/// A client that blocks, for plain threads.
+pub type BlockingStream = std::os::unix::net::UnixStream;
 
 pub fn address(name: &str) -> io::Result<String> {
     Ok(runtime_dir()?.join(format!("{}.pipe", short_name(name.as_bytes()))).to_string_lossy().into_owned())
@@ -37,6 +39,11 @@ impl Listener {
     pub async fn accept_one(self) -> io::Result<ServerStream> {
         Ok(self.socket.accept().await?.0)
     }
+
+    /// Waits for the next client.
+    pub async fn accept(&mut self) -> io::Result<ServerStream> {
+        Ok(self.socket.accept().await?.0)
+    }
 }
 
 impl Drop for Listener {
@@ -45,15 +52,34 @@ impl Drop for Listener {
     }
 }
 
+/// Clears up after a listener that ended without doing so itself.
+pub fn remove(address: &str) {
+    let _ = std::fs::remove_file(address);
+}
+
+/// Whether a pipe that couldn't be opened may only not be there yet.
+fn not_yet(e: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionRefused, NotFound, WouldBlock};
+    matches!(e.kind(), NotFound | ConnectionRefused | WouldBlock)
+}
+
 /// Opens a pipe, retrying while nobody listens there yet.
 pub async fn connect(address: &str, patience: Duration) -> io::Result<ClientStream> {
-    use io::ErrorKind::{ConnectionRefused, NotFound, WouldBlock};
     let started = Instant::now();
     loop {
         match UnixStream::connect(address).await {
-            Err(e) if matches!(e.kind(), NotFound | ConnectionRefused | WouldBlock) && started.elapsed() < patience => {
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
+            Err(e) if not_yet(&e) && started.elapsed() < patience => tokio::time::sleep(Duration::from_millis(50)).await,
+            done => return done,
+        }
+    }
+}
+
+/// [`connect`] for a thread that may block.
+pub fn open(address: &str, patience: Duration) -> io::Result<BlockingStream> {
+    let started = Instant::now();
+    loop {
+        match BlockingStream::connect(address) {
+            Err(e) if not_yet(&e) && started.elapsed() < patience => std::thread::sleep(Duration::from_millis(20)),
             done => return done,
         }
     }

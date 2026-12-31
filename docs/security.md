@@ -6,7 +6,7 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 
 **Assumed hostile:** everything inside the box: the agent, the code it writes and runs, packages it installs, containers it starts with Docker inside, and any prompt injection that steers it.
 
-**Trusted:** the Windows host and your account, the Elpis binaries, the guest kernel and rootfs you built, libkrun, WHP, and the images and kits you chose to run (their content is untrusted at runtime but you chose the supply).
+**Trusted:** the host (Windows or Linux) and your account, the Elpis binaries, the guest kernel and rootfs you built, libkrun, WHP or KVM, and the images and kits you chose to run (their content is untrusted at runtime but you chose the supply).
 
 **Goal:** hostile code in a box can't read or change host files beyond what you shared, can't reach network destinations the policy forbids, and can't obtain the API keys and sign-in tokens the proxy holds.
 
@@ -14,8 +14,8 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 
 | Boundary | Mechanism |
 |---|---|
-| **Hardware virtualization** | Each box is its own VM under Windows Hypervisor Platform with its own Linux kernel. A kernel exploit inside the box gives control of that VM, not the host. |
-| **VMM process** | libkrun runs inside `elpis-shim.exe`, a normal user-mode process with your account's rights. Its device emulation (virtio-blk, -fs, -net, -vsock) is the main attack surface reachable from the guest. |
+| **Hardware virtualization** | Each box is its own VM under Windows Hypervisor Platform, or KVM on Linux, with its own Linux kernel. A kernel exploit inside the box gives control of that VM, not the host. |
+| **VMM process** | libkrun runs inside `elpis-shim`, a normal user-mode process with your account's rights. Its device emulation (virtio-blk, -fs, -net, -vsock) is the main attack surface reachable from the guest. |
 | **Files** | The box sees only its own disks and the folders you share. Shares are read-write unless you mark them read-only (TUI filesystem rules). Shares give the box whatever access your account has to that folder. |
 | **Network** | The box has no raw network access; the host stack makes each connection for it after a policy check ([Networking](networking.md)). |
 | **Credentials** | Keys stay in Credential Manager and sign-in tokens in an encrypted file. Both are added outside the box, only for boxes you granted them to ([Credentials](credentials.md)). |
@@ -32,7 +32,8 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 - **The proxy CA key is on disk.** `%USERPROFILE%\elpis\proxy\ca.key.pem` is trusted by every box for intercepted domains. Protect it like any credential.
 - **Published ports** listen on loopback by default. Binding to `0.0.0.0` exposes the box's service to your network.
 - **Templates and box folders hold whatever the box held**, including tokens from signing in inside an agent, unless Elpis keeps that sign-in.
-- **Shared-folder file names are restricted.** The shim refuses names containing `:`, `\` or control characters, or carrying a drive or path prefix, so a box can't step outside a share or into NTFS alternate data streams. Shims built before libkrun patch 0006 did not: a box could pass a host path such as `C:` or `\\?\C:\...` as a single file name and reach files outside the share. Rebuild if you run an older shim.
+- **Shared-folder file names are restricted.** The shim refuses names containing `:`, `\` or control characters, or carrying a drive or path prefix, so a box can't step outside a share or into NTFS alternate data streams. Shims built before libkrun patch 0006 did not: a box could pass a host path such as `C:` or `\\?\C:\...` as a single file name and reach files outside the share. Rebuild if you run an older shim. On every host, libkrun itself refuses names that aren't a single directory entry (patch 0010): on Linux, `../x` or `/etc/passwd` from a hostile guest kernel would otherwise reach files outside the share.
+- **On Linux, what a box writes to a shared folder belongs to you**, whichever user in the box wrote it, so the box can't leave setuid or setgid programs or device nodes there: those bits are dropped and the nodes refused (patch 0011).
 - **Elpis's own processes run as you.** They are not sandboxed; a vulnerability in the shim's device emulation or in the engine's handling of guest data (network frames, ttrpc messages, stream data) would run code with your rights. Keep the build current.
 - **Images and kits from registries** are pulled over TLS and verified by digest, but their content is only as trustworthy as their publisher.
 - **Capsules ask; you grant.** `capsule run` shows what a Capsule requests (network hosts, access to the Windows host) and creates the box only after you approve (or pass `--yes`). The box's network policy is then default `deny` plus an allow rule per granted host. A Capsule's credential requests are not injected yet, and `capsule.lock` in the box folder records what was requested and granted. The Capsule's own code (its install and startup steps, and its payload) still runs inside the box with whatever you granted, so read what you run.
@@ -47,5 +48,5 @@ Besides the unit tests, a separate suite plays the attacker against each boundar
 ## Not in scope
 
 - Protection against a compromised host or administrator.
-- Side channels between VMs on the same CPU beyond what WHP provides.
+- Side channels between VMs on the same CPU beyond what the hypervisor provides.
 - Denial of service against the host by a box using its CPU, memory and disk allocation (boxes are sized, but not otherwise throttled). The network stack does bound what a box can take through it (connections, UDP sockets, queued data, pending prompts, idle time; see [Limits](networking.md#limits)). Not yet limited: CPU scheduling priority, a cap on concurrently running boxes, and disk quotas on a box's writable layer and Docker disk beyond their configured sizes.

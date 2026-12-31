@@ -1,7 +1,7 @@
 use elpis_security_tests::temp_dir;
 use elpis_security_tests::vm::TestBox;
 
-const IGNORE: &str = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)";
+const IGNORE: &str = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)";
 
 /// The folder `dir` appears at inside the box.
 fn guest_path(dir: &std::path::Path) -> String {
@@ -9,7 +9,7 @@ fn guest_path(dir: &std::path::Path) -> String {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_folder_that_was_not_shared_cannot_be_found_from_inside() {
     let _ = IGNORE;
     let shared = temp_dir("shared");
@@ -34,7 +34,7 @@ fn a_folder_that_was_not_shared_cannot_be_found_from_inside() {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_read_only_share_cannot_be_written_from_inside() {
     let shared = temp_dir("ro-share");
     std::fs::write(shared.join("keep.txt"), "original").unwrap();
@@ -70,7 +70,7 @@ fn a_read_only_share_cannot_be_written_from_inside() {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_renamed_file_is_not_confused_with_what_took_its_name() {
     let shared = temp_dir("rename");
     let b = TestBox::create("fs-rename", "alpine:3.20", &["--workspace", &shared.to_string_lossy()]);
@@ -89,7 +89,7 @@ fn a_renamed_file_is_not_confused_with_what_took_its_name() {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_file_is_still_reached_after_one_of_its_links_is_removed() {
     let shared = temp_dir("unlink");
     let b = TestBox::create("fs-unlink", "alpine:3.20", &["--workspace", &shared.to_string_lossy()]);
@@ -107,7 +107,7 @@ fn a_file_is_still_reached_after_one_of_its_links_is_removed() {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_file_is_not_confused_with_what_replaced_one_of_its_links() {
     let shared = temp_dir("replace");
     let b = TestBox::create("fs-replace", "alpine:3.20", &["--workspace", &shared.to_string_lossy()]);
@@ -117,6 +117,28 @@ fn a_file_is_not_confused_with_what_replaced_one_of_its_links() {
     assert_eq!(code, 0, "using a file after replacing one of its links failed: {out}");
     let read = |name: &str| std::fs::read_to_string(shared.join(name)).unwrap();
     assert_eq!((read("linked").trim(), read("b").trim()), ("first", "second"), "the wrong file was linked");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "boots a VM: needs KVM, the guest built and `cargo build --release` (see the crate README)"]
+fn what_a_box_writes_is_yours_and_never_setuid() {
+    use std::os::unix::fs::MetadataExt;
+    let shared = temp_dir("owner");
+    let b = TestBox::create("fs-owner", "alpine:3.20", &["--workspace", &shared.to_string_lossy()]);
+    let at = guest_path(&shared);
+    // A box user with a uid you don't have, and the box's root
+    let (out, code) = b.sh(&format!(
+        "set -e; cd {at}; adduser -D -u 54321 dev; su dev -c 'mkdir d; cp /bin/busybox d/dev; chmod 6755 d/dev; test -O d/dev'; \
+         cp /bin/busybox root; chown 54321:54321 root; chmod 6755 root; ! mknod null c 1 3"
+    ));
+    assert_eq!(code, 0, "using the share as another user failed: {out}");
+    let me = std::fs::metadata(&*shared).unwrap().uid();
+    for name in ["d/dev", "root"] {
+        let meta = std::fs::metadata(shared.join(name)).unwrap();
+        assert_eq!((meta.uid(), meta.mode() & 0o7777), (me, 0o755), "{name}");
+    }
+    assert!(!shared.join("null").exists(), "the box made a device node");
 }
 
 #[test]

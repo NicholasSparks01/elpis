@@ -1,7 +1,7 @@
 //! Named two-way byte pipes between the engine, the shim and `elpis attach`: Windows named pipes, or Unix sockets in
 //! a folder only this user can open.
 
-pub use crate::sys::pipe::{ClientStream, Listener, ServerStream, address, connect, listen};
+pub use crate::sys::pipe::{BlockingStream, ClientStream, Listener, ServerStream, address, connect, listen, open, remove};
 
 #[cfg(test)]
 mod tests {
@@ -33,5 +33,36 @@ mod tests {
         drop(server);
         assert!(listen(&name).is_ok(), "the name is free again");
         assert!(connect(&address(&name).unwrap(), Duration::ZERO).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_listener_can_serve_several_clients_at_once() {
+        use std::io::{Read, Write};
+        let name = format!("elpis-test-many-{}", std::process::id());
+        let mut listener = listen(&name).unwrap();
+        let clients: Vec<_> = (0..3u8)
+            .map(|n| {
+                let at = address(&name).unwrap();
+                std::thread::spawn(move || {
+                    let mut c = open(&at, Duration::from_secs(5)).unwrap();
+                    c.write_all(&[n]).unwrap();
+                    let mut got = [0u8; 1];
+                    c.read_exact(&mut got).unwrap();
+                    assert_eq!(got[0], n + 10);
+                })
+            })
+            .collect();
+        // None is answered until all are in, so none waits for another to leave
+        let mut open = Vec::new();
+        for _ in 0..3 {
+            let mut s = listener.accept().await.unwrap();
+            let mut n = [0u8; 1];
+            s.read_exact(&mut n).await.unwrap();
+            open.push((s, n[0]));
+        }
+        for (s, n) in &mut open {
+            s.write_all(&[*n + 10]).await.unwrap();
+        }
+        tokio::task::spawn_blocking(|| clients.into_iter().for_each(|c| c.join().unwrap())).await.unwrap();
     }
 }

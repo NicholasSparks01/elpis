@@ -7,13 +7,9 @@ use std::net::TcpListener;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-/// Working set of a process, in MB, through PowerShell (the VM tests only run on Windows).
-fn working_set_mb(pid: u32) -> Option<u64> {
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &format!("[math]::Round((Get-Process -Id {pid}).WorkingSet64 / 1MB)")])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+/// A process's own memory, in MB.
+fn memory_mb(pid: u32) -> Option<u64> {
+    Some(elpis::sys::sample_process(pid)?.private_bytes as u64 / (1 << 20))
 }
 
 /// Runs `script` in a box whose policy allows the host's `port`, as an `elpis exec` process we can measure,
@@ -22,12 +18,12 @@ fn growth_during(b: &TestBox, port: u16, script: &str, seconds: u64) -> u64 {
     assert!(vm::run(&["policy", "--work", &b.work().to_string_lossy(), "allow", &format!("host.docker.internal:{port}")]).status.success());
     let mut owner = vm::command().args(["exec", &b.name, "--", "sh", "-c", script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(20)); // boot and connect
-    let before = working_set_mb(owner.id()).expect("measuring the owner process");
+    let before = memory_mb(owner.id()).expect("measuring the owner process");
     let mut peak = before;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(Duration::from_secs(2));
-        peak = peak.max(working_set_mb(owner.id()).unwrap_or(peak));
+        peak = peak.max(memory_mb(owner.id()).unwrap_or(peak));
     }
     let _ = owner.kill();
     let _ = owner.wait();
@@ -37,7 +33,7 @@ fn growth_during(b: &TestBox, port: u16, script: &str, seconds: u64) -> u64 {
 const LIMIT_MB: u64 = 256;
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_guest_sending_to_a_remote_that_never_reads_cannot_grow_host_memory() {
     let b = TestBox::create("up", "alpine:3.20", &["--network", "deny"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -58,7 +54,7 @@ fn a_guest_sending_to_a_remote_that_never_reads_cannot_grow_host_memory() {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_remote_sending_to_a_guest_that_never_reads_cannot_grow_host_memory() {
     let b = TestBox::create("down", "alpine:3.20", &["--network", "deny"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -84,7 +80,7 @@ fn a_remote_sending_to_a_guest_that_never_reads_cannot_grow_host_memory() {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_guest_opening_thousands_of_connections_is_held_to_the_limit() {
     let b = TestBox::create("conns", "alpine:3.20", &["--network", "allow"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
