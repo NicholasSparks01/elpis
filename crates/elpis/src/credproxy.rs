@@ -21,6 +21,7 @@
 use crate::credgrants::Grants;
 use crate::kits::{Kit, OAuthSpec};
 use crate::log::{Color, Log};
+use crate::netstack::Guest;
 use crate::oauth::{self, TokenRequest, TokenStore};
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -31,8 +32,8 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -244,25 +245,20 @@ impl CredProxy {
     /// Takes over a flow from the box to `real`, an address it looked up under each of `hosts` (names we add a
     /// credential for): TLS in from the box, TLS out to the host, request heads rewritten in between. An address can
     /// be shared, so the name the box asks for in its TLS hello decides which host this is; if that's none of `hosts`,
-    /// the flow is relayed as it is, without a credential. Runs until either side is done. `queued` counts the bytes
-    /// the stack hasn't taken yet, as in the plain relay.
-    #[allow(clippy::too_many_arguments)]
+    /// the flow is relayed as it is, without a credential. Runs until either side is done.
     pub fn intercept(
         self: Arc<Self>,
         real: SocketAddr,
         hosts: Vec<String>,
-        from_guest: Receiver<Vec<u8>>,
-        to_guest: Sender<Vec<u8>>,
-        done: Arc<AtomicBool>,
-        queued: Arc<AtomicUsize>,
+        guest: Guest,
         log: Log,
     ) {
-        let (hello, first, rest) = match read_hello(&from_guest, &to_guest, &queued) {
+        let (hello, first, rest) = match read_hello(&guest) {
             Ok(Some(h)) => h,
-            Ok(None) => return done.store(true, Ordering::SeqCst),
+            Ok(None) => return guest.done.store(true, Ordering::SeqCst),
             Err(e) => {
                 log.line("proxy", Color::Yellow, &format!("{}: {e:#}", hosts.join(", ")));
-                return done.store(true, Ordering::SeqCst);
+                return guest.done.store(true, Ordering::SeqCst);
             }
         };
         let asked = hello.client_hello().server_name().unwrap_or_default().to_owned();
@@ -271,8 +267,8 @@ impl CredProxy {
             log.line("proxy", Color::Cyan, &format!("the box asked for {asked} at an address it also resolved for {}; relayed without a credential", hosts.join(", ")));
             let stream = TcpStream::connect_timeout(&real, Duration::from_secs(10)).and_then(|mut s| s.write_all(&first).map(|()| s));
             return match stream {
-                Ok(s) => crate::netstack::bridge(s, from_guest, to_guest, done, queued),
-                Err(_) => done.store(true, Ordering::SeqCst),
+                Ok(s) => crate::netstack::bridge(s, guest),
+                Err(_) => guest.done.store(true, Ordering::SeqCst),
             };
         };
         let result = hello.into_connection(self.server.clone()).map_err(|(e, _)| anyhow::anyhow!("TLS from the box failed ({e})"));
@@ -284,14 +280,13 @@ impl CredProxy {
             }
             Ok(server)
         });
-        if let Err(e) = started.and_then(|server| self.run(real, &host, server, from_guest, &to_guest, &queued, &log)) {
+        if let Err(e) = started.and_then(|server| self.run(real, &host, server, &guest, &log)) {
             log.line("proxy", Color::Yellow, &format!("{host}: {e:#}"));
         }
-        done.store(true, Ordering::SeqCst);
+        guest.done.store(true, Ordering::SeqCst);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run(self: &Arc<Self>, real: SocketAddr, host: &str, mut server: ServerConnection, from_guest: Receiver<Vec<u8>>, to_guest: &Sender<Vec<u8>>, queued: &AtomicUsize, log: &Log) -> Result<()> {
+    fn run(self: &Arc<Self>, real: SocketAddr, host: &str, mut server: ServerConnection, guest: &Guest, log: &Log) -> Result<()> {
         let name = ServerName::try_from(host.to_owned()).context("bad host name")?;
         let dial = || -> Result<(TcpStream, ClientConnection)> {
             let upstream = TcpStream::connect_timeout(&real, Duration::from_secs(10)).context("connecting")?;
@@ -303,7 +298,7 @@ impl CredProxy {
         let mut sent = false;
         let mut requests = self.rewriter(host);
         let mut buf = vec![0u8; 32 * 1024];
-        let (mut guest_eof, mut upstream_eof, mut reaped) = (false, false, false);
+        let (mut guest_eof, mut upstream_eof) = (false, false);
         let mut reported: Vec<Used> = Vec::new();
         // A token answer, held until it's all here; then the connection ends
         let mut answer = Vec::new();
@@ -312,13 +307,13 @@ impl CredProxy {
         loop {
             // box → proxy (TLS records from the box)
             loop {
-                match from_guest.try_recv() {
+                match guest.from.try_recv() {
                     Ok(data) => {
                         let mut slice = data.as_slice();
                         while !slice.is_empty() {
                             server.read_tls(&mut slice)?;
                             if let Err(e) = server.process_new_packets() {
-                                let _ = flush_server(&mut server, to_guest, queued);
+                                let _ = flush_server(&mut server, guest);
                                 bail!("TLS from the box failed ({e}); is elpis's CA trusted in the box?");
                             }
                             // Read from the box's first hello; a second one (a retry) must not name another host
@@ -329,7 +324,7 @@ impl CredProxy {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        (guest_eof, reaped) = (true, true);
+                        guest_eof = true;
                         break;
                     }
                 }
@@ -386,9 +381,9 @@ impl CredProxy {
 
             // upstream → proxy, but not while the box hasn't taken what's already queued: a box that doesn't read must
             // not make the host buffer an endless download
-            let stalled = requests.capture.is_none() && queued.load(Ordering::SeqCst) >= crate::netstack::DOWNLOAD_QUEUE;
+            let stalled = requests.capture.is_none() && guest.queued.load(Ordering::SeqCst) >= crate::netstack::DOWNLOAD_QUEUE;
             if stalled {
-                if reaped {
+                if guest.gone() {
                     return Ok(()); // nobody is left to take it
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -430,7 +425,7 @@ impl CredProxy {
             if upstream_eof || closing {
                 server.send_close_notify();
             }
-            if !flush_server(&mut server, to_guest, queued) && requests.capture.is_none() {
+            if !flush_server(&mut server, guest) && requests.capture.is_none() {
                 return Ok(()); // the flow was reaped
             }
             if closing && !server.wants_write() {
@@ -443,7 +438,7 @@ impl CredProxy {
             if guest_eof && !client.wants_write() && upstream_eof {
                 return Ok(());
             }
-            if guest_eof && !server.is_handshaking() && server.wants_read() && requests.idle() && from_guest_gone(&from_guest) {
+            if guest_eof && !server.is_handshaking() && server.wants_read() && requests.idle() && guest.gone() {
                 // the box is gone and nothing is in flight
                 return Ok(());
             }
@@ -479,11 +474,11 @@ impl CredProxy {
 type Hello = (rustls::server::Accepted, Vec<u8>, Vec<u8>);
 
 /// Reads the box's TLS hello. `None` if the box went away or never sent one.
-fn read_hello(from_guest: &Receiver<Vec<u8>>, to_guest: &Sender<Vec<u8>>, queued: &AtomicUsize) -> Result<Option<Hello>> {
+fn read_hello(guest: &Guest) -> Result<Option<Hello>> {
     let mut acceptor = Acceptor::default();
     let mut first = Vec::new();
     loop {
-        let Ok(data) = from_guest.recv_timeout(Duration::from_secs(60)) else { return Ok(None) };
+        let Ok(data) = guest.from.recv_timeout(Duration::from_secs(60)) else { return Ok(None) };
         first.extend_from_slice(&data);
         let mut slice = data.as_slice();
         while !slice.is_empty() {
@@ -494,8 +489,8 @@ fn read_hello(from_guest: &Receiver<Vec<u8>>, to_guest: &Sender<Vec<u8>>, queued
                 Err((e, mut alert)) => {
                     let mut out = Vec::new();
                     let _ = alert.write_all(&mut out);
-                    queued.fetch_add(out.len(), Ordering::SeqCst);
-                    let _ = to_guest.send(out);
+                    guest.queued.fetch_add(out.len(), Ordering::SeqCst);
+                    let _ = guest.to.send(out);
                     bail!("the box didn't start TLS properly ({e})");
                 }
             }
@@ -503,20 +498,16 @@ fn read_hello(from_guest: &Receiver<Vec<u8>>, to_guest: &Sender<Vec<u8>>, queued
     }
 }
 
-fn from_guest_gone(rx: &Receiver<Vec<u8>>) -> bool {
-    matches!(rx.try_recv(), Err(TryRecvError::Disconnected))
-}
-
 /// Sends the TLS records the box-side session has queued; false if the flow is gone.
-fn flush_server(server: &mut ServerConnection, to_guest: &Sender<Vec<u8>>, queued: &AtomicUsize) -> bool {
+fn flush_server(server: &mut ServerConnection, guest: &Guest) -> bool {
     while server.wants_write() {
         let mut out = Vec::new();
         if server.write_tls(&mut out).is_err() {
             return false;
         }
         if !out.is_empty() {
-            queued.fetch_add(out.len(), Ordering::SeqCst);
-            if to_guest.send(out).is_err() {
+            guest.queued.fetch_add(out.len(), Ordering::SeqCst);
+            if guest.to.send(out).is_err() {
                 return false;
             }
         }
@@ -1178,6 +1169,7 @@ mod tests {
     use elpis_testdir::temp_dir;
 
     use crate::oauth::Tokens;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use crate::oauth::tests::MapStore;
 
     fn sign_in() -> SignIn {
@@ -1263,17 +1255,15 @@ mod tests {
 
     /// The box's side of a flow, as the network stack would drive it: what it reads leaves the queue.
     struct GuestPipe {
-        to_proxy: std::sync::mpsc::SyncSender<Vec<u8>>,
-        from_proxy: Receiver<Vec<u8>>,
-        queued: Arc<AtomicUsize>,
+        link: crate::netstack::Link,
         left: Vec<u8>,
     }
 
     impl Read for GuestPipe {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             if self.left.is_empty() {
-                let Ok(data) = self.from_proxy.recv_timeout(Duration::from_secs(10)) else { return Ok(0) };
-                self.queued.fetch_sub(data.len(), Ordering::SeqCst);
+                let Ok(data) = self.link.from_real.recv_timeout(Duration::from_secs(10)) else { return Ok(0) };
+                self.link.queued.fetch_sub(data.len(), Ordering::SeqCst);
                 self.left = data;
             }
             let n = buf.len().min(self.left.len());
@@ -1285,7 +1275,7 @@ mod tests {
 
     impl Write for GuestPipe {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.to_proxy.send(buf.to_vec()).map_err(|_| ErrorKind::BrokenPipe)?;
+            self.link.to_real.send(buf.to_vec()).map_err(|_| ErrorKind::BrokenPipe)?;
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -1346,12 +1336,11 @@ mod tests {
 
     /// A TLS connection from the box to `real`, which it resolved under `names`, asking for `name` and trusting `trust`.
     fn connect(proxy: &Arc<CredProxy>, real: SocketAddr, names: &[&str], name: &str, trust: Arc<ClientConfig>) -> (Guest, Arc<AtomicUsize>, Arc<AtomicBool>) {
-        let (to_proxy, from_guest) = std::sync::mpsc::sync_channel(16);
-        let (to_guest, from_proxy) = std::sync::mpsc::channel();
-        let (done, queued) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-        let (p, d, q, names) = (proxy.clone(), done.clone(), queued.clone(), names.iter().map(|n| (*n).to_owned()).collect());
-        std::thread::spawn(move || p.intercept(real, names, from_guest, to_guest, d, q, Log::new(|_| {})));
-        let pipe = GuestPipe { to_proxy, from_proxy, queued: queued.clone(), left: Vec::new() };
+        let (link, guest) = crate::netstack::link();
+        let (done, queued) = (link.done.clone(), link.queued.clone());
+        let (p, names) = (proxy.clone(), names.iter().map(|n| (*n).to_owned()).collect());
+        std::thread::spawn(move || p.intercept(real, names, guest, Log::new(|_| {})));
+        let pipe = GuestPipe { link, left: Vec::new() };
         (rustls::StreamOwned::new(ClientConnection::new(trust, ServerName::try_from(name.to_owned()).unwrap()).unwrap(), pipe), queued, done)
     }
 

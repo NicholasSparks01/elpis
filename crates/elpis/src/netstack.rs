@@ -36,7 +36,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -396,11 +396,7 @@ impl Drop for NetProbe {
 struct Flow {
     handle: SocketHandle,
     host: String,
-    to_real: SyncSender<Vec<u8>>,
-    from_real: Receiver<Vec<u8>>,
-    /// Bytes the worker has queued for the guest that the stack hasn't taken yet
-    queued: Arc<AtomicUsize>,
-    done: Arc<AtomicBool>,
+    link: Link,
     pending: Vec<u8>, // bytes pulled from the worker that didn't fit in one smoltcp send
     half_closed: bool,
     /// Denied by policy: the listener exists only to answer the SYN with a reset
@@ -612,12 +608,9 @@ fn open_flow(
 
     // The gateway address stands for the Windows host (host.docker.internal), like Docker's convention
     let real = if key.2 == GATEWAY_V4 { SocketAddr::from(([127, 0, 0, 1], dst.port())) } else { dst };
-    let (to_real_tx, to_real_rx) = sync_channel::<Vec<u8>>(UPLOAD_QUEUE);
-    let (from_real_tx, from_real_rx) = channel::<Vec<u8>>();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicBool::new(blocked));
+    let (link, guest) = link();
     if !blocked {
-        let (wdone, wlog, whost, wqueued) = (done.clone(), log.clone(), host.clone(), queued.clone());
+        let (wlog, whost) = (log.clone(), host.clone());
         // HTTPS to an address the box looked up under names we add a credential for: the proxy takes the flow, and
         // goes by which of them the box then asks for (the address may be shared)
         let intercept = proxy
@@ -627,10 +620,10 @@ fn open_flow(
         match intercept {
             Some((p, names)) => {
                 log.line("proxy", Color::Cyan, &format!("TCP {host} through the credential proxy"));
-                std::thread::spawn(move || p.intercept(real, names, to_real_rx, from_real_tx, wdone, wqueued, wlog));
+                std::thread::spawn(move || p.intercept(real, names, guest, wlog));
             }
             None => {
-                std::thread::spawn(move || worker(real, to_real_rx, from_real_tx, wdone, wqueued, whost, wlog));
+                std::thread::spawn(move || worker(real, guest, whost, wlog));
             }
         }
     }
@@ -639,10 +632,7 @@ fn open_flow(
         Flow {
             handle,
             host,
-            to_real: to_real_tx,
-            from_real: from_real_rx,
-            queued,
-            done,
+            link,
             pending: Vec::new(),
             half_closed: false,
             blocked,
@@ -671,21 +661,14 @@ fn dial_guest(
     }
     let handle = sockets.add(socket);
     stats.on_open(&conn.label, &Decision { action: Action::Allow, rule: Some("published port".into()) });
-    let (to_real_tx, to_real_rx) = sync_channel::<Vec<u8>>(UPLOAD_QUEUE);
-    let (from_real_tx, from_real_rx) = channel::<Vec<u8>>();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new(AtomicBool::new(false));
-    let (wdone, wqueued) = (done.clone(), queued.clone());
-    std::thread::spawn(move || bridge(conn.stream, to_real_rx, from_real_tx, wdone, wqueued));
+    let (link, guest) = link();
+    std::thread::spawn(move || bridge(conn.stream, guest));
     flows.insert(
         (GATEWAY_V4, local_port, GUEST_V4, conn.guest_port),
         Flow {
             handle,
             host: conn.label,
-            to_real: to_real_tx,
-            from_real: from_real_rx,
-            queued,
-            done,
+            link,
             pending: Vec::new(),
             half_closed: false,
             blocked: false,
@@ -720,7 +703,7 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
                 if buf.is_empty() {
                     return (0, ());
                 }
-                match flow.to_real.try_send(buf.to_vec()) {
+                match flow.link.to_real.try_send(buf.to_vec()) {
                     Ok(()) => {
                         up = buf.len() as u64;
                         (buf.len(), ())
@@ -741,9 +724,9 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
                 flow.pending.drain(..sent);
             }
         while flow.pending.is_empty() && socket.can_send() {
-            match flow.from_real.try_recv() {
+            match flow.link.from_real.try_recv() {
                 Ok(data) => {
-                    flow.queued.fetch_sub(data.len(), Ordering::SeqCst); // the worker counted it before sending it
+                    flow.link.queued.fetch_sub(data.len(), Ordering::SeqCst); // the worker counted it before sending it
                     flow.last_active = Instant::now();
                     let sent = socket.send_slice(&data).unwrap_or(0);
                     stats.on_bytes(&flow.host, 0, data.len() as u64);
@@ -760,7 +743,7 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
         }
 
         // close our send side once the real peer is done and everything is flushed
-        if flow.done.load(Ordering::SeqCst) && flow.pending.is_empty() && flow.half_closed && socket.may_send() {
+        if flow.link.done.load(Ordering::SeqCst) && flow.pending.is_empty() && flow.half_closed && socket.may_send() {
             socket.close();
         }
         if flow.idle.is_some_and(|limit| flow.last_active.elapsed() > limit) && !matches!(socket.state(), tcp::State::Closed) {
@@ -777,70 +760,111 @@ fn service_flows(sockets: &mut SocketSet, flows: &mut HashMap<FlowKey, Flow>, st
     }
 }
 
-/// Owns the real Windows TCP socket; bridges it to the flow's channels. One thread, blocking with a
-/// short read timeout so it notices both guest data and the guest going away.
-fn worker(dst: SocketAddr, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, queued: Arc<AtomicUsize>, host: String, log: Log) {
-    let stream = match TcpStream::connect_timeout(&dst, Duration::from_secs(10)) {
-        Ok(s) => s,
-        Err(e) => {
-            log.line("net", Color::Yellow, &format!("TCP {host}: connect failed: {e}"));
-            done.store(true, Ordering::SeqCst);
-            return;
-        }
-    };
-    bridge(stream, from_guest, to_guest, done, queued);
+/// How long a connection the box has dropped may take to deliver what the box sent before.
+const LINGER: Duration = Duration::from_secs(10);
+
+/// The box's end of a connection, for the worker that owns the real one.
+pub struct Guest {
+    /// What the box sends. Disconnected when there will be no more
+    pub from: Receiver<Vec<u8>>,
+    pub to: Sender<Vec<u8>>,
+    /// Bytes sent `to` the box that the stack hasn't taken yet: count them before sending, and hold back over [`DOWNLOAD_QUEUE`]
+    pub queued: Arc<AtomicUsize>,
+    /// Set by the worker when nothing more will come from the real side
+    pub done: Arc<AtomicBool>,
+    flow: Weak<()>,
 }
 
-/// Pump bytes between a real Windows TCP stream and a flow's channels until either side closes.
-pub(crate) fn bridge(stream: TcpStream, from_guest: Receiver<Vec<u8>>, to_guest: Sender<Vec<u8>>, done: Arc<AtomicBool>, queued: Arc<AtomicUsize>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    let mut stream = stream;
-    let mut buf = [0u8; 32 * 1024];
-    let mut guest_gone = false;
-    loop {
-        // guest -> real
-        loop {
-            match from_guest.try_recv() {
-                Ok(data) => {
-                    if stream.write_all(&data).is_err() {
-                        done.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    guest_gone = true;
-                    let _ = stream.shutdown(Shutdown::Write);
-                    break;
-                }
-            }
+impl Guest {
+    /// Whether the connection is gone from the stack, so that nothing sent to the box arrives.
+    pub fn gone(&self) -> bool {
+        self.flow.strong_count() == 0
+    }
+}
+
+/// The stack's side of a [`Guest`].
+pub(crate) struct Link {
+    pub to_real: SyncSender<Vec<u8>>,
+    pub from_real: Receiver<Vec<u8>>,
+    pub queued: Arc<AtomicUsize>,
+    pub done: Arc<AtomicBool>,
+    _flow: Arc<()>,
+}
+
+pub(crate) fn link() -> (Link, Guest) {
+    let (to_real, from) = sync_channel(UPLOAD_QUEUE);
+    let (to, from_real) = channel();
+    let (queued, done, flow) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(()));
+    let guest = Guest { from, to, queued: queued.clone(), done: done.clone(), flow: Arc::downgrade(&flow) };
+    (Link { to_real, from_real, queued, done, _flow: flow }, guest)
+}
+
+/// Owns the real TCP socket of a connection the box opened.
+fn worker(dst: SocketAddr, guest: Guest, host: String, log: Log) {
+    match TcpStream::connect_timeout(&dst, Duration::from_secs(10)) {
+        Ok(stream) => bridge(stream, guest),
+        Err(e) => {
+            log.line("net", Color::Yellow, &format!("TCP {host}: connect failed: {e}"));
+            guest.done.store(true, Ordering::SeqCst);
         }
-        // real -> guest, but not while the guest hasn't taken what's already queued: a guest that doesn't read
-        // must not make the host buffer an endless download
-        if queued.load(Ordering::SeqCst) >= DOWNLOAD_QUEUE {
-            if guest_gone {
-                break; // nobody is left to take it
+    }
+}
+
+/// Pumps bytes between a real TCP stream and the box until both sides are done. A thread for each direction, so that
+/// neither waits for the other: data goes on the moment it is there.
+pub(crate) fn bridge(stream: TcpStream, guest: Guest) {
+    bridge_for(stream, guest, LINGER);
+}
+
+fn bridge_for(mut stream: TcpStream, guest: Guest, linger: Duration) {
+    let _ = stream.set_nodelay(true); // the box's own stack has already decided what to send together
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1))); // only to notice that the box is gone
+    let Guest { from, to, queued, done, flow } = guest;
+    let sender = stream.try_clone().and_then(|mut stream| {
+        std::thread::Builder::new().name("net-up".into()).spawn(move || {
+            while let Ok(data) = from.recv() {
+                if stream.write_all(&data).is_err() {
+                    let _ = stream.shutdown(Shutdown::Both); // ends the read below too
+                    return;
+                }
             }
+            let _ = stream.shutdown(Shutdown::Write);
+        })
+    });
+    let Ok(sender) = sender else { return done.store(true, Ordering::SeqCst) };
+
+    let mut gone_since: Option<Instant> = None;
+    let mut given_up = || flow.strong_count() == 0 && gone_since.get_or_insert_with(Instant::now).elapsed() > linger;
+    let mut buf = [0u8; 32 * 1024];
+    let ended = loop {
+        if given_up() {
+            break false;
+        }
+        // Not while the guest hasn't taken what's already queued: a guest that doesn't read must not make the host
+        // buffer an endless download
+        if queued.load(Ordering::SeqCst) >= DOWNLOAD_QUEUE {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
         match stream.read(&mut buf) {
-            Ok(0) => break, // real peer closed
+            Ok(0) => break true,
             Ok(n) => {
                 queued.fetch_add(n, Ordering::SeqCst);
-                if to_guest.send(buf[..n].to_vec()).is_err() {
-                    break; // flow was reaped
+                if to.send(buf[..n].to_vec()).is_err() {
+                    break false;
                 }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                if guest_gone {
-                    // nothing more to send and we've half-closed; keep draining until the peer FINs
-                }
-            }
-            Err(_) => break,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(_) => break false,
         }
-    }
+    };
+    drop(to);
     done.store(true, Ordering::SeqCst);
+    // The real peer may have finished sending and still be reading
+    while ended && !sender.is_finished() && !given_up() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = stream.shutdown(Shutdown::Both); // a write to a peer that never reads ends here
 }
 
 // ---- UDP NAT and DNS ----
@@ -1259,6 +1283,73 @@ mod tests {
             wire = rest;
         }
         found
+    }
+
+    /// A connection from the box, by its stack's side, to what `real` does with the other end.
+    fn bridged<T: Send + 'static>(linger: Duration, real: impl FnOnce(TcpStream) -> T + Send + 'static) -> (Link, std::thread::JoinHandle<T>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let real = std::thread::spawn(move || real(listener.accept().unwrap().0));
+        let (link, guest) = link();
+        (link, real, std::thread::spawn(move || bridge_for(stream, guest, linger)))
+    }
+
+    #[test]
+    fn what_the_box_sends_goes_on_at_once() {
+        let (link, real, bridge) = bridged(LINGER, |mut s| {
+            let mut b = [0; 1];
+            while s.read(&mut b).unwrap() == 1 {
+                s.write_all(&b).unwrap();
+            }
+        });
+        let start = Instant::now();
+        for n in 0..40 {
+            link.to_real.send(vec![n]).unwrap();
+            assert_eq!(link.from_real.recv_timeout(Duration::from_secs(5)).unwrap(), [n]);
+        }
+        assert!(start.elapsed() < Duration::from_millis(800), "40 round trips took {:?}", start.elapsed()); // was up to 50 ms each
+        drop(link);
+        real.join().unwrap();
+        bridge.join().unwrap();
+    }
+
+    #[test]
+    fn either_side_may_finish_first_and_go_on_receiving() {
+        let (link, real, bridge) = bridged(LINGER, |mut s| {
+            s.write_all(b"all I have to say").unwrap();
+            s.shutdown(Shutdown::Write).unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            got.len()
+        });
+        assert_eq!(link.from_real.iter().flatten().collect::<Vec<_>>(), b"all I have to say");
+        for _ in 0..100 {
+            link.to_real.send(vec![1; 10_000]).unwrap(); // after the real side finished
+        }
+        drop(link.to_real);
+        assert_eq!(real.join().unwrap(), 1_000_000);
+        bridge.join().unwrap();
+    }
+
+    #[test]
+    fn a_dropped_connection_ends_its_worker_even_if_the_real_side_never_does() {
+        let (over_tx, over) = channel::<()>();
+        // Doesn't read, write or close until told
+        let (link, real, bridge) = bridged(Duration::from_millis(300), move |s| { let _ = over.recv(); drop(s); });
+        let mut sent = 0;
+        while link.to_real.try_send(vec![0; 1 << 20]).is_ok() || sent < 32 {
+            sent += 1; // until it is stuck writing
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!bridge.is_finished());
+        drop(link);
+        let start = Instant::now();
+        while !bridge.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the worker is still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(over_tx);
+        real.join().unwrap();
     }
 
     #[test]
