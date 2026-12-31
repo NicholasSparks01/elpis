@@ -298,7 +298,7 @@ impl CredProxy {
         let mut sent = false;
         let mut requests = self.rewriter(host);
         let mut buf = vec![0u8; 32 * 1024];
-        let (mut guest_eof, mut upstream_eof) = (false, false);
+        let (mut guest_eof, mut hung_up, mut upstream_eof) = (false, false, false);
         let mut reported: Vec<Used> = Vec::new();
         // A token answer, held until it's all here; then the connection ends
         let mut answer = Vec::new();
@@ -324,7 +324,7 @@ impl CredProxy {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        guest_eof = true;
+                        (guest_eof, hung_up) = (true, true);
                         break;
                     }
                 }
@@ -374,6 +374,10 @@ impl CredProxy {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
                 }
+            }
+            // The box finished without TLS's own goodbye. Only now: what it asked for last has just been passed on
+            if hung_up && requests.capture.is_none() {
+                client.send_close_notify();
             }
             while client.wants_write() {
                 client.write_tls(&mut upstream)?;
@@ -1275,7 +1279,7 @@ mod tests {
 
     impl Write for GuestPipe {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.link.to_real.send(buf.to_vec()).map_err(|_| ErrorKind::BrokenPipe)?;
+            self.link.to_real.as_ref().unwrap().send(buf.to_vec()).map_err(|_| ErrorKind::BrokenPipe)?;
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -1330,6 +1334,36 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(done.load(Ordering::SeqCst), "the worker is still running");
+    }
+
+    #[test]
+    fn a_box_that_has_finished_sending_still_gets_a_slow_answer() {
+        let (client, server) = tls(&Ca::load_or_create(&temp_dir("internet")).unwrap());
+        for polite in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let (real, api) = (listener.local_addr().unwrap(), server.clone());
+            std::thread::spawn(move || {
+                let mut tls = rustls::StreamOwned::new(ServerConnection::new(api).unwrap(), listener.accept().unwrap().0);
+                let mut head = [0u8; 1024];
+                let n = tls.read(&mut head).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                let keyed = String::from_utf8_lossy(&head[..n]).contains("REAL");
+                tls.write_all(format!("HTTP/1.1 200 OK\r\n\r\nkeyed: {keyed}").as_bytes()).unwrap();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            });
+            let proxy = proxy(vec![rule()], Vec::new(), Arc::new(MapStore::default()), Some(client.clone()));
+            let (mut guest, ..) = connect(&proxy, real, &["api.example.com"], "api.example.com", tls(&proxy.ca).0);
+            guest.write_all(b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n").unwrap();
+            if polite {
+                guest.conn.send_close_notify();
+                guest.flush().unwrap();
+            }
+            guest.sock.link.to_real = None;
+            let mut out = Vec::new();
+            let _ = guest.read_to_end(&mut out);
+            assert!(out.ends_with(b"keyed: true"), "polite: {polite}: {}", String::from_utf8_lossy(&out));
+        }
     }
 
     type Guest = rustls::StreamOwned<ClientConnection, GuestPipe>;
