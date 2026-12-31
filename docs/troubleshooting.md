@@ -15,6 +15,8 @@
 
 **On Linux, "this machine has no /dev/kvm" or "you may not use /dev/kvm".** The message says what to do: turn on virtualization in the firmware and load the KVM module, or join the `kvm` group and sign in again.
 
+**On Linux, "the VM's process isn't confined".** The kernel is older than 5.19 or doesn't have Landlock turned on (`landlock` is missing from `/sys/kernel/security/lsm`; add it with the `lsm=` boot parameter). Boxes run anyway, with [less protection](security.md#things-to-know).
+
 **The shim exits at once with a hypervisor error.** On Windows, enable *Windows Hypervisor Platform* in Windows features and reboot. Check that virtualization is enabled in firmware (Task Manager → Performance → CPU → *Virtualization: Enabled*).
 
 **The guest isn't found, or Elpis uses sbx.** The guest isn't beside `elpis-shim.exe`. Run `./scripts/build-guest.sh --install` after `cargo build --release`, or point `ELPIS_KERNEL` and `ELPIS_ROOTFS` at the files. A fresh `cargo clean` removes them too.

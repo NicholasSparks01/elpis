@@ -1,6 +1,7 @@
 //! Windows: libkrun runs the VM on Windows Hypervisor Platform.
 
 use crate::Logger;
+use crate::confine::Allowed;
 use anyhow::Result;
 use std::fs::File;
 use std::os::windows::io::{AsHandle, BorrowedHandle};
@@ -23,6 +24,11 @@ pub fn keep_stdio_to_ourselves() {
 
 /// The engine's job object does that.
 pub fn end_with_owner() {}
+
+/// Not done here yet: the process keeps this user's rights (docs/security.md says so).
+pub fn confine(_allowed: impl FnOnce() -> Allowed) -> Result<Option<String>> {
+    Ok(None)
+}
 
 /// libkrun's own error says what is missing.
 pub fn check_hypervisor() -> Result<()> {

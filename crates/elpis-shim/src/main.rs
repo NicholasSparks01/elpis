@@ -8,6 +8,7 @@
 //!
 //! What depends on the host's OS is in [`host`], or in the engine's `sys` where both need it.
 
+mod confine;
 mod gpt;
 mod host;
 mod mkfs;
@@ -116,22 +117,19 @@ fn start(args: &Args) -> Result<()> {
 /// Diagnostics: in the current folder (a box's `bundle`), prepare and boot exactly as Create would, using
 /// `..\rootfs.json`, and report whether vminitd connects. Run from a terminal: `elpis-shim -id x boot-test`.
 /// `BOOT_TEST_NODISKS`, `BOOT_TEST_RO`, `BOOT_TEST_DISKS=0,2`, `BOOT_TEST_NOFS` and `BOOT_TEST_BLOCKING` narrow
-/// the VM down when bisecting a boot problem.
+/// the VM down when bisecting a boot problem. `BOOT_TEST_OPEN` (a list like `PATH`) says which files this process can
+/// open once the VM is up.
 fn boot_test() -> Result<()> {
     let bundle = std::env::current_dir()?;
-    let rootfs: Vec<setup::Mount> = serde_json::from_str::<Vec<serde_json::Value>>(&std::fs::read_to_string(bundle.join("../rootfs.json"))?)?
-        .iter()
-        .map(|m| setup::Mount {
-            kind: m["type"].as_str().unwrap_or_default().into(),
-            source: m["source"].as_str().unwrap_or_default().into(),
-            target: m["target"].as_str().unwrap_or_default().into(),
-            options: m["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str().map(Into::into)).collect(),
-        })
-        .collect();
+    let rootfs = rootfs_mounts(&bundle)?;
+    let (state, sockets) = (bundle.join("vm"), vm::Sockets::of(&bundle)?);
+    std::fs::create_dir_all(&state)?;
+    if let Some(warning) = host::confine(|| confine::for_box(&bundle, &sockets))? {
+        eprintln!("boot-test: {warning}");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async {
-        let state = bundle.join("vm");
-        let log = logger("test", "test", &state);
+        let log = logger(None, &state);
         let p = setup::prepare(&bundle, "boot-test", &rootfs)?;
         let in_blocking = std::env::var_os("BOOT_TEST_BLOCKING").is_some();
         let flag = |v: &str| std::env::var_os(v).is_some();
@@ -153,7 +151,7 @@ fn boot_test() -> Result<()> {
             shares: if flag("BOOT_TEST_NOFS") { Vec::new() } else { p.shares.clone() },
             nics: Vec::new(),
             init_args: Vec::new(),
-            sockets: vm::Sockets::of(&bundle)?,
+            sockets,
             state,
         };
         let conn = if in_blocking {
@@ -164,8 +162,24 @@ fn boot_test() -> Result<()> {
         };
         drop(conn);
         eprintln!("boot-test: vminitd connected");
+        for path in std::env::var_os("BOOT_TEST_OPEN").iter().flat_map(std::env::split_paths) {
+            let result = std::fs::File::open(&path).map_or_else(|e| format!("{:?}", e.kind()), |_| "opened".into());
+            eprintln!("boot-test: opening {}: {result}", path.display());
+        }
         std::process::exit(0)
     })
+}
+
+/// The box's rootfs as the engine wrote it beside the bundle, which is also what it asks for in Create.
+fn rootfs_mounts(bundle: &std::path::Path) -> Result<Vec<setup::Mount>> {
+    let mounts: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(bundle.join("../rootfs.json"))?)?;
+    let mount = |m: &serde_json::Value| setup::Mount {
+        kind: m["type"].as_str().unwrap_or_default().into(),
+        source: m["source"].as_str().unwrap_or_default().into(),
+        target: m["target"].as_str().unwrap_or_default().into(),
+        options: m["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str().map(Into::into)).collect(),
+    };
+    Ok(mounts.iter().map(mount).collect())
 }
 
 // ---- logging: JSON lines on containerd's log pipe (what the engine shows as "shim:"), and vm\shim.log ----
@@ -205,13 +219,12 @@ impl Logger {
     }
 }
 
-fn logger(namespace: &str, id: &str, state: &std::path::Path) -> Logger {
+fn logger(pipe: Option<elpis::pipe::Bound>, state: &std::path::Path) -> Logger {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let file = std::fs::create_dir_all(state).ok().and_then(|_| std::fs::File::create(state.join("shim.log")).ok());
-    let name = format!("containerd-shim-{namespace}-{id}-log");
     tokio::spawn(async move {
         // Lines wait in the channel until the engine connects
-        let Ok(listener) = elpis::pipe::listen(&name) else { return };
+        let Some(Ok(listener)) = pipe.map(elpis::pipe::Bound::listen) else { return };
         let Ok(mut pipe) = listener.accept_one().await else { return };
         use tokio::io::AsyncWriteExt;
         while let Some(line) = rx.recv().await {
@@ -243,16 +256,27 @@ struct Shim {
 type Reply = std::result::Result<Vec<u8>, (u64, String)>;
 
 fn serve(args: Args) -> Result<()> {
-    host::end_with_owner();
     let bundle = std::env::current_dir()?;
-    let state = bundle.join("vm");
+    let (state, sockets) = (bundle.join("vm"), vm::Sockets::of(&bundle)?);
+    std::fs::create_dir_all(&state)?;
+    // Our pipes are in a folder every box's are in, so they are made before we lose the right to
+    let log_pipe = elpis::pipe::bind(&format!("containerd-shim-{}-{}-log", args.namespace, args.id));
+    let name = format!("elpis-shim-{}-{}", args.namespace, args.id);
+    let address = elpis::pipe::address(&name)?;
+    let server = elpis::pipe::bind(&name).with_context(|| format!("creating {address}"))?;
+    // Before there is any other thread: only this one and those it starts are confined
+    let unconfined = host::confine(|| confine::for_box(&bundle, &sockets))?;
+    host::end_with_owner();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
-        let log = logger(&args.namespace, &args.id, &state);
+        let log = logger(log_pipe.ok(), &state);
+        if let Some(warning) = unconfined {
+            log.warn(&warning, &[]);
+        }
         let shim = Arc::new(Shim {
             namespace: args.namespace.clone(),
             id: args.id.clone(),
-            sockets: vm::Sockets::of(&bundle)?,
+            sockets,
             bundle,
             state,
             log,
@@ -261,9 +285,7 @@ fn serve(args: Args) -> Result<()> {
             socket_owners: Mutex::new(Vec::new()),
             process: Mutex::new(serde_json::Value::Null),
         });
-        let name = format!("elpis-shim-{}-{}", args.namespace, args.id);
-        let address = elpis::pipe::address(&name)?;
-        let mut server = elpis::pipe::listen(&name).with_context(|| format!("creating {address}"))?;
+        let mut server = server.listen().with_context(|| format!("creating {address}"))?;
         println!("READY {address}");
         std::io::stdout().flush()?;
         shim.log.info("shim serving", &[("address", address.clone()), ("pid", std::process::id().to_string())]);

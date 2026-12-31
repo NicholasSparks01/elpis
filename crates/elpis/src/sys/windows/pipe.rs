@@ -21,6 +21,20 @@ pub struct Listener {
     address: String,
 }
 
+/// A pipe's name, for a process that is not yet running tokio: here a pipe can only be made once it is.
+pub struct Bound(String);
+
+pub fn bind(name: &str) -> io::Result<Bound> {
+    Ok(Bound(name.to_owned()))
+}
+
+impl Bound {
+    /// Fails if there already is a pipe of this name.
+    pub fn listen(self) -> io::Result<Listener> {
+        listen(&self.0)
+    }
+}
+
 /// A pipe with default security that exists from now on; fails if there already is one called `name`.
 pub fn listen(name: &str) -> io::Result<Listener> {
     let address = address(name)?;

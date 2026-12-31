@@ -58,7 +58,7 @@ The traits stop where a box stops being the same everywhere. Making and deleting
 
 ## Host operating systems
 
-Boxes run on Windows (x64, Windows Hypervisor Platform) and on Linux (x86_64, KVM). Linux support is new. Not there yet: storing keys and sign-ins, opening terminals from the dashboard, and confining the shim's process. The rest of this documentation is written for Windows.
+Boxes run on Windows (x64, Windows Hypervisor Platform) and on Linux (x86_64, KVM). Linux support is new. Not there yet: storing keys and sign-ins, and opening terminals from the dashboard. The rest of this documentation is written for Windows.
 
 What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` for what every Unix has, and `linux.rs` for what only Linux has. What only the VM's process needs is in `crates/elpis-shim/src/host/`. Nothing else asks which OS it runs on, and a test enforces that.
 
@@ -69,6 +69,7 @@ What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` fo
 | Pipes to the shim | Named pipes | Unix sockets in `$XDG_RUNTIME_DIR/elpis`, else `/tmp/elpis-UID`, which must be the user's own with mode 0700 |
 | A box's sockets | In the box's folder (the shim's in `bundle\vm`) | In a folder there named after a hash of the box's path, which can be too long for a socket |
 | The shim ends with its owner | A kill-on-close job object | A pipe: the engine holds the writing end, and the shim exits when it closes |
+| What the shim may touch | Whatever you may | Its own box's files: it gives up the rest before it starts the VM ([`confine.rs`](../crates/elpis-shim/src/confine.rs), Landlock) |
 | One VM per disk | The disk is opened without sharing | A file lock the shim holds on every disk the box can write to |
 | A workspace's path in the box | `C:\code\app` → `/c/code/app` | The same path. `/`, `/home`, `/usr` and the like, and anything in `/dev`, `/etc`, `/proc`, `/run` or `/sys`, can't be shared, since that would hide the box's own |
 | Stored keys and sign-ins | Credential Manager, DPAPI | Not supported yet: storing one fails |

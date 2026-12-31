@@ -19,7 +19,7 @@ cargo clippy --release --locked
 - `./scripts/build-guest.sh --install` builds the guest kernel and rootfs in Docker (slow; only for `guest/` changes) and copies them beside `target/release/elpis-shim.exe`.
 - The code isn't rustfmt-formatted; don't run `cargo fmt` over the tree (it would rewrite every file). Match the surrounding style: long lines (~150), terse comments that say *why*.
 - Linux support is new: boxes run, but storing keys and sign-ins and opening terminals from the dashboard don't work yet.
-- CI (GitHub-hosted Windows and Linux) builds, tests and lints but **doesn't boot VMs**.
+- CI (GitHub-hosted Windows and Linux) builds, tests and lints but **doesn't boot VMs**; `vm-tests.yml` does, when started by hand.
 
 ## Map
 
@@ -38,7 +38,7 @@ cargo clippy --release --locked
 | `crates/elpis-security-tests` | Adversarial and security-regression tests (network, filesystem, credentials, Capsules, virtualization, resource exhaustion), run apart from the unit tests; VM ones are `#[ignore]`d. Every security fix adds a test here; see its README |
 | `crates/elpis-testdir` | `temp_dir(tag)` for every test: removed when the test program ends, kept after a failure until the next test run. Use it, not `std::env::temp_dir()` |
 | `crates/elpis-cli` | The `elpis` program: CLI (clap, `main.rs`), and the ratatui dashboard (`tui.rs`) it opens with no command; the dashboard opens terminals with `elpis attach` |
-| `crates/elpis-shim/src` | containerd shim v2 with libkrun linked in: `setup.rs` (bundle → devices), `vm.rs`, `streams.rs`, `gpt.rs`, `mkfs.rs` (tools VM); `host/` is what only a VM's process needs from the OS (hypervisor check, disk locks) |
+| `crates/elpis-shim/src` | containerd shim v2 with libkrun linked in: `setup.rs` (bundle → devices), `vm.rs`, `streams.rs`, `gpt.rs`, `mkfs.rs` (tools VM), `confine.rs` (what the VM's process may touch on the host); `host/` is what only a VM's process needs from the OS (hypervisor check, disk locks, applying the confinement) |
 | `guest/` | Dockerfile for kernel + erofs rootfs (vminitd, crun, `elpis-mkfs`); `vminitd/clock` plugin |
 | `patches/libkrun/` | Numbered patches on the pinned libkrun commit |
 | `assets/` | The icon (`assets/elpis-icon.png`) |
@@ -69,6 +69,7 @@ cargo clippy --release --locked
 - In the guest build, glibc tools need `libgcc_s` copied in.
 - Never boot two VMs on the same box folder. On Linux the shim's file locks on the disks are what prevents it.
 - On a Unix host every absolute path looks like a host path: in `setup.rs`, turn host binds into shares before adding binds of the guest's own paths.
+- On Linux the shim can open only what `confine.rs` lists, and only threads started after `host::confine` are confined: start none before it. A "permission denied" from the shim alone usually means a path is missing there.
 - libkrun clears the shim's umask when a share is mounted, and ends the process without cleaning up (`_exit`).
 
 ## Verifying VM-level changes

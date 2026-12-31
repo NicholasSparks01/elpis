@@ -23,15 +23,33 @@ pub struct Listener {
     path: PathBuf,
 }
 
-/// A pipe that exists from now on; fails if there already is one called `name`.
-pub fn listen(name: &str) -> io::Result<Listener> {
+/// A pipe that clients can already open, for a process that is not yet running tokio.
+pub struct Bound {
+    socket: std::os::unix::net::UnixListener,
+    path: PathBuf,
+}
+
+/// Fails if there already is a pipe called `name`.
+pub fn bind(name: &str) -> io::Result<Bound> {
     let path = PathBuf::from(address(name)?);
     // The file of a listener that died stays. Asked with the wrong kind of socket, a live one refuses for that reason;
     // a real connection would take the place of the client it waits for
     if UnixDatagram::unbound()?.connect(&path).is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused) {
         let _ = std::fs::remove_file(&path);
     }
-    Ok(Listener { socket: UnixListener::bind(&path)?, path })
+    Ok(Bound { socket: std::os::unix::net::UnixListener::bind(&path)?, path })
+}
+
+impl Bound {
+    pub fn listen(self) -> io::Result<Listener> {
+        self.socket.set_nonblocking(true)?;
+        Ok(Listener { socket: UnixListener::from_std(self.socket)?, path: self.path })
+    }
+}
+
+/// A pipe that exists from now on; fails if there already is one called `name`.
+pub fn listen(name: &str) -> io::Result<Listener> {
+    bind(name)?.listen()
 }
 
 impl Listener {

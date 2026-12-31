@@ -108,5 +108,6 @@ elpis-shim passes all ten on a real box on Windows. On Linux, 8 is untested. See
 Also learned:
 - the guest needs ACPI even on MMIO (seen on WHP; used on KVM too)
 - virtio-fs needs absolute host paths
+- on Linux, the shim confines itself to its box's files before it starts any thread ([security](security.md#things-to-know)); a new file or device it needs goes in `confine.rs`
 - on Linux, a share keeps a file open for every file the guest has looked up, so the shim raises its limit on open files
 - with no terminal attached, `hvc0` output reaches the host through libkrun's log

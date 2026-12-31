@@ -1,14 +1,14 @@
 name: VM tests
 
-# Boots real VMs, so it needs a Windows machine with Windows Hypervisor Platform (GitHub-hosted runners have no
-# nested virtualization). Register a self-hosted runner with the labels below, with Docker for the guest build.
-# Run it by hand from the Actions tab before a release, and after changes to the shim, the guest or the network stack.
+# Boots real VMs. Run it by hand from the Actions tab before a release, and after changes to the shim, the guest or the
+# network stack. GitHub's own Linux runners have KVM. For Windows it takes a machine with Windows Hypervisor Platform,
+# which GitHub's don't have: register a self-hosted runner with the labels below, with Docker for the guest build.
 
 on:
   workflow_dispatch:
     inputs:
       build_guest:
-        description: Rebuild the guest kernel and rootfs first (slow; needed only when guest/ changed)
+        description: Windows - rebuild the guest kernel and rootfs first (slow; needed only when guest/ changed)
         type: boolean
         default: false
 
@@ -16,7 +16,37 @@ permissions:
   contents: read
 
 jobs:
-  vm:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The runner's user isn't in the group that may use it
+      - name: Allow KVM
+        run: |
+          test -e /dev/kvm || { echo "this runner has no /dev/kvm"; exit 1; }
+          sudo chmod 666 /dev/kvm
+      - name: Fetch libkrun
+        run: ./scripts/fetch-libkrun.sh
+      - name: Build
+        run: cargo build --release --locked
+      # The kernel takes a while, and changes only with guest/
+      - uses: actions/cache@v4
+        id: guest
+        with:
+          path: guest/out
+          key: guest-${{ hashFiles('guest/**', 'scripts/build-guest.sh') }}
+      - name: Build the guest
+        if: ${{ steps.guest.outputs.cache-hit != 'true' }}
+        run: ./scripts/build-guest.sh
+      - name: Install the guest
+        run: cp guest/out/elpis-* target/release/
+      - name: VM security tests
+        run: ./scripts/security-tests.sh --vm
+
+  windows:
     runs-on: [self-hosted, windows, whp]
     timeout-minutes: 120
     steps:

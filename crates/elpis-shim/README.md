@@ -50,6 +50,8 @@ On **Create**, the shim does the work containerd/nerdbox's Go shim does. That co
 | `uds` mounts (the engine's `--host-port` sockets) | containerd/nerdbox **socket forwarding**: vminitd listens at `/run/socketfwd/<id>.sock`, bind-mounted into the container; the shim dials the host socket for each connection and relays it over a vsock stream |
 | stdio named pipes (`\\.\pipe\…`) | vsock streams (`stream://ID` on port 1026), copied to and from the pipes |
 
+Before it starts any thread, on Linux, the shim confines itself to its own box's files ([`confine.rs`](src/confine.rs)); `BOOT_TEST_OPEN` with `boot-test` shows what it can still open.
+
 Then the shim:
 1. boots the VM (`vm.rs`): kernel with direct ELF boot, the VM rootfs as `/dev/vda`, ACPI, virtio-mmio
 2. accepts vminitd's ttrpc connection on vsock 1025
