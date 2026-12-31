@@ -52,7 +52,7 @@ Deletes a stopped box and its writable layer. Shared Windows folders and templat
 elpis exec BOX [-i] [-t] [-u USER] [-w DIR] [-e KEY=VALUE] COMMAND...
 ```
 
-Runs a command in a box, starting the box for it if it isn't running. `-t` gives a terminal session and `-i` keeps stdin open (only with `-t`); `-u` is a user name from the image or `UID[:GID]`; `-e` is repeatable. Output is passed through. Exit codes: the command's own, 125 when it couldn't be run, 127 when it wasn't found.
+Runs a command in a box, starting the box for it if it isn't running. `-t` gives a terminal session and `-i` keeps stdin open (only with `-t`); `-u` is a user name from the image or `UID[:GID]`; `-e` is repeatable. Output is passed through. Exit codes: the command's own, 125 when it couldn't be run, 127 when it wasn't found, 130 when Elpis was told to stop (Ctrl-C) while running a box it had started, which it then stops in order.
 
 ### `ports`
 

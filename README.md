@@ -2,13 +2,13 @@
 
 # Elpis
 
-Run coding agents in microVM sandboxes on Windows. Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys and sign-ins that never enter it. Boxes can be saved as templates, and everything is managed from a CLI or a terminal dashboard. A Rust workspace:
+Run coding agents in microVM sandboxes on Windows, and on Linux ([new, incomplete](docs/architecture.md#host-operating-systems)). Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform or KVM) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys and sign-ins that never enter it. Boxes can be saved as templates, and everything is managed from a CLI or a terminal dashboard. A Rust workspace:
 
 | Crate | What it is |
 |---|---|
 | [`elpis`](crates/elpis) | The engine, a library: drives a containerd shim (`Session`, `Execs`), provides the network stack (`netstack`), the egress policy (`policy`), the credential proxy (`credproxy`, `oauth`, `credgrants`, `secrets`), kits (`kits`), image pulls (`registry`), boxes and templates (`workdir`, `boxfile`) |
 | [`elpis-cli`](crates/elpis-cli) | The program, `elpis`. With a command it is the CLI: `run AGENT`, `kits`, `pull`, `images`, `ls`, `create`, `rm`, `template`, `policy`, `secret`, `exec`, `events`, `attach`, `boot`. Alone it is the terminal dashboard: boxes with CPU/RAM, network activity with block/allow, network and filesystem rules, the agent catalog, Capsules with their signatures and requests, templates |
-| [`elpis-shim`](crates/elpis-shim) | The containerd shim: the VM on **libkrun over WHP**, built on [containerd/nerdbox](https://github.com/containerd/nerdbox)'s guest protocol |
+| [`elpis-shim`](crates/elpis-shim) | The containerd shim: the VM on **libkrun over WHP or KVM**, built on [containerd/nerdbox](https://github.com/containerd/nerdbox)'s guest protocol |
 | [`guest/`](guest) | The VM guest, built with Docker: the kernel, and a rootfs with `vminitd`, `crun` and the `mkfs` tools VM |
 
 The engine plays containerd's part to the shim:
@@ -29,7 +29,7 @@ This project is independent and is not affiliated with Docker, Inc. (see [NOTICE
 
 ## Requirements
 
-- Windows with Windows Hypervisor Platform available
+- Windows with Windows Hypervisor Platform available, or Linux on x86_64 with access to `/dev/kvm`
 - Rust (stable, MSVC) to build; Docker (buildx) to build the guest once
 - Without elpis's guest: Docker Sandboxes installed (`%LOCALAPPDATA%\DockerSandboxes`)
 - Internet access to Docker Hub (or another registry) for images and agents

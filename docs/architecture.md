@@ -1,6 +1,6 @@
 # Architecture
 
-Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It replaces two things a container platform normally provides: **containerd** (the engine plays its role toward the shim) and the **VM backend** (the shim embeds libkrun on Windows Hypervisor Platform).
+Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It replaces two things a container platform normally provides: **containerd** (the engine plays its role toward the shim) and the **VM backend** (the shim embeds libkrun, on Windows Hypervisor Platform or KVM).
 
 ```
 ┌──────────────── Windows host ──────────────────────────────────────────┐
@@ -14,7 +14,7 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 │ elpis-shim (one process per box)                                       │
 │   ├ setup: OCI bundle + mounts → disks, shares, NIC, guest bundle      │
 │   ├ ttrpc forwarder to vminitd, stdio streams, events, clock resync    │
-│   └ libkrun (linked in) ── WHP                                         │
+│   └ libkrun (linked in) ── WHP or KVM                                  │
 ╞════════════════════════ VM boundary ═══════════════════════════════════╡
 │ Linux 6.12 guest kernel                                                │
 │ VM rootfs (erofs, read-only): vminitd + crun                           │
@@ -50,7 +50,7 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 
 ## Runtime backends
 
-The engine runs a box through two traits in `backend.rs`: `RuntimeBackend` (start a box from its prepared folder) and `RunningBox` (what you can do with a box that is up: its control address, network, terminals and commands, events, state, exit, stop). The front ends start boxes with `elpis::backend::start` and hold a `Box<dyn RunningBox>`, so a new way of running a box (a Linux backend, a remote one) needs those two traits and no front-end changes.
+The engine runs a box through two traits in `backend.rs`: `RuntimeBackend` (start a box from its prepared folder) and `RunningBox` (what you can do with a box that is up: its control address, network, terminals and commands, events, state, exit, stop). The front ends start boxes with `elpis::backend::start` and hold a `Box<dyn RunningBox>`, so a new way of running a box (a remote one, say) needs those two traits and no front-end changes.
 
 Two backends exist today, both containerd shims driven over ttrpc by `Session`: **libkrun** (`elpis-shim.exe`) and **docker-sandbox** (an installed Docker Sandboxes shim). The shim you choose (`--shim`, `ELPIS_SHIM`) picks the backend.
 
@@ -58,17 +58,19 @@ The traits stop where a box stops being the same everywhere. Making and deleting
 
 ## Host operating systems
 
-Boxes run on Windows. The engine and the `elpis` program also build on Linux, as groundwork for running boxes there; the shim doesn't yet.
+Boxes run on Windows (x64, Windows Hypervisor Platform) and on Linux (x86_64, KVM). Linux support is new. Not there yet: storing keys and sign-ins, opening terminals from the dashboard, and confining the shim's process. The rest of this documentation is written for Windows.
 
-What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` for what every Unix has, and `linux.rs` for what only Linux has. Nothing else in the engine or the program asks which OS it runs on, and a test enforces that.
+What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` for what every Unix has, and `linux.rs` for what only Linux has. What only the VM's process needs is in `crates/elpis-shim/src/host/`. Nothing else asks which OS it runs on, and a test enforces that.
 
 | | Windows | Linux |
 |---|---|---|
+| Hypervisor | WHP | KVM; you need read and write access to `/dev/kvm` |
 | Data folder (without `ELPIS_HOME`) | `%USERPROFILE%\elpis` | `$XDG_DATA_HOME/elpis`, else `~/.local/share/elpis`, made for the user alone |
 | Pipes to the shim | Named pipes | Unix sockets in `$XDG_RUNTIME_DIR/elpis`, else `/tmp/elpis-UID`, which must be the user's own with mode 0700 |
-| A box's sockets | In the box's folder | In a folder there named after a hash of the box's path, which can be too long for a socket |
-| The shim ends with its owner | A kill-on-close job object | A pipe: the engine holds the writing end, and the shim is to exit when it closes |
-| One VM per disk | The disk is opened without sharing | A file lock the shim is to hold |
+| A box's sockets | In the box's folder (the shim's in `bundle\vm`) | In a folder there named after a hash of the box's path, which can be too long for a socket |
+| The shim ends with its owner | A kill-on-close job object | A pipe: the engine holds the writing end, and the shim exits when it closes |
+| One VM per disk | The disk is opened without sharing | A file lock the shim holds on every disk the box can write to |
+| A workspace's path in the box | `C:\code\app` → `/c/code/app` | The same path. `/`, `/home`, `/usr` and the like, and anything in `/dev`, `/etc`, `/proc`, `/run` or `/sys`, can't be shared, since that would hide the box's own |
 | Stored keys and sign-ins | Credential Manager, DPAPI | Not supported yet: storing one fails |
 
 ## Box states

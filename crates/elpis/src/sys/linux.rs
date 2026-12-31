@@ -5,13 +5,18 @@ use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-/// The fields of `/proc/PID/stat` from the third (the state) on; None if there's no such process. One that has ended
-/// but whose parent hasn't noticed counts as gone.
+/// The fields of `/proc/PID/stat` from the third (the state) on; None if there's no such process.
 fn stat(pid: u32) -> Option<Vec<String>> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The second is the program's name in parentheses, which can hold anything
-    let fields: Vec<String> = text.rsplit_once(')')?.1.split_whitespace().map(str::to_owned).collect();
-    (!matches!(fields.first()?.as_str(), "Z" | "X")).then_some(fields)
+    living(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// [`stat`]'s fields. A process that has ended but whose parent hasn't noticed counts as gone; one of which only the main
+/// thread has ended doesn't: a shim's others still free the guest's memory then, with its disks open.
+fn living(stat: &str) -> Option<Vec<String>> {
+    // The second field is the program's name in parentheses, which can hold anything
+    let fields: Vec<String> = stat.rsplit_once(')')?.1.split_whitespace().map(str::to_owned).collect();
+    let ended = matches!(fields.first()?.as_str(), "Z" | "X") && field(&fields, 20).is_none_or(|threads| threads <= 1);
+    (!ended).then_some(fields)
 }
 
 /// Field `n` of proc_pid_stat(5), as a number.
@@ -148,6 +153,16 @@ mod tests {
         let (gone, still_listed) = (!process_exists(child.id()), Path::new(&format!("/proc/{}", child.id())).exists());
         child.wait().unwrap();
         assert!(gone && still_listed);
+    }
+
+    #[test]
+    fn a_process_is_there_until_its_last_thread_has_ended() {
+        let stat = |state: &str, threads: u32| format!("7 (a) Z (b)) {state} 1 7 7 0 -1 0 0 0 0 0 5 6 0 0 20 0 {threads} 0 99 0 0\n");
+        let fields = living(&stat("S", 12)).unwrap();
+        assert_eq!((field(&fields, 14), field(&fields, 20), field(&fields, 22)), (Some(5), Some(12), Some(99)));
+        assert!(living(&stat("Z", 2)).is_some(), "a thread is still at work");
+        assert!(living(&stat("Z", 1)).is_none() && living(&stat("Z", 0)).is_none() && living(&stat("X", 0)).is_none());
+        assert!(living("").is_none());
     }
 
     #[test]

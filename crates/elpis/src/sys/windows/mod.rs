@@ -328,6 +328,11 @@ pub fn socket_path(work: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(work.join(name))
 }
 
+/// Where the shim of the box in `work` has its socket `name`, in a folder that may not exist yet.
+pub fn shim_socket_path(work: &Path, name: &str) -> io::Result<PathBuf> {
+    Ok(work.join("bundle").join("vm").join(name))
+}
+
 /// Removes a stopped box's socket folder; here it goes with the box's own.
 pub fn remove_socket_dir(_work: &Path) {}
 

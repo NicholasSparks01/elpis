@@ -23,7 +23,7 @@ fn try_connect(b: &TestBox, host: &str, port: u16) {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_box_cannot_reach_a_service_on_the_hosts_loopback_until_a_rule_names_it() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

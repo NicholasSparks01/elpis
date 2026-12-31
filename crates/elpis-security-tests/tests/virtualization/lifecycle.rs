@@ -103,7 +103,7 @@ fn sleeper() -> std::process::Child {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn the_engine_refuses_to_boot_a_second_vm_on_a_running_box() {
     let b = TestBox::create("two-boots", "alpine:3.20", &[]);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -123,7 +123,7 @@ fn the_engine_refuses_to_boot_a_second_vm_on_a_running_box() {
 }
 
 #[test]
-#[ignore = "boots a VM: needs Windows with WHP, the guest built and `cargo build --release` (see the crate README)"]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_vm_killed_while_writing_comes_back_clean() {
     let b = TestBox::create("killed", "alpine:3.20", &[]);
     // The owner is an `elpis exec` that writes to the writable layer in a loop until it is killed
@@ -145,8 +145,8 @@ fn a_vm_killed_while_writing_comes_back_clean() {
     assert!(running, "the box never came up");
     std::thread::sleep(std::time::Duration::from_secs(5));
 
-    // Kill the owner and everything it started, the way a crash or a closed terminal would
-    let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &owner.id().to_string()]).output();
+    // Kill the owner and nothing else, as a crash would: its VM must go with it
+    owner.kill().unwrap();
     let _ = owner.wait();
     std::thread::sleep(std::time::Duration::from_secs(3));
     let after_kill = b.state();

@@ -189,6 +189,7 @@ pub fn recover(work: &Path) -> Result<Vec<String>> {
             removed.push(leftover.to_owned());
         }
     }
+    crate::session::remove_shim_sockets(work);
     if let Ok(entries) = std::fs::read_dir(sockets.join("sockets")) {
         for entry in entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "sock")) {
             if std::fs::remove_file(entry.path()).is_ok() {

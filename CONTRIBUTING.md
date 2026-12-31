@@ -10,11 +10,11 @@ Thanks for helping. Bug reports, fixes, docs and features are all welcome.
 
 ## Setting up
 
-Follow [Getting started](docs/getting-started.md): fetch libkrun, build, build the guest. Windows with Windows Hypervisor Platform is required to run boxes; the engine and the `elpis` program also build and pass their tests on Linux (`--workspace --exclude elpis-shim`), where boxes can't run yet.
+Follow [Getting started](docs/getting-started.md): fetch libkrun, build, build the guest. To run boxes you need Windows with Windows Hypervisor Platform, or Linux on x86_64 with KVM. Linux support is [new and incomplete](docs/architecture.md#host-operating-systems).
 
 ## Checks
 
-Run these before opening a pull request; CI runs the same on Windows, and without the shim on Linux:
+Run these before opening a pull request; CI runs the same on Windows and Linux:
 
 ```bash
 cargo build --release --locked

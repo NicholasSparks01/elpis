@@ -220,6 +220,11 @@ pub fn socket_path(work: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(dir.join(name))
 }
 
+/// Where the shim of the box in `work` has its socket `name`: with the others.
+pub fn shim_socket_path(work: &Path, name: &str) -> io::Result<PathBuf> {
+    socket_path(work, name)
+}
+
 /// Removes a stopped box's socket folder, unless something is still in it.
 pub fn remove_socket_dir(work: &Path) {
     if let Ok(dir) = socket_dir(work) {

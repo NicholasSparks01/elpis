@@ -100,13 +100,15 @@ mod tests {
         assert!(os_specific("// cfg(windows)\n#[cfg(test)]\nmod tests { #[cfg(windows)] fn c() {} }").is_empty());
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut files = Vec::new();
-        for part in ["elpis", "elpis-cli"] {
+        for part in ["elpis", "elpis-cli", "elpis-shim"] {
             rust_files(&crates.join(part).join("src"), &mut files);
         }
-        files.retain(|f| !f.starts_with(crates.join("elpis").join("src").join("sys")));
+        // The shim has a folder of its own for what only a VM's process needs
+        let exempt = [crates.join("elpis").join("src").join("sys"), crates.join("elpis-shim").join("src").join("host")];
+        files.retain(|f| !exempt.iter().any(|dir| f.starts_with(dir)));
         assert!(files.len() > 30, "only found {} files", files.len());
         let found: Vec<String> = files.iter().flat_map(|f| os_specific(&std::fs::read_to_string(f).unwrap()).into_iter().map(|l| format!("{}:{l}", f.display()))).collect();
-        assert!(found.is_empty(), "OS-specific code belongs in crates/elpis/src/sys:\n{}", found.join("\n"));
+        assert!(found.is_empty(), "OS-specific code belongs in crates/elpis/src/sys or crates/elpis-shim/src/host:\n{}", found.join("\n"));
     }
 
     #[test]

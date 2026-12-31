@@ -1,4 +1,4 @@
-//! Container stdio: the engine hands us named pipes (`\\.\pipe\…`); vminitd wants `stream://ID` URIs, each a
+//! Container stdio: the engine hands us its pipes' addresses ([`elpis::pipe`]); vminitd wants `stream://ID` URIs, each a
 //! vsock connection to port 1026 opened with containerd/nerdbox's StartStream handshake. We open one stream per pipe and
 //! copy bytes between them on plain threads. Stdin's EOF (the engine closing its pipe) becomes a half-close of
 //! the stream, which vminitd sees as EOF.
@@ -31,16 +31,9 @@ pub fn start_stream(stream_sock: &Path, id: &str) -> Result<Socket> {
     Ok(s)
 }
 
-/// Opens the engine's pipe as a client (two-way, as its server expects), retrying briefly while it's busy.
-fn open_pipe(path: &str) -> Result<std::fs::File> {
-    let clock = Instant::now();
-    loop {
-        match std::fs::OpenOptions::new().read(true).write(true).open(path) {
-            Ok(f) => return Ok(f),
-            Err(_) if clock.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(e).with_context(|| format!("opening {path}")),
-        }
-    }
+/// Opens the engine's pipe as a client, retrying briefly while it's busy.
+fn open_pipe(address: &str) -> Result<elpis::pipe::BlockingStream> {
+    elpis::pipe::open(address, Duration::from_secs(10)).with_context(|| format!("opening {address}"))
 }
 
 fn stream_id(prefix: &str, what: &str) -> String {

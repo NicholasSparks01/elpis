@@ -146,6 +146,33 @@ pub fn prepare(bundle: &Path, id: &str, request_rootfs: &[Mount]) -> Result<Prep
         mounts.push(json!({ "destination": "/etc/resolv.conf", "type": "bind", "source": "resolv.conf", "options": ["rbind", "rprivate"] }));
     }
 
+    // Host folders → virtiofs shares, mounted by vminitd at /run/mnt/<tag>. Before anything below adds binds of the
+    // guest's own paths: those look like host paths on a Unix host
+    for m in mounts.iter_mut() {
+        if m["type"] != "bind" {
+            continue;
+        }
+        let source = m["source"].as_str().unwrap_or_default().to_owned();
+        if !crate::host::is_host_path(&source) {
+            continue;
+        }
+        let meta = std::fs::metadata(&source).with_context(|| format!("bind mount source {source}"))?;
+        let destination = m["destination"].as_str().unwrap_or_default();
+        let tag = format!("bind-{}", hex(&Sha256::digest(destination.as_bytes())[..8]));
+        let vm_target = format!("/run/mnt/{tag}");
+        let (host_dir, spec_source) = if meta.is_dir() {
+            (PathBuf::from(&source), vm_target.clone())
+        } else {
+            let file = Path::new(&source);
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            (file.parent().map(Path::to_path_buf).unwrap_or_default(), format!("{vm_target}/{name}"))
+        };
+        let ro = m["options"].as_array().is_some_and(|o| o.iter().any(|o| o == "ro"));
+        p.shares.push(Share { tag: tag.clone(), path: host_dir, read_only: ro });
+        p.vm_mounts.push(Mount { kind: "virtiofs".into(), source: tag, target: vm_target, options: vec![] });
+        m["source"] = spec_source.into();
+    }
+
     // `uds` mounts → socket forwards: vminitd listens at /run/socketfwd/<id>.sock, bind-mounted into the container
     for m in mounts.iter_mut() {
         if m["type"] != "uds" {
@@ -176,32 +203,6 @@ pub fn prepare(bundle: &Path, id: &str, request_rootfs: &[Mount]) -> Result<Prep
             gid,
         });
         *m = json!({ "destination": destination, "type": "bind", "source": vm_path, "options": ["bind"] });
-    }
-
-    // Host folders → virtiofs shares, mounted by vminitd at /run/mnt/<tag>
-    for m in mounts.iter_mut() {
-        if m["type"] != "bind" {
-            continue;
-        }
-        let source = m["source"].as_str().unwrap_or_default().to_owned();
-        if !is_host_path(&source) {
-            continue;
-        }
-        let meta = std::fs::metadata(&source).with_context(|| format!("bind mount source {source}"))?;
-        let destination = m["destination"].as_str().unwrap_or_default();
-        let tag = format!("bind-{}", hex(&Sha256::digest(destination.as_bytes())[..8]));
-        let vm_target = format!("/run/mnt/{tag}");
-        let (host_dir, spec_source) = if meta.is_dir() {
-            (PathBuf::from(&source), vm_target.clone())
-        } else {
-            let file = Path::new(&source);
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            (file.parent().map(Path::to_path_buf).unwrap_or_default(), format!("{vm_target}/{name}"))
-        };
-        let ro = m["options"].as_array().is_some_and(|o| o.iter().any(|o| o == "ro"));
-        p.shares.push(Share { tag: tag.clone(), path: host_dir, read_only: ro });
-        p.vm_mounts.push(Mount { kind: "virtiofs".into(), source: tag, target: vm_target, options: vec![] });
-        m["source"] = spec_source.into();
     }
 
     // Rootfs: disks for the layers, guest device paths in the mounts (letters after vda, the VM's own root)
@@ -257,7 +258,10 @@ fn transform_rootfs(mounts: &[Mount], letters: &mut Letters, bundle: &Path, disk
     }
     if erofs.len() > GPT_LAYER_THRESHOLD {
         let layers: Vec<PathBuf> = erofs.iter().map(|(_, m)| PathBuf::from(&m.source)).collect();
-        let vmdk = crate::gpt::write(bundle, &layers)?;
+        // Not in the bundle itself: nothing the shim writes sits beside the config it was given
+        let dir = bundle.join("vm");
+        std::fs::create_dir_all(&dir)?;
+        let vmdk = crate::gpt::write(&dir, &layers)?;
         let letter = letters.next()?;
         disks.push(Disk { path: vmdk, read_only: true, vmdk: true });
         for (n, (i, m)) in erofs.iter().enumerate() {
@@ -284,7 +288,7 @@ fn transform_rootfs(mounts: &[Mount], letters: &mut Letters, bundle: &Path, disk
 }
 
 /// `socket=PATH,mode=unixgram|unixstream,mac=MAC[,dhcp=BOOL][,addr=CIDR][,features=…][,vfkit=…][,vnet_hdr=…]`.
-/// On Windows both modes are a stream socket with length-prefixed frames, which is libkrun's `unixstream`.
+/// Here both modes are a stream socket with length-prefixed frames, which is libkrun's `unixstream`.
 fn parse_network(v: &str) -> Result<(Nic, String)> {
     let (mut socket, mut mac, mut init) = (String::new(), None, Vec::new());
     for field in v.split(',') {
@@ -351,12 +355,6 @@ fn mac_string(m: &[u8; 6]) -> String {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// A Windows path (`C:\…`, `\\server\…`), as opposed to a guest path or a bundle-relative one.
-fn is_host_path(s: &str) -> bool {
-    let b = s.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || s.starts_with(r"\\")
 }
 
 #[cfg(test)]

@@ -6,11 +6,9 @@
 
 use crate::vm::{self, Disk};
 use anyhow::{Context, Result, bail};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
 
 pub fn main(args: &[String]) -> Result<()> {
@@ -51,9 +49,9 @@ fn erofs_size(path: &Path) -> Result<u64> {
 }
 
 fn sparse_file(path: &Path, len: u64) -> Result<()> {
-    std::fs::File::create(path)?;
-    let _ = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(path).creation_flags(CREATE_NO_WINDOW).output();
-    std::fs::OpenOptions::new().write(true).open(path)?.set_len(len)?;
+    let file = std::fs::File::create(path)?;
+    let _ = elpis::sys::mark_sparse(&file); // it only takes more room without
+    file.set_len(len)?;
     Ok(())
 }
 
@@ -65,7 +63,8 @@ fn in_vm(args: &[String], disks: &[Disk], near: &Path) -> Result<()> {
     for d in disks {
         cmd.arg(if d.read_only { "ro" } else { "rw" }).arg(&d.path);
     }
-    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+    elpis::sys::no_window(&mut cmd);
     let mut child = cmd.spawn().context("starting the tools VM")?;
     let clock = std::time::Instant::now();
     while child.try_wait()?.is_none() {

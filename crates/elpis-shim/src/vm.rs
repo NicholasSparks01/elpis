@@ -1,8 +1,9 @@
-//! The VM: libkrun (WHP) in this process, booting the elpis guest kernel straight into vminitd.
+//! The VM: libkrun (on WHP or KVM) in this process, booting the elpis guest kernel straight into vminitd.
 //!
 //! libkrun's `run()` never returns: when the guest powers off it ends the whole process. That's why there is
 //! one shim process per VM, as with sbx.
 
+use crate::host;
 use anyhow::{Context, Result, bail};
 use krun::api::device_builders::{TsiFlags, VsockDevice};
 use krun::api::{
@@ -11,7 +12,6 @@ use krun::api::{
     init_log,
 };
 use socket2::Socket;
-use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -46,8 +46,27 @@ pub struct VmSpec {
     pub shares: Vec<Share>,
     pub nics: Vec<Nic>,
     pub init_args: Vec<String>,
-    /// Sockets, console and libkrun logs (`<bundle>\vm`)
+    pub sockets: Sockets,
+    /// Console and libkrun logs (`<bundle>\vm`)
     pub state: PathBuf,
+}
+
+/// The host's ends of the vsock ports.
+#[derive(Clone, Debug)]
+pub struct Sockets {
+    /// Where vminitd's connection to port 1025 arrives
+    pub rpc: PathBuf,
+    /// Where to connect for a stream to port 1026
+    pub stream: PathBuf,
+}
+
+impl Sockets {
+    /// The sockets of the box whose bundle this is.
+    pub fn of(bundle: &Path) -> Result<Sockets> {
+        let work = bundle.parent().context("the bundle isn't in a box's folder")?;
+        let [rpc, stream] = elpis::session::SHIM_SOCKETS.map(|name| elpis::sys::shim_socket_path(work, name));
+        Ok(Sockets { rpc: rpc?, stream: stream? })
+    }
 }
 
 /// The guest kernel and VM rootfs (vminitd + crun): `ELPIS_KERNEL` / `ELPIS_ROOTFS`, else beside this
@@ -65,20 +84,31 @@ pub fn guest_files() -> Result<(PathBuf, PathBuf)> {
         if let Some(sbx) = elpis::sys::sbx_libexec().map(|d| d.join(sbx_name)).filter(|p| p.exists()) {
             return Ok(sbx);
         }
-        bail!("can't find {name}: set {var} or put it beside elpis-shim.exe (scripts/build-guest.sh --install)")
+        bail!("can't find {name}: set {var} or put it beside {} (scripts/build-guest.sh --install)", elpis::sys::exe_name("elpis-shim"))
     };
     Ok((
-        find("ELPIS_KERNEL", "elpis-kernel-x86_64", "nerdbox-kernel-x86_64")?,
-        find("ELPIS_ROOTFS", "elpis-rootfs-x86_64.erofs", "nerdbox-rootfs-x86_64.erofs")?,
+        find("ELPIS_KERNEL", &elpis::session::guest_kernel(), "nerdbox-kernel-x86_64")?,
+        find("ELPIS_ROOTFS", &elpis::session::guest_rootfs(), "nerdbox-rootfs-x86_64.erofs")?,
     ))
+}
+
+/// Locks every disk the VM will write to, for as long as this process lives: two VMs on one disk destroy it.
+fn hold_disks(disks: &[Disk]) -> Result<()> {
+    for d in disks.iter().filter(|d| !d.read_only) {
+        if let Some(lock) = host::lock_disk(&d.path)? {
+            leak(lock);
+        }
+    }
+    Ok(())
 }
 
 /// Boots the VM on its own thread and returns once vminitd has connected back on vsock 1025.
 pub fn boot(spec: VmSpec, log: &crate::Logger) -> Result<Socket> {
+    host::check_hypervisor()?;
     let (kernel, rootfs) = guest_files()?;
+    hold_disks(&spec.disks)?;
     std::fs::create_dir_all(&spec.state)?;
-    let rpc = spec.state.join("run_vminitd.sock");
-    let stream = spec.state.join("streaming.sock");
+    let Sockets { rpc, stream } = spec.sockets.clone();
     let _ = std::fs::remove_file(&stream);
 
     // vminitd dials vsock 1025; libkrun connects that to this socket, where we accept it
@@ -136,7 +166,7 @@ pub fn boot(spec: VmSpec, log: &crate::Logger) -> Result<Socket> {
     let clock = std::time::Instant::now();
     let conn = conn_rx
         .recv_timeout(Duration::from_secs(60))
-        .context("vminitd didn't connect within 60 s (the guest's console is in vm\\krun.log)")??;
+        .context("vminitd didn't connect within 60 s (the guest's console is in krun.log in the bundle's vm folder)")??;
     log.info("vminitd connected", &[("t_boot_ms", clock.elapsed().as_millis().to_string())]);
     Ok(conn)
 }
@@ -160,7 +190,7 @@ fn build(
         _ => LogLevel::Warn,
     };
     let krun_log: &'static std::fs::File = leak(std::fs::File::create(state.join("krun.log"))?);
-    init_log(Some(krun_log.as_handle()), level, LogStyle::Never, LogOptions::empty()).map_err(|e| anyhow::anyhow!("libkrun log: {e:?}"))?;
+    init_log(Some(host::borrowed(krun_log)), level, LogStyle::Never, LogOptions::empty()).map_err(|e| anyhow::anyhow!("libkrun log: {e:?}"))?;
 
     let payload = Payload::load_external(&kernel.to_string_lossy(), KernelFormat::Elf, None, cmdline)
         .map_err(|e| anyhow::anyhow!("loading {}: {e:?}", kernel.display()))?;
@@ -183,12 +213,11 @@ fn build(
         devices.push(Box::new(move |m| m.add_block(b)));
     }
     for s in &spec.shares {
-        // libkrun opens the root with an NT path, so it must be absolute
-        let path = std::path::absolute(&s.path)?;
+        let path = host::share_root(&s.path).with_context(|| format!("shared folder {}", s.path.display()))?;
         let mut fs = if s.read_only { FsDevice::new_read_only(&s.tag, &path.to_string_lossy()) } else { FsDevice::new(&s.tag, &path.to_string_lossy()) }
             .map_err(|e| anyhow::anyhow!("share {}: {e:?}", s.path.display()))?;
-        // A shared Windows folder: files look owned by whoever in the box asks (the agent user can write its
-        // workspace), and edits made on Windows show up in the box (no guest page cache for file data)
+        // A shared folder: files look owned by whoever in the box asks (the agent user can write its workspace),
+        // and edits made on the host show up in the box (no guest page cache for file data)
         fs.set_permission_semantics(PermissionSemantics::LinuxSimplified).map_err(|e| anyhow::anyhow!("share permissions: {e:?}"))?;
         fs.set_cache_policy(CachePolicy::Never).map_err(|e| anyhow::anyhow!("share cache policy: {e:?}"))?;
         devices.push(Box::new(move |m| m.add_fs(fs)));
@@ -284,11 +313,13 @@ adder!(PciDeviceManager<'static>);
 /// console into `console`, and `init=/sbin/elpis-mkfs -- ARGS`. Never returns: libkrun ends the process when
 /// the guest powers off, so the caller runs this in a child process and reads the console afterwards.
 pub fn run_tool(args: &[String], disks: &[Disk], console: &Path) -> Result<std::convert::Infallible> {
+    host::check_hypervisor()?;
     let (kernel, rootfs) = guest_files()?;
+    hold_disks(disks)?;
     // libkrun writes hvc0's output (port 0 of a default console with no terminal) to its log, so the log
     // file is the console
     let log_file: &'static std::fs::File = leak(std::fs::File::create(console)?);
-    init_log(Some(log_file.as_handle()), LogLevel::Warn, LogStyle::Never, LogOptions::empty()).map_err(|e| anyhow::anyhow!("libkrun log: {e:?}"))?;
+    init_log(Some(host::borrowed(log_file)), LogLevel::Warn, LogStyle::Never, LogOptions::empty()).map_err(|e| anyhow::anyhow!("libkrun log: {e:?}"))?;
     let cmdline = format!("console=hvc0 root=/dev/vda rootfstype=erofs ro init=/sbin/elpis-mkfs -- {}", args.join(" "));
     let payload = Payload::load_external(&kernel.to_string_lossy(), KernelFormat::Elf, None, &cmdline)
         .map_err(|e| anyhow::anyhow!("loading {}: {e:?}", kernel.display()))?;

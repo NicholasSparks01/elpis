@@ -513,6 +513,7 @@ dependencies = [
  "anyhow",
  "elpis",
  "elpis-testdir",
+ "libc",
  "libkrun",
  "serde_json",
  "sha2",

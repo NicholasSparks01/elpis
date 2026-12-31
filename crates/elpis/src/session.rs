@@ -65,6 +65,61 @@ impl Config {
     pub fn spec(&self) -> PathBuf {
         self.bundle().join("config.json")
     }
+
+    /// The container's stdout and stderr.
+    fn stdio_pipes(&self) -> [String; 2] {
+        ["stdout", "stderr"].map(|what| format!("elpis-io-{}-{what}", self.id))
+    }
+
+    /// Every pipe of a run: the two above, the shim's log, and elpis-shim's own.
+    fn pipes(&self) -> Vec<String> {
+        let mut pipes = self.stdio_pipes().to_vec();
+        pipes.push(self.log_pipe());
+        pipes.push(format!("elpis-shim-{}-{}", self.namespace, self.id));
+        pipes
+    }
+
+    /// Where containerd's shims serve their log.
+    fn log_pipe(&self) -> String {
+        format!("containerd-shim-{}-{}-log", self.namespace, self.id)
+    }
+}
+
+/// The shim's own sockets: the one vminitd connects to, and the one for stdio streams.
+pub const SHIM_SOCKETS: [&str; 2] = ["run_vminitd.sock", "streaming.sock"];
+
+/// Removes what a run that has ended may have left of its pipes and sockets.
+fn remove_leftovers(work: &Path, pipes: &[String]) {
+    for address in pipes.iter().filter_map(|name| pipe::address(name).ok()) {
+        pipe::remove(&address);
+    }
+    remove_shim_sockets(work);
+    sys::remove_socket_dir(work);
+}
+
+/// Removes what the last run of the box in `work` left outside its folder, for a box about to be deleted. (A box's id
+/// and namespace are its name, unless `elpis boot` was given others.)
+pub(crate) fn remove_traces(work: &Path) {
+    let _ = crate::lifecycle::recover(work);
+    let name = work.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    remove_leftovers(work, &Config::new(work, name.clone(), name).pipes());
+}
+
+/// Removes the sockets of a shim that has ended: libkrun ends its process without cleaning up.
+pub(crate) fn remove_shim_sockets(work: &Path) {
+    for path in SHIM_SOCKETS.iter().filter_map(|name| sys::shim_socket_path(work, name).ok()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The guest kernel's file name, for this machine's processor.
+pub fn guest_kernel() -> String {
+    format!("elpis-kernel-{}", std::env::consts::ARCH)
+}
+
+/// The guest rootfs's file name.
+pub fn guest_rootfs() -> String {
+    format!("elpis-rootfs-{}.erofs", std::env::consts::ARCH)
 }
 
 /// Where boxes, images, kits, templates and the proxy CA live: `ELPIS_HOME`, else `%USERPROFILE%\elpis` on Windows and
@@ -95,7 +150,7 @@ pub fn default_shim() -> PathBuf {
 /// Whether elpis's own shim and guest (scripts/build-guest.sh --install) sit beside this program.
 pub fn own_guest_installed() -> bool {
     let shim = elpis_shim();
-    shim.exists() && shim.with_file_name("elpis-rootfs-x86_64.erofs").exists() && shim.with_file_name("elpis-kernel-x86_64").exists()
+    shim.exists() && shim.with_file_name(guest_rootfs()).exists() && shim.with_file_name(guest_kernel()).exists()
 }
 
 /// A shim choice: `krun` (elpis's own), `sbx` or empty (sbx's shim, on an OS that has it), or a path.
@@ -149,7 +204,8 @@ impl Session {
         let work = std::path::absolute(&config.work)?;
         // The shim starts in the bundle, where a path relative to here would name something else
         let shim = std::path::absolute(&config.shim).unwrap_or_default();
-        let config = Config { work, shim, ..config };
+        let config = Config { work: work.clone(), shim, ..config };
+        let pipes = config.pipes();
         let (spec, rootfs) = (config.spec(), config.work.join("rootfs.json"));
         if !spec.exists() || !rootfs.exists() {
             bail!("missing {} or {}; make the box with `elpis create` or `run`", spec.display(), rootfs.display());
@@ -167,6 +223,7 @@ impl Session {
                 Ok(session)
             }
             Err(e) => {
+                remove_leftovers(&work, &pipes);
                 lifecycle.fail(&format!("{e:#}"));
                 Err(e)
             }
@@ -240,8 +297,7 @@ impl Session {
         );
 
         // Read even when off (the lines are dropped): an unread log pipe stalls the shim
-        let pipe = format!("containerd-shim-{}-{}-log", config.namespace, config.id);
-        tokio::spawn(shimlog::follow(pipe, config.shim_log, log.clone()));
+        tokio::spawn(shimlog::follow(config.log_pipe(), config.shim_log, log.clone()));
 
         let client = Client::connect(&address, &config.namespace).await?;
         let execs = Execs::new(client.clone(), &config.id, &spec, "", &log)?;
@@ -306,8 +362,7 @@ impl Session {
             create = create.msg(3, mount);
         }
         if config.stdio {
-            let stdout_pipe = format!("elpis-io-{}-stdout", config.id);
-            let stderr_pipe = format!("elpis-io-{}-stderr", config.id);
+            let [stdout_pipe, stderr_pipe] = config.stdio_pipes();
             stdio::serve(&stdout_pipe, "ctr".into(), Color::Cyan, &self.log)?;
             stdio::serve(&stderr_pipe, "ctr".into(), Color::DarkCyan, &self.log)?;
             create = create.str(6, &pipe::address(&stdout_pipe)?).str(7, &pipe::address(&stderr_pipe)?);
@@ -441,9 +496,9 @@ impl Session {
         }
         self.teardown().await;
         self.lifecycle.set(BoxState::Stopped, None);
-        let work = self.config.work.clone();
+        let (work, pipes) = (self.config.work.clone(), self.config.pipes());
         drop(self); // closes our sockets
-        sys::remove_socket_dir(&work);
+        remove_leftovers(&work, &pipes);
     }
 
     /// Clean up the way containerd does: Delete, Shutdown, then make sure the shim process is gone.

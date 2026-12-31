@@ -1,6 +1,6 @@
 # elpis-shim
 
-A containerd shim (v2, ttrpc) that runs a elpis box in a microVM on **libkrun over Windows Hypervisor Platform**. It needs no `sailor.dll` and no Go.
+A containerd shim (v2, ttrpc) that runs an elpis box in a microVM on **libkrun**, over Windows Hypervisor Platform or KVM. It needs no `sailor.dll` and no Go.
 
 It is a drop-in for sbx's `containerd-shim-nerdbox-v1.exe` + `sailor.dll`:
 - same command line (`-namespace -id -address -publish-binary start|delete`)
@@ -17,11 +17,11 @@ elpis boot --work C:\Users\me\elpis\mybox --net --shim krun
 $env:ELPIS_SHIM = 'krun'   # elpis then uses it, for commands and the dashboard
 ```
 
-`elpis-shim.exe` must sit beside `elpis.exe`.
+`elpis-shim.exe` must sit beside `elpis.exe` (on Linux both without the `.exe`). What depends on the host's OS is in `src/host/`.
 
 ## Building
 
-libkrun 2.0 is pinned and patched (the patch adds external-kernel boot on Windows):
+libkrun 2.0 is pinned and [patched](#libkrun-patches):
 
 ```bash
 ./scripts/fetch-libkrun.sh
@@ -60,7 +60,7 @@ Once vminitd is up, the shim also subscribes to its event stream (`nerdbox.servi
 
 The guest also gets a **virtio-rtc** device: the host's clocks, which vminitd sees as a PTP clock. The shim calls vminitd's `Clock/Resync` in three cases:
 - at boot
-- whenever Windows resumes from sleep (`PowerRegisterSuspendResumeNotification`)
+- whenever Windows resumes from sleep (`PowerRegisterSuspendResumeNotification`); on Linux the next case covers it
 - whenever the host clock jumps (the wall clock and the monotonic counter disagree)
 
 `ELPIS_CLOCK_RESYNC_SECS` adds a periodic resync. The guest clock stays right across host sleep, as sbx's does.
@@ -80,7 +80,8 @@ Under `<box>\bundle\vm\`:
 |---|---|
 | `shim.log` | The shim's own log (also sent to the engine's log pipe) |
 | `krun.log` | libkrun's log (warnings by default; `ELPIS_KRUN_LOG=debug`) and the guest's console (`init_or_kernel` lines: kernel boot, vminitd's JSON log) |
-| `run_vminitd.sock`, `streaming.sock` | vsock 1025 and 1026, bridged to Windows AF_UNIX |
+| `run_vminitd.sock`, `streaming.sock` | vsock 1025 and 1026, bridged to AF_UNIX (on Linux in the [runtime folder](../../docs/architecture.md#host-operating-systems) instead) |
+| `merged_fs_gpt.vmdk`, `merged_fs_gpt_header.bin` | The GPT disk of an image with more than 8 layers |
 
 ## Environment
 
@@ -99,7 +100,7 @@ Under `<box>\bundle\vm\`:
 
 ## Verified
 
-Tested on a box made from the opencode kit, with Docker inside, a shared workspace and `--net`.
+Tested on Windows, on a box made from the opencode kit, with Docker inside, a shared workspace and `--net`.
 
 | Check | Result |
 |---|---|
@@ -137,3 +138,5 @@ Tested on a box made from the opencode kit, with Docker inside, a shared workspa
 | `0007-windows-virtiofs-rename-paths` | Update the host paths virtio-fs keeps for its inodes when a file or directory is renamed. They were left stale for up to 5 s, so using what had just been renamed failed or, if the old name had been reused, could reach the wrong file. |
 | `0008-windows-virtiofs-unlink-paths` | Switch the host path virtio-fs keeps for a file to another of its hard links, inside the share, when the recorded one is removed. It was left stale for up to 5 s, so using the file through its other names failed or, if the removed name had been reused, could reach the wrong file. |
 | `0009-windows-virtiofs-replaced-links` | Do the same as `0008` when a rename replaces one of a file's hard links. For up to 5 s, linking that file through its other names linked the one that had replaced it. |
+| `0010-virtiofs-guest-names` | On every host, refuse guest file names that aren't a single directory entry. On Linux, `../x` or `/etc/passwd` from a hostile guest kernel reached files outside the share. |
+| `0011-linux-virtiofs-simplified-permissions` | Support the `LinuxSimplified` share permissions on Linux hosts without root, and never store setuid or setgid bits or device nodes. |

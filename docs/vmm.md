@@ -1,17 +1,17 @@
 # The VMM: what it must do for the elpis guest
 
-The VMM turns a kernel, some disk files and some sockets into a running Linux VM on Windows. In this project it is [libkrun](https://github.com/containers/libkrun) over Windows Hypervisor Platform (WHP), driven by [`elpis-shim`](../crates/elpis-shim). This document defines the VMM's job in terms of open interfaces: containerd/nerdbox's `pkg/vm` contract, and what the guest (`vminitd`) expects to find.
+The VMM turns a kernel, some disk files and some sockets into a running Linux VM. In this project it is [libkrun](https://github.com/containers/libkrun), over Windows Hypervisor Platform (WHP) or KVM on Linux, driven by [`elpis-shim`](../crates/elpis-shim). This document defines the VMM's job in terms of open interfaces: containerd/nerdbox's `pkg/vm` contract, and what the guest (`vminitd`) expects to find.
 
 ## 1. Where it sits
 
 ```
 engine (crates/elpis)
-  │ ttrpc over a named pipe: containerd.task.v3.Task
+  │ ttrpc over a named pipe (on Linux a Unix socket): containerd.task.v3.Task
 elpis-shim (Rust)            ── prepares disks, shares, NIC; forwards Task calls to vminitd
   │ libkrun API (in-process)
 libkrun                        ── the VMM
-  │ WHv* (WinHvPlatform.dll)
-Windows Hypervisor Platform
+  │ WHv* (WinHvPlatform.dll), or ioctls on /dev/kvm
+Windows Hypervisor Platform, or KVM
   ═══════════════ VM boundary ═══════════════
 guest kernel                   ── Linux + containerd/nerdbox's patches (guest/)
 VM rootfs (erofs)              ── vminitd + crun (guest/)
@@ -79,7 +79,7 @@ virtio-mmio is the default; virtio-pci (legacy INTx) works with this project's l
 1. Boot the kernel with the command line above and reach vminitd in under 1 s.
 2. vminitd dials vsock 1025; ttrpc `Create` succeeds.
 3. A VMDK composite of N erofs files appears as one GPT disk with N partitions; the ext4 writable layer mounts read-write and survives a hard stop.
-4. virtio-fs shares a Windows folder read-write, honours read-only shares, and shows host-side edits in the guest.
+4. virtio-fs shares a host folder read-write, honours read-only shares, and shows host-side edits in the guest.
 5. virtio-net passes the box's traffic through the engine's netstack (DNS, TCP, published ports).
 6. vsock 1026 streams carry stdio for `exec` and a TTY session with `ResizePty`.
 7. Memory is committed on demand and returned through free page reporting.
@@ -87,9 +87,9 @@ virtio-mmio is the default; virtio-pci (legacy INTx) works with this project's l
 9. Kill, Delete and Shutdown end cleanly and the process exits.
 10. Docker inside the box: `dockerd` starts on `docker.img` and runs a container.
 
-elpis-shim passes all ten on a real box. See its [README](../crates/elpis-shim/README.md).
+elpis-shim passes all ten on a real box on Windows. On Linux, 8 is untested. See its [README](../crates/elpis-shim/README.md).
 
-## 5. libkrun on WHP: what needed fixing
+## 5. libkrun: what needed fixing
 
 | Patch | Problem |
 |---|---|
@@ -102,8 +102,11 @@ elpis-shim passes all ten on a real box. See its [README](../crates/elpis-shim/R
 | `0007-windows-virtiofs-rename-paths` | The Windows virtio-fs passthrough kept the old host path of a renamed file or directory until the guest looked it up again (up to 5 s). Linking or truncating a renamed file, and most work inside a renamed directory, failed with ENOENT; if the old name had been reused, a link picked the wrong file and a new file landed in the wrong directory. A rename now updates the path of what moved and of everything known inside it. |
 | `0008-windows-virtiofs-unlink-paths` | The Windows virtio-fs passthrough keeps one host path per file, the name looked up last. Removing that name left the path pointing at it, so for up to 5 s linking or truncating the file through another hard link failed with ENOENT or, if the removed name had been reused, a link picked the wrong file. An unlink now switches to a remaining link, and only to one in a directory the guest has looked up, because links can also be outside the share. |
 | `0009-windows-virtiofs-replaced-links` | Renaming a file over one of another file's hard links left the replaced file's recorded path at that name, now the other file. For up to 5 s, linking the replaced file through its other names linked the wrong file. A rename now switches the replaced file to a remaining link, as an unlink does. |
+| `0010-virtiofs-guest-names` | The virtio-fs server checked guest file names only for NUL bytes, and the Linux passthrough hands them to `openat`, `unlinkat` and the like, so a hostile guest kernel could send `../x` or `/etc/passwd` and read, make, remove or move host files outside the share. The server, which every host shares, now answers EINVAL to any name that isn't a single directory entry. (0006 stays, for names that only Windows misreads.) |
+| `0011-linux-virtiofs-simplified-permissions` | The `LinuxSimplified` permissions the shim uses were refused on Linux hosts, and the default ones need root: a box user whose uid isn't yours couldn't create files. On Linux, too, files now look owned by whoever asks, `chown` is ignored, and everything is created as the user running the VM. Setuid and setgid bits aren't stored and device nodes are refused, since those files are yours on the host. |
 
 Also learned:
-- the guest needs ACPI even on MMIO
+- the guest needs ACPI even on MMIO (seen on WHP; used on KVM too)
 - virtio-fs needs absolute host paths
+- on Linux, a share keeps a file open for every file the guest has looked up, so the shim raises its limit on open files
 - with no terminal attached, `hvc0` output reaches the host through libkrun's log
