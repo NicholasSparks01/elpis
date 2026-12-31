@@ -938,7 +938,7 @@ impl App {
         };
         let mut file = BoxFile::load_or_default(&path);
         if file.ports.iter().any(|q| q.host == p.host) {
-            return self.say(format!("Windows port {} is already published", p.host), WARN);
+            return self.say(format!("port {} on this computer is already published", p.host), WARN);
         }
         if let Some(net) = &net
             && let Err(e) = net.publish(p.host_addr(), p.guest)
@@ -1683,14 +1683,14 @@ impl App {
         let Some(entry) = self.current() else { return };
         let file = BoxFile::load_or_default(&entry.work.path);
         let live = entry.rt.lock().unwrap().net.as_ref().map(|n| n.published());
-        let title = Line::from(vec![" Ports ".into(), " box → Windows · n publish · d remove · applies at once when running ".fg(DIM)]);
+        let title = Line::from(vec![" Ports ".into(), " box → this computer · n publish · d remove · applies at once when running ".fg(DIM)]);
         if file.ports.is_empty() {
             self.rows = 0;
             let text = vec![
                 Line::from("No published ports.").fg(DIM),
                 Line::from(""),
                 Line::from("Press n and type HOST:BOX (8080:80), just BOX (3000), or IP:HOST:BOX (0.0.0.0:8080:80 for the LAN).").fg(DIM),
-                Line::from("A server in the box, or a `docker run -p` container in it, is then at http://127.0.0.1:HOST on Windows.").fg(DIM),
+                Line::from("A server in the box, or a `docker run -p` container in it, is then at http://127.0.0.1:HOST on this computer.").fg(DIM),
             ];
             f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(Self::table_block(title, border)), area);
             return;
@@ -1714,7 +1714,7 @@ impl App {
         self.render_table(
             f,
             area,
-            vec!["On Windows", "In the box", "Status"],
+            vec!["On this computer", "In the box", "Status"],
             rows,
             vec![Constraint::Min(28), Constraint::Length(12), Constraint::Min(14)],
             Self::table_block(title, border),
@@ -1938,7 +1938,7 @@ impl App {
             lines.push(Line::from(vec!["Name       ".fg(DIM), cursor(*field == 0, name).bold()]));
             if source.wants_workspace() {
                 lines.push(Line::from(vec!["Workspace  ".fg(DIM), cursor(*field == 1, workspace).bold()]));
-                lines.push(Line::from("           (a Windows folder shared into the box, like sbx run's PATH)").fg(DIM));
+                lines.push(Line::from("           (a folder of yours shared into the box, like sbx run's PATH)").fg(DIM));
             }
             let docker_text = match docker {
                 None if matches!(source, NewSource::Kit(_)) => "auto (on for sbx agent images)".fg(DIM),
@@ -1971,7 +1971,7 @@ impl App {
             ),
             Mode::ConfirmDelete(n) => (
                 " Delete box ",
-                format!("Delete {n}? Its disk goes with it (anything installed or changed inside). Shared Windows folders and templates are kept."),
+                format!("Delete {n}? Its disk goes with it (anything installed or changed inside). Shared folders and templates are kept."),
                 "[y] delete    any other key cancels".to_owned(),
             ),
             Mode::NewRule(v) => (" New rule ", "Pattern (example.com, *.example.com, 1.2.3.4, 10.0.0.0/8, host:443):".to_owned(), format!("{v}█")),
@@ -2075,7 +2075,7 @@ fn run_popup_lines(run: &RunCapsule) -> Vec<Line<'static>> {
         lines.push(Line::from(vec!["  network  ".fg(DIM), display_safe(&run.grants.network.join(", ")).fg(GOOD)]));
     }
     if run.grants.host_access {
-        lines.push(Line::from(vec!["  host     ".fg(DIM), "access to this Windows machine's services".fg(WARN)]));
+        lines.push(Line::from(vec!["  host     ".fg(DIM), "access to this computer's services".fg(WARN)]));
     }
     let credentials = &capsule.spec.requests.credentials;
     if !credentials.is_empty() {
@@ -2129,7 +2129,7 @@ fn shutdown(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
 pub fn open() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let mut app = App::new(runtime.handle().clone());
-    let mut terminal = ratatui::try_init().context("the dashboard can't use this terminal; try Windows Terminal")?;
+    let mut terminal = ratatui::try_init().context("the dashboard can't use this terminal; try another one")?;
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let result = run(&mut terminal, &mut app).and_then(|_| shutdown(&mut terminal, &mut app));
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
@@ -2367,7 +2367,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         wait(&mut app, "the run popup", |a| matches!(a.mode, Mode::RunCapsule(_)));
         let screen = render(&mut app, 120, 40);
-        for want in ["Run Capsule", "tuitest/asker@1.0.0", "Standing", "unsigned", "example.com, *.example.org", "Windows machine's services", "credentials requested (anthropic)", "Box name", "asker", "Enter grants and creates"] {
+        for want in ["Run Capsule", "tuitest/asker@1.0.0", "Standing", "unsigned", "example.com, *.example.org", "this computer's services", "credentials requested (anthropic)", "Box name", "asker", "Enter grants and creates"] {
             assert!(screen.contains(want), "missing {want:?} in:\n{screen}");
         }
         assert!(!screen.contains("Workspace"), "this Capsule declares no workspace");

@@ -2,7 +2,7 @@
 
 # Elpis
 
-Run coding agents in microVM sandboxes on Windows, and on Linux ([new, incomplete](docs/architecture.md#host-operating-systems)). Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform or KVM) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys and sign-ins that never enter it. Boxes can be saved as templates, and everything is managed from a CLI or a terminal dashboard. A Rust workspace:
+Run coding agents in microVM sandboxes on Windows, and on Linux ([new](docs/architecture.md#host-operating-systems)). Each agent gets its own lightweight VM (libkrun on Windows Hypervisor Platform or KVM) and runs as a container inside it. The box has its own network with an egress policy, shared workspace folders, Docker inside if it wants it, and API keys and sign-ins that never enter it. Boxes can be saved as templates, and everything is managed from a CLI or a terminal dashboard. A Rust workspace:
 
 | Crate | What it is |
 |---|---|
@@ -93,7 +93,7 @@ elpis
   - **Logs:** the engine, network and shim log, including the kit's setup steps.
   - **Agents** (all boxes): the kits on Docker Hub (`docker.io/sbx`), agents first, with what's pulled. Enter makes a box (name + workspace folder), `p` pulls only, `R` refreshes the list.
   - **Templates** (all boxes): saved templates. Enter makes a box from one, `d` deletes it. `T` saves the selected (stopped) box as a template.
-- **Keys:** `s`/`x` start and stop, `Enter` toggles, `o` the box's agent and `t` a shell (both open in Windows Terminal), `a` copy the box, `X` delete it, `Tab`/`1`–`9` tabs, arrows or `hjkl`, `r` rescan, `q` quit (stops running boxes). The mouse works on cards, tabs and rows.
+- **Keys:** `s`/`x` start and stop, `Enter` toggles, `o` the box's agent and `t` a shell (both open in Windows Terminal; on Linux in tmux or the desktop's terminal), `a` copy the box, `X` delete it, `Tab`/`1`–`9` tabs, arrows or `hjkl`, `r` rescan, `q` quit (stops running boxes). The mouse works on cards, tabs and rows.
 
 VMs run inside the TUI process, so quitting it stops them.
 
@@ -120,7 +120,7 @@ elpis secret set anthropic
 elpis secret grant mybox anthropic
 ```
 
-Like `sbx secret set`, this stores an API key for a kit **service** (`anthropic`, `openai`, `github`, `google`, `groq`, `openrouter`, `xai`, …) in Windows Credential Manager. The key never enters a box:
+Like `sbx secret set`, this stores an API key for a kit **service** (`anthropic`, `openai`, `github`, `google`, `groq`, `openrouter`, `xai`, …) in Windows Credential Manager or, on Linux, the desktop's keyring. The key never enters a box:
 - **Inside:** the agent sees its key variable (such as `ANTHROPIC_API_KEY`) set to the sentinel `proxy-managed`.
 - **On the way out:** for HTTPS requests to the domains the kit lists for that service, elpis's network stack terminates TLS, sets the kit's header (such as `x-api-key: KEY` or `Authorization: Bearer KEY`), and re-encrypts to the real server.
 

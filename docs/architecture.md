@@ -58,7 +58,7 @@ The traits stop where a box stops being the same everywhere. Making and deleting
 
 ## Host operating systems
 
-Boxes run on Windows (x64, Windows Hypervisor Platform) and on Linux (x86_64, KVM). Linux support is new. Not there yet: storing keys and sign-ins, and opening terminals from the dashboard. The rest of this documentation is written for Windows.
+Boxes run on Windows (x64, Windows Hypervisor Platform) and on Linux (x86_64, KVM). Linux support is new. The rest of this documentation is written for Windows, with what differs on Linux named where it matters and in the table below.
 
 What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` for what every Unix has, and `linux.rs` for what only Linux has. What only the VM's process needs is in `crates/elpis-shim/src/host/`. Nothing else asks which OS it runs on, and a test enforces that.
 
@@ -72,7 +72,9 @@ What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` fo
 | What the shim may touch | Whatever you may | Its own box's files: it gives up the rest before it starts the VM ([`confine.rs`](../crates/elpis-shim/src/confine.rs), Landlock) |
 | One VM per disk | The disk is opened without sharing | A file lock the shim holds on every disk the box can write to |
 | A workspace's path in the box | `C:\code\app` → `/c/code/app` | The same path. `/`, `/home`, `/usr` and the like, and anything in `/dev`, `/etc`, `/proc`, `/run` or `/sys`, can't be shared, since that would hide the box's own |
-| Stored keys and sign-ins | Credential Manager, DPAPI | Not supported yet: storing one fails |
+| Stored keys | Credential Manager | The desktop's keyring, over D-Bus (Secret Service); with `ELPIS_SECRETS=file`, a file only you can read |
+| Sign-ins | Files encrypted with DPAPI | Files encrypted with AES-256-GCM, whose key is kept where the stored keys are |
+| Terminals from the dashboard | Windows Terminal | A tmux window when the dashboard runs in tmux, else the desktop's terminal (`xdg-terminal-exec`, `x-terminal-emulator`), else the command to run yourself |
 
 ## Box states
 

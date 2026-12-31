@@ -19,16 +19,16 @@ impl SecretStore for CredentialManager {
         set(service, secret)
     }
 
-    fn get(&self, service: &str) -> Option<String> {
-        get(service)
+    fn get(&self, service: &str) -> Result<Option<String>> {
+        Ok(get(service))
     }
 
     fn remove(&self, service: &str) -> Result<bool> {
         remove(service)
     }
 
-    fn list(&self) -> Vec<String> {
-        list()
+    fn list(&self) -> Result<Vec<String>> {
+        Ok(list())
     }
 }
 

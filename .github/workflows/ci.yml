@@ -51,5 +51,10 @@ jobs:
         run: cargo test --release --locked --workspace --exclude elpis-security-tests
       - name: Security tests
         run: ./scripts/security-tests.sh
+      # Stored keys and sign-ins in a real keyring, in a D-Bus session of its own
+      - name: Keyring
+        run: |
+          sudo apt-get update && sudo apt-get install -y gnome-keyring dbus
+          ./scripts/keyring-test.sh
       - name: Clippy
         run: cargo clippy --release --locked -- -D clippy::correctness

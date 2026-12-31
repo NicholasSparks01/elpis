@@ -8,11 +8,12 @@ Set these in the environment you run `elpis` in; the shim inherits them.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ELPIS_HOME` | `%USERPROFILE%\elpis` | The data folder |
+| `ELPIS_HOME` | `%USERPROFILE%\elpis`; on Linux `~/.local/share/elpis` | The data folder |
 | `ELPIS_SHIM` | `krun` when Elpis's guest is installed, else `sbx` | Which shim: `krun` (`elpis-shim.exe` beside the program), `sbx` (Docker Sandboxes' installed shim) or a path. `--shim` overrides it per command. |
 | `ELPIS_MKFS` | `vm` when the guest is installed, else `sbx` | How layers and disks are formatted: in a tools VM, or with Docker Sandboxes' `mkfs.*.exe` |
 | `ELPIS_DNS` | the host's first resolver, else `1.1.1.1` | Upstream DNS server (an IP) |
 | `ELPIS_CAPSULE_REGISTRY` | unset | Registry (`REGISTRY[/PREFIX]`) that `capsule search` searches instead of your store; `--registry` overrides it and `--local` ignores it |
+| `ELPIS_SECRETS` | unset | Linux only: `file` keeps keys unencrypted in a file only you can read, instead of the desktop's keyring ([Without a keyring](credentials.md#without-a-keyring-linux)) |
 | `ELPIS_MAX_CONNECTIONS` | `256` | Most concurrent TCP connections one box may have; more are refused |
 | `ELPIS_NET_DEBUG` | unset | Log IPv4 and ARP frames in both directions (very verbose) |
 
@@ -40,10 +41,10 @@ Set these in the environment you run `elpis` in; the shim inherits them.
 | `templates\` | Saved templates |
 | `capsules\NAMESPACE\NAME\VERSION\` | Built Capsules: `capsule.yaml` as written, `payload.tar.gz`, `build.json` with the digests and git provenance, and `signatures\KEYID.json` |
 | `capsules\.layers\` | Payloads converted to erofs layers by `capsule run`, shared by boxes from the same build |
-| `proxy\` | The credential proxy's CA (`ca.pem`, `ca.key.pem`), and `sign-ins\`: the tokens of [subscription sign-ins](credentials.md#subscription-sign-ins), encrypted for your Windows account |
+| `proxy\` | The credential proxy's CA (`ca.pem`, `ca.key.pem`), and `sign-ins\`: the tokens of [subscription sign-ins](credentials.md#subscription-sign-ins), encrypted for your account. On Linux with `ELPIS_SECRETS=file`, also `secrets.json`: your keys, unencrypted |
 | `capsule-trust.json` | Your Capsule signing policy: trusted public keys with their namespaces, and whether `capsule run` requires a signature. A file that can't be read, or lacks `requireSigned` or `keys`, is an error rather than a reset policy, so fix or delete it |
 
-Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at the new place. On another computer or Windows account the sign-ins can't be decrypted, so sign in again there.
+Moving the whole folder is safe while no box is running; point `ELPIS_HOME` at the new place. On another computer or account the sign-ins can't be decrypted, so sign in again there.
 
 ## A box folder
 

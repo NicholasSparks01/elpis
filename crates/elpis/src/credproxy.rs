@@ -104,7 +104,14 @@ impl CredProxy {
         if let Some(fault) = grants.fault() {
             bail!("{} can't be used ({fault}); fix or delete it, then grant the box its keys again", Grants::path_for(work).display());
         }
-        Self::for_kit(&kit, grants, crate::secrets::get, Arc::new(oauth::FileStore::in_data_folder()))
+        let fault = std::cell::RefCell::new(None);
+        let secret = |service: &str| crate::secrets::get(service).unwrap_or_else(|e| {
+            fault.replace(Some(e));
+            None
+        });
+        let proxy = Self::for_kit(&kit, grants, secret, Arc::new(oauth::FileStore::in_data_folder()))?;
+        // Said, rather than taken for a key that was never stored
+        fault.into_inner().map_or(Ok(proxy), |e| Err(e.context("reading the keys this box was granted")))
     }
 
     /// The rules of `kit` that `grants` covers and for which `secret` has a value, and the sign-ins it covers. Those

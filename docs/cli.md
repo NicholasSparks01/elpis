@@ -2,7 +2,7 @@
 
 The program is `elpis`. With no command it opens the [dashboard](tui.md). `elpis help COMMAND` prints the full options for any command, and `elpis --version` prints the version. This page lists every command; the [usage guide](usage.md) shows how they fit together.
 
-Options written `[IP:]HOST:BOX` describe a published port: a Windows port forwarded into the box. Without an IP it listens on loopback only.
+Options written `[IP:]HOST:BOX` describe a published port: a port on your computer forwarded into the box. Without an IP it listens on loopback only.
 
 ## Running agents and boxes
 
@@ -138,7 +138,7 @@ Shows what has happened to a box: it was created, it changed state, the VM and a
 
 ## Secrets
 
-Keys for the credential proxy and for registries are kept in Windows Credential Manager; subscription sign-ins made in boxes in an encrypted file. See [Credentials](credentials.md).
+Keys for the credential proxy and for registries are kept in Windows Credential Manager or, on Linux, the desktop's keyring; subscription sign-ins made in boxes in an encrypted file. See [Credentials](credentials.md).
 
 | Command | What it does |
 |---|---|
@@ -165,7 +165,7 @@ Keys for the credential proxy and for registries are kept in Windows Credential 
 | `capsule pull REFERENCE [--force]` | Download `REGISTRY/NAMESPACE/NAME:VERSION` (or `@sha256:…`) into your store |
 | `capsule search [WORDS…] [--registry R] [--local] [--all-versions]` | Find Capsules in your store, or in a registry that lists its repositories |
 | `capsule fork SOURCE NAME [--dir DIR] [--version V]` | Start your own Capsule from one: an editable folder with its lineage recorded |
-| `capsule keygen NAME` | Make a signing key (private half in Credential Manager); prints the public key |
+| `capsule keygen NAME` | Make a signing key (private half kept with your stored keys); prints the public key |
 | `capsule keys` | List your signing keys with their public keys |
 | `capsule sign REFERENCE --key KEY` | Sign a built Capsule |
 | `capsule trust add NAME ed25519:… --namespace NS` | Trust a key for the named namespaces (repeatable; `*` for all) |

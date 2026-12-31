@@ -97,7 +97,7 @@ fn url_host(url: &str) -> &str {
     url.split_once("://").map_or("", |(_, rest)| rest.split('/').next().unwrap_or_default())
 }
 
-/// The Credential Manager service holding the login for a registry: `registry.HOST` with `:` as `_`, as
+/// The stored secret holding the login for a registry: `registry.HOST` with `:` as `_`, as
 /// `user:password`. Set it with `elpis secret set registry.HOST`. Only that registry ever receives it.
 pub fn login_service(registry: &str) -> String {
     format!("registry.{}", registry.replace(':', "_"))
@@ -117,7 +117,9 @@ pub struct Registry {
 impl Registry {
     /// A client for `reference`, logged in if a login is stored for its registry (see [`login_service`]).
     pub fn new(reference: Reference) -> Registry {
-        let creds = crate::secrets::get(&login_service(&reference.registry)).and_then(|s| s.split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned())));
+        // Without a store to look in there's no login, which public images don't need
+        let stored = crate::secrets::get(&login_service(&reference.registry)).ok().flatten();
+        let creds = stored.and_then(|s| s.split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned())));
         Registry::with_login(reference, creds)
     }
 

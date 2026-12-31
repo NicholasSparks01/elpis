@@ -12,6 +12,8 @@ This guide takes you from a fresh clone to an agent running in its own microVM.
 | Docker Desktop with buildx | Builds the guest kernel and rootfs **once** | `docker buildx version` |
 | Windows Terminal (`wt.exe`) | Optional; terminals open in it when present | – |
 
+On Linux you need x86_64, read and write access to `/dev/kvm`, Rust stable and Docker with buildx (your distribution's package will do). A desktop keyring (GNOME Keyring or KWallet) holds your API keys; without one, see [Credentials](credentials.md#without-a-keyring-linux). The programs have no `.exe` there.
+
 Virtualization must be enabled in firmware. WHP coexists with Hyper-V and WSL2.
 
 ## 2. Build
@@ -72,7 +74,7 @@ With no command, `elpis` opens the dashboard (TUI). It shows every box with its 
 
 ## Where things live
 
-Everything Elpis creates is in `%USERPROFILE%\elpis` (or `ELPIS_HOME`): one folder per box, plus `images\`, `kits\`, `templates\` and `proxy\`. Deleting a box with `elpis rm NAME` removes its folder. See [Configuration](configuration.md#the-data-folder).
+Everything Elpis creates is in `%USERPROFILE%\elpis` (on Linux `~/.local/share/elpis`; or `ELPIS_HOME`): one folder per box, plus `images\`, `kits\`, `templates\` and `proxy\`. Deleting a box with `elpis rm NAME` removes its folder. See [Configuration](configuration.md#the-data-folder).
 
 ## Next
 

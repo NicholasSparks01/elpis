@@ -1,5 +1,6 @@
 //! Host-side secrets for the credential proxy, like `sbx secret set`: one per kit service (`anthropic`,
-//! `openai`, `github`, …), kept in the OS's own store (on Windows, Credential Manager, as `elpis/SERVICE`).
+//! `openai`, `github`, …), kept in the OS's own store (as `elpis/SERVICE`): Credential Manager on
+//! Windows, the desktop's keyring on Linux.
 //! They never enter a box: the proxy adds them to matching requests on the way out.
 
 use crate::sys::secrets::STORE;
@@ -8,11 +9,12 @@ use anyhow::{Result, bail};
 /// Where an OS keeps this user's secrets. Service names have been checked by the time they get here.
 pub trait SecretStore: Sync {
     fn set(&self, service: &str, secret: &str) -> Result<()>;
-    fn get(&self, service: &str) -> Option<String>;
+    /// None if there is none; an error if the store can't be read, as when it's locked
+    fn get(&self, service: &str) -> Result<Option<String>>;
     /// True if there was one
     fn remove(&self, service: &str) -> Result<bool>;
     /// The services that have one, sorted
-    fn list(&self) -> Vec<String>;
+    fn list(&self) -> Result<Vec<String>>;
 }
 
 pub(crate) fn check_service(service: &str) -> Result<()> {
@@ -29,8 +31,8 @@ pub fn set(service: &str, secret: &str) -> Result<()> {
 }
 
 /// The secret for `service`, if one is stored.
-pub fn get(service: &str) -> Option<String> {
-    check_service(service).ok()?;
+pub fn get(service: &str) -> Result<Option<String>> {
+    check_service(service)?;
     STORE.get(service)
 }
 
@@ -41,6 +43,6 @@ pub fn remove(service: &str) -> Result<bool> {
 }
 
 /// The services that have a secret stored.
-pub fn list() -> Vec<String> {
+pub fn list() -> Result<Vec<String>> {
     STORE.list()
 }

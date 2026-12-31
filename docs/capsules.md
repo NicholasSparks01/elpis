@@ -122,7 +122,7 @@ elpis capsule sign myteam/my-agent@0.1.0 --key alice
 elpis capsule push myteam/my-agent@0.1.0 registry.example.com/team
 ```
 
-`keygen` makes an Ed25519 key. The private half stays in Windows Credential Manager (`elpis/capsule-key.alice`) and is never printed; the public half (`ed25519:…`) is what you share. `push` publishes your signatures with the Capsule (sign after pushing, then push again, and the signature goes up). A Capsule built outside git is signed without a source record, and `sign` says so.
+`keygen` makes an Ed25519 key. The private half stays with your [stored keys](credentials.md) (`elpis/capsule-key.alice` in Windows Credential Manager or, on Linux, the desktop's keyring) and is never printed; the public half (`ed25519:…`) is what you share. `push` publishes your signatures with the Capsule (sign after pushing, then push again, and the signature goes up). A Capsule built outside git is signed without a source record, and `sign` says so.
 
 To decide whose signatures count, you keep a **trust list**:
 
@@ -152,8 +152,8 @@ That needs a registry that lists its repositories (`GET /v2/_catalog`). Docker H
 | Payload layers | `capsules\.layers\`, shared by boxes from the same build |
 | Your trust policy | `capsule-trust.json` |
 | A box's record | `capsule.lock` in the box's folder |
-| Signing keys | Windows Credential Manager, `elpis/capsule-key.NAME` |
-| Registry logins | Windows Credential Manager, `elpis/registry.HOST` |
+| Signing keys | Windows Credential Manager or the Linux desktop's keyring, `elpis/capsule-key.NAME` |
+| Registry logins | The same, `elpis/registry.HOST` |
 
 See [configuration](configuration.md#the-data-folder) for the data folder itself.
 

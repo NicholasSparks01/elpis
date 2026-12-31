@@ -24,7 +24,21 @@ elpis secret grant mybox anthropic
 | `secret rm SERVICE` | Remove a key |
 | `secret logout SERVICE` | Forget a sign-in |
 
-Keys are stored in **Windows Credential Manager** as generic credentials named `elpis/SERVICE`, protected by your Windows account.
+Keys are stored where your system keeps passwords:
+
+- **On Windows**, in Credential Manager, as generic credentials named `elpis/SERVICE`, protected by your Windows account.
+- **On Linux**, in the desktop's keyring (GNOME Keyring, KWallet or another that provides the Secret Service), as `elpis/SERVICE`. It is encrypted with your login password and unlocked when you log in. If it's locked when a box needs a key, the desktop asks you to unlock it. If you don't, the box starts without its keys, and Elpis says why.
+
+### Without a keyring (Linux)
+
+A server you reach over SSH usually has no unlocked keyring, and storing a key there fails. Elpis doesn't fall back to a file by itself, because the key would then be unencrypted. To choose that, set `ELPIS_SECRETS=file` wherever you run `elpis`:
+
+```bash
+export ELPIS_SECRETS=file
+elpis secret set anthropic
+```
+
+Keys are then in `proxy/secrets.json` in the data folder, readable by your account only. So is the key that encrypts [sign-ins](#subscription-sign-ins), so those are no better protected. Anyone who gets a copy of the folder, such as a backup, has them all. Keys aren't moved between the keyring and the file: after changing the setting, store them and sign in again.
 
 ## Subscription sign-ins
 
@@ -33,7 +47,7 @@ Some agents can use a subscription (such as a Claude or ChatGPT plan) in place o
 1. Let the box use the service: say yes when `run` asks, or use the dashboard's Keys tab or `elpis secret grant mybox SERVICE`. Do this **before** signing in, and restart the box if it's running.
 2. Sign in inside the box, the way the agent asks you to.
 
-The real tokens stay on Windows. The agent gets placeholders, saves those, and works as usual; Elpis refreshes the tokens when they run out. Every other box you allow the service starts signed in.
+The real tokens stay on the host. The agent gets placeholders, saves those, and works as usual; Elpis refreshes the tokens when they run out. Every other box you allow the service starts signed in.
 
 - **In a box that isn't allowed the service, a sign-in is the box's own:** the tokens go into the box, as they would on any computer, and Elpis doesn't keep them.
 - **One sign-in per service.** The first one made in a box that is allowed the service is kept, and is used by every box allowed it. When the provider's answer says which account it's for, a sign-in to a different account is refused until you run `secret logout`. This is so that a box can't move your other boxes to somebody else's account.
@@ -41,7 +55,7 @@ The real tokens stay on Windows. The agent gets placeholders, saves those, and w
 - **`secret logout SERVICE`** makes Elpis forget the tokens; boxes stop using them at their next request. It doesn't end the session at the provider. Do that on the provider's site.
 - **A sign-in file in the box is replaced** at each start with one holding placeholders, if the box is allowed a sign-in that Elpis keeps. The box's own earlier sign-in is lost.
 
-Tokens are kept in `proxy\sign-ins\` in the data folder, encrypted for your Windows account (DPAPI). They can't be read on another computer or by another account.
+Tokens are kept in `proxy\sign-ins\` in the data folder, encrypted for your account: on Windows with DPAPI, on Linux with a key that is kept in the keyring. They can't be read on another computer or by another account (with `ELPIS_SECRETS=file` the key is in the data folder too, so a copy of the folder is enough).
 
 ## Which boxes may use a key
 
