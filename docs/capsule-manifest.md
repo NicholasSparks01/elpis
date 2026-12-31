@@ -85,7 +85,7 @@ spec:
 | `interfaces.ports` | `BoxFile.ports` / `PortMap` | Capsule declares the guest port only; the host side is the consumer's choice |
 | `interfaces.workspace` | `BoxFile.workspace` | Capsule says required and where; the consumer supplies the folder |
 | `requests.network.allow` | `Kit.permissions.network.allow` | Only a request here; it goes through the consumer's `policy.rs` |
-| `requests.credentials` | `Kit.credentials` / `CredentialSpec` | Same shape, declaration only. Secrets stay in Windows Credential Manager via `secrets.rs` |
+| `requests.credentials` | `Kit.credentials` / `CredentialSpec` | Same shape, declaration only. Secrets stay in the OS's own store via `secrets.rs` |
 | `requests.hostAccess` | `policy.rs` opt-in | Same default (off) |
 | `mcp`, `bindings` | none | `kits.rs` doesn't carry over MCP gateways. New work |
 | `tests`, `examples`, `compatibility`, `derivedFrom`, `source` | none | New |

@@ -47,7 +47,7 @@ pub struct Grants {
 /// Whether a stored secret is one boxes can be given. Registry logins and Capsule signing keys are kept in the
 /// same store but are the host's own: a kit naming one as its service must not get it.
 pub fn grantable(service: &str) -> bool {
-    // Credential Manager ignores case, so `Registry.x` would read `registry.x`
+    // The stores ignore case, so `Registry.x` would read `registry.x`
     let service = service.to_ascii_lowercase();
     crate::secrets::check_service(&service).is_ok() && !service.starts_with("registry.") && !service.starts_with(crate::capsulesign::KEY_SERVICE_PREFIX)
 }
@@ -266,7 +266,7 @@ pub fn kit_of(work: &Path) -> Option<Kit> {
 
 /// What the box at `work` could use keys and sign-ins for. Empty for boxes not made from a kit.
 pub fn offers(work: &Path) -> Vec<Offer> {
-    kit_of(work).map(|kit| offers_of(&kit, &Grants::load(work).snapshot(), &crate::secrets::list(), &crate::oauth::FileStore::in_data_folder().list())).unwrap_or_default()
+    kit_of(work).map(|kit| offers_of(&kit, &Grants::load(work).snapshot(), &crate::secrets::list().unwrap_or_default(), &crate::oauth::FileStore::in_data_folder().list())).unwrap_or_default()
 }
 
 /// What to tell someone starting the box about keys and sign-ins its kit asks for and it hasn't been granted. Nothing

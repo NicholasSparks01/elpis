@@ -350,7 +350,7 @@ enum CapsuleAction {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Make a signing key: the private half goes into Credential Manager, the public key is printed to share
+    /// Make a signing key: the private half is stored like other secrets, the public key is printed to share
     Keygen { name: String },
     /// List this machine's signing keys with their public keys
     Keys,
@@ -847,6 +847,10 @@ async fn exec(args: ExecArgs) -> Result<i32> {
     let quiet = {
         let show = show.clone();
         Log::new(move |line| {
+            // Else a key the box was granted is just missing in it
+            if line.tag == "proxy" && line.text.starts_with("credential proxy off") {
+                eprintln!("elpis: {}", line.text);
+            }
             if !show.load(Ordering::SeqCst) || !line.tag.starts_with("exec") {
                 return;
             }
@@ -1026,7 +1030,7 @@ fn describe_event(e: &elpis::eventbus::Event) -> String {
     format!("{clock} UTC  {what}")
 }
 
-/// `sbx secret`: API keys for the credential proxy, kept in Windows Credential Manager. Boxes made from a kit
+/// `sbx secret`: API keys for the credential proxy, kept in the OS's own store. Boxes made from a kit
 /// get the keys they were granted added to their HTTPS requests; the box itself only sees `proxy-managed`.
 fn secret(action: SecretAction) -> Result<i32> {
     match action {
@@ -1054,7 +1058,7 @@ fn secret(action: SecretAction) -> Result<i32> {
             }
         }
         SecretAction::Ls { r#box: None } => {
-            for s in elpis::secrets::list() {
+            for s in elpis::secrets::list()? {
                 println!("{s}");
             }
             let sign_ins = elpis::oauth::FileStore::in_data_folder();
@@ -1247,7 +1251,7 @@ async fn capsule(action: CapsuleAction, log: &Log) -> Result<i32> {
             let public = elpis::capsulesign::create_key(&name)?;
             println!("created the signing key {name}");
             println!("  public key  {public}");
-            println!("  The private key stays in Credential Manager (elpis/capsule-key.{name}). Share the public key;");
+            println!("  The private key stays with your stored secrets (elpis/capsule-key.{name}). Share the public key;");
             println!("  others trust it with `elpis capsule trust add {name} {public} --namespace NS`.");
         }
         CapsuleAction::Keys => {
@@ -1474,7 +1478,7 @@ async fn capsule_run(args: CapsuleRunArgs, log: &Log) -> Result<i32> {
         println!("  network   {}", grants.network.join(", "));
     }
     if grants.host_access {
-        println!("  host      access to this Windows machine's services");
+        println!("  host      access to this computer's services");
     }
     if !requests.credentials.is_empty() {
         let services: Vec<&str> = requests.credentials.iter().map(|c| c.service.as_str()).collect();
@@ -1496,7 +1500,7 @@ fn ports(name: &str, publish: &[String], unpublish: &[u16]) -> Result<i32> {
     for text in publish {
         let p = PortMap::parse(text)?;
         if let Some(clash) = file.ports.iter().find(|q| q.host == p.host) {
-            anyhow::bail!("Windows port {} is already published ({clash})", p.host);
+            anyhow::bail!("port {} on this computer is already published ({clash})", p.host);
         }
         file.ports.push(p);
         changed = true;

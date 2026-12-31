@@ -3,7 +3,7 @@
 //!
 //! - `windows/`: Windows
 //! - `unix/`: what every Unix has (terminals, signals, sockets, file locks); a macOS port would share it
-//! - `linux.rs`: what only Linux has (`/proc`, the XDG folders)
+//! - `linux.rs`: what only Linux has (`/proc`, the XDG folders, the desktop's keyring and terminals)
 
 #[cfg(target_os = "linux")]
 mod linux;

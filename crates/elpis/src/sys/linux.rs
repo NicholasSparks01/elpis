@@ -1,9 +1,13 @@
-//! What only Linux has: `/proc`, the XDG folders, and (still to come) the desktop's keyring.
+//! What only Linux has: `/proc`, the XDG folders, the desktop's keyring and its terminals.
 
 use super::ProcessSample;
+use std::ffi::OsString;
 use std::io;
 use std::net::IpAddr;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// The fields of `/proc/PID/stat` from the third (the state) on; None if there's no such process.
 fn stat(pid: u32) -> Option<Vec<String>> {
@@ -101,47 +105,122 @@ fn first_server(resolv_conf: &str) -> Option<IpAddr> {
     servers.iter().find(|ip| ip.is_ipv4()).or(servers.first()).copied()
 }
 
-/// Not known yet how to; the dashboard shows the command instead.
-pub fn open_terminal(_title: &str, _program: &Path, _args: &[std::ffi::OsString]) -> Option<io::Result<()>> {
-    None
-}
-
-/// Encrypts or decrypts a kept sign-in. Refused until there is a keyring to hold the key: never in the clear.
-pub fn seal(_data: &[u8], _context: &str, _seal: bool) -> anyhow::Result<Vec<u8>> {
-    anyhow::bail!("keeping sign-ins isn't supported on Linux yet")
-}
-
-/// The desktop's keyring, once it is supported.
-pub mod secrets {
-    use crate::secrets::SecretStore;
-    use anyhow::{Result, bail};
-
-    pub static STORE: NotYet = NotYet;
-
-    pub struct NotYet;
-
-    impl SecretStore for NotYet {
-        fn set(&self, _service: &str, _secret: &str) -> Result<()> {
-            bail!("storing secrets isn't supported on Linux yet")
+/// Opens `program` in a new terminal: a tmux window if this one is in tmux, else a window of the desktop's preferred
+/// terminal. None if there's neither, as over SSH.
+pub fn open_terminal(title: &str, program: &Path, args: &[OsString]) -> Option<io::Result<()>> {
+    let set = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
+    let mut failed = None;
+    if set("TMUX") {
+        let mut tmux = Command::new("tmux");
+        tmux.args(["new-window", "-n", title]);
+        // A window gets tmux's environment, not ours
+        for (name, value) in std::env::vars().filter(|(name, _)| name.starts_with("ELPIS_") || name.starts_with("XDG_")) {
+            tmux.arg("-e").arg(tmux_word(format!("{name}={value}").into()));
         }
-
-        fn get(&self, _service: &str) -> Option<String> {
-            None
-        }
-
-        fn remove(&self, _service: &str) -> Result<bool> {
-            Ok(false)
-        }
-
-        fn list(&self) -> Vec<String> {
-            Vec::new()
+        tmux.arg(tmux_word(program.into())).args(args.iter().cloned().map(tmux_word));
+        match tmux.stdin(Stdio::null()).output() {
+            Ok(out) if out.status.success() => return Some(Ok(())),
+            Ok(out) => failed = Some(io::Error::other(format!("tmux: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+            Err(e) => failed = Some(e),
         }
     }
+    if set("WAYLAND_DISPLAY") || set("DISPLAY") {
+        for (terminal, before) in [("xdg-terminal-exec", &[][..]), ("x-terminal-emulator", &["-e"])] {
+            match launch(Command::new(terminal).args(before).arg(program).args(args)) {
+                Ok(()) => return Some(Ok(())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => failed = Some(io::Error::new(e.kind(), format!("{terminal}: {e}"))),
+            }
+        }
+    }
+    failed.map(Err)
 }
+
+/// `word` for tmux's command line, where a ';' at the end of a word ends the command; '\;' is a literal one.
+fn tmux_word(word: OsString) -> OsString {
+    let mut bytes = word.into_vec();
+    if bytes.last() == Some(&b';') {
+        bytes.insert(bytes.len() - 1, b'\\');
+    }
+    OsString::from_vec(bytes)
+}
+
+/// Starts a program that is to outlive this one, and gives it a moment to fail.
+fn launch(cmd: &mut Command) -> io::Result<()> {
+    // In a group of its own: Ctrl-C here isn't meant for it
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+    for _ in 0..15 {
+        match child.try_wait()? {
+            Some(status) if status.success() => return Ok(()), // handed over to one that was running
+            Some(status) => return Err(io::Error::other(format!("it ended at once ({status})"))),
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+const SEALED: u8 = 1; // the format: this byte, a nonce, then the encrypted data and its tag
+
+/// Encrypts (`seal`) or decrypts `data` with a key only this user's keyring has. Tied to `context`, so what was sealed for
+/// one can't stand in for another.
+pub fn seal(data: &[u8], context: &str, seal: bool) -> anyhow::Result<Vec<u8>> {
+    seal_with(&secrets::sign_in_key(seal)?, data, context, seal)
+}
+
+fn seal_with(key: &[u8; 32], data: &[u8], context: &str, seal: bool) -> anyhow::Result<Vec<u8>> {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| anyhow::anyhow!("a bad key"))?);
+    let aad = Aad::from(context.as_bytes());
+    if seal {
+        // Random: a key sees far fewer sign-ins than it would take for two to meet
+        let nonce: [u8; NONCE_LEN] = ring::rand::generate(&ring::rand::SystemRandom::new()).map_err(|_| anyhow::anyhow!("no random numbers"))?.expose();
+        let mut body = data.to_vec();
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), aad, &mut body).map_err(|_| anyhow::anyhow!("it is too long to encrypt"))?;
+        return Ok([&[SEALED], &nonce[..], &body].concat());
+    }
+    let open = || {
+        let (nonce, body) = data.strip_prefix(&[SEALED])?.split_at_checked(NONCE_LEN)?;
+        let mut body = body.to_vec();
+        let len = key.open_in_place(Nonce::try_assume_unique_for_key(nonce).ok()?, aad, &mut body).ok()?.len();
+        body.truncate(len);
+        Some(body)
+    };
+    open().ok_or_else(|| anyhow::anyhow!("it is damaged, or was encrypted with another key"))
+}
+
+pub mod secrets;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_sealed_opens_only_whole_with_its_key_and_for_its_context() {
+        let key = [7; 32];
+        let sealed = seal_with(&key, b"token", "a", true).unwrap();
+        assert_eq!(seal_with(&key, &sealed, "a", false).unwrap(), b"token");
+        assert_ne!(sealed, seal_with(&key, b"token", "a", true).unwrap(), "the nonce was used twice");
+        assert!(seal_with(&key, &sealed, "b", false).is_err() && seal_with(&[8; 32], &sealed, "a", false).is_err());
+        for i in 0..sealed.len() {
+            let mut bent = sealed.clone();
+            bent[i] ^= 1;
+            assert!(seal_with(&key, &bent, "a", false).is_err() && seal_with(&key, &sealed[..i], "a", false).is_err(), "byte {i}");
+        }
+    }
+
+    #[test]
+    fn a_command_cannot_end_tmuxs() {
+        let word = |w: &str| tmux_word(w.into()).into_string().unwrap();
+        assert_eq!((word("a; b"), word("a;"), word("a\\;"), word("")), ("a; b".into(), "a\\;".into(), "a\\\\;".into(), String::new()));
+    }
+
+    #[test]
+    fn a_terminal_that_fails_at_once_is_noticed() {
+        assert!(launch(&mut Command::new("true")).is_ok());
+        assert!(launch(&mut Command::new("false")).is_err());
+        assert_eq!(launch(&mut Command::new("no-such-terminal")).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn a_process_nobody_has_reaped_counts_as_gone() {

@@ -123,7 +123,7 @@ fn a_token_is_never_put_where_a_server_could_hand_it_back() {
 #[test]
 fn a_kit_cannot_pass_a_sign_in_off_as_an_api_key_or_the_other_way() {
     // Sign-ins aren't in the store API keys are read from, so there's no name a kit could ask for one by
-    assert!(!elpis::secrets::list().iter().any(|s| s.contains("sign-in") || s.ends_with(".oauth")));
+    assert!(!elpis::secrets::list().unwrap_or_default().iter().any(|s| s.contains("sign-in") || s.ends_with(".oauth")));
     for service in ["registry.ghcr.io", "capsule-key.me"] {
         let kit = KIT.replace("claude-plan", service);
         let dir = temp_dir("own-sign-in");

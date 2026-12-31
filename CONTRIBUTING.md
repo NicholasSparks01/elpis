@@ -10,7 +10,7 @@ Thanks for helping. Bug reports, fixes, docs and features are all welcome.
 
 ## Setting up
 
-Follow [Getting started](docs/getting-started.md): fetch libkrun, build, build the guest. To run boxes you need Windows with Windows Hypervisor Platform, or Linux on x86_64 with KVM. Linux support is [new and incomplete](docs/architecture.md#host-operating-systems).
+Follow [Getting started](docs/getting-started.md): fetch libkrun, build, build the guest. To run boxes you need Windows with Windows Hypervisor Platform, or Linux on x86_64 with KVM. Linux support is new; [what differs there](docs/architecture.md#host-operating-systems).
 
 ## Checks
 

@@ -102,11 +102,11 @@ fn check_key_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Make a signing key and keep its private half in Credential Manager. Returns the public key to share.
+/// Make a signing key and keep its private half with the stored secrets. Returns the public key to share.
 pub fn create_key(name: &str) -> Result<String> {
     check_key_name(name)?;
     let service = format!("{KEY_SERVICE_PREFIX}{name}");
-    if crate::secrets::get(&service).is_some() {
+    if crate::secrets::get(&service)?.is_some() {
         bail!("a signing key named {name} already exists; pick another name, or remove it with `elpis secret rm {service}`");
     }
     let (pkcs8, public) = generate()?;
@@ -114,16 +114,17 @@ pub fn create_key(name: &str) -> Result<String> {
     Ok(public_key_string(&public))
 }
 
-/// The private key named `name`, from Credential Manager.
+/// The private key named `name`.
 pub fn load_key(name: &str) -> Result<Vec<u8>> {
     check_key_name(name)?;
-    let stored = crate::secrets::get(&format!("{KEY_SERVICE_PREFIX}{name}")).with_context(|| format!("no signing key named {name}; `elpis capsule keygen {name}` makes one"))?;
+    let stored = crate::secrets::get(&format!("{KEY_SERVICE_PREFIX}{name}"))?.with_context(|| format!("no signing key named {name}; `elpis capsule keygen {name}` makes one"))?;
     b64::decode(stored.trim()).context("the stored signing key is damaged")
 }
 
 /// Signing keys on this machine with their public keys.
 pub fn keys() -> Vec<(String, String)> {
     crate::secrets::list()
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|s| s.strip_prefix(KEY_SERVICE_PREFIX).map(str::to_owned))
         .filter_map(|n| {

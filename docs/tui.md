@@ -27,7 +27,7 @@ With no command, `elpis` opens the TUI. (In a script, or with its input or outpu
 | `s` / `x` | Start / stop the selected box |
 | `Enter` (box list focused) | Start the box, or stop it if it is running |
 | `o` | Open the box's agent in a terminal |
-| `t` | Open a shell in the box |
+| `t` | Open a shell in the box. Terminals open in Windows Terminal; on Linux in a tmux window if the dashboard runs in tmux, else in the desktop's terminal. With neither, the dashboard shows the command to run |
 | `a` | New box as a copy of the selected one (same image, empty disk) |
 | `T` | Save the selected box as a template (it must be stopped) |
 | `X` or `Delete` | Delete the selected box (asks first; it must be stopped) |

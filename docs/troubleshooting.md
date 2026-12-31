@@ -63,6 +63,8 @@
 
 **Signing in fails with "elpis: …".** Elpis withheld the provider's answer, and the message says why. For "a sign-in to another account is already kept", run `elpis secret logout SERVICE` first. If Elpis can't read the provider's answer, `secret revoke BOX SERVICE` and restart the box to sign in without Elpis; the tokens then live in the box.
 
+**"no desktop keyring" or "the desktop's keyring is locked" (Linux).** Keys and sign-ins are kept in the desktop's keyring. Start one (GNOME Keyring or KWallet) or unlock it by logging in to the desktop. On a machine without a desktop, see [Without a keyring](credentials.md#without-a-keyring-linux).
+
 **TLS errors from the agent.** The program doesn't trust the box's system store or `NODE_EXTRA_CA_CERTS`. Point its own CA setting at `/usr/local/share/ca-certificates/elpis-proxy.crt`.
 
 **After upgrading, every intercepted request fails.** Delete `%USERPROFILE%\elpis\proxy\`; a new CA is made and installed on the next start.

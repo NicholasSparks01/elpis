@@ -65,8 +65,8 @@ pub trait TokenStore: Send + Sync {
     }
 }
 
-/// Tokens in `proxy\sign-ins\SERVICE.dat`, encrypted for this Windows account (DPAPI, as Credential Manager does).
-/// Not in Credential Manager itself: an entry there holds 2560 bytes, which some providers' tokens exceed, and
+/// Tokens in `proxy\sign-ins\SERVICE.dat`, encrypted for this user (on Windows with DPAPI, on Linux with a
+/// key from the keyring). Not in the OS's own store itself: an entry in Credential Manager holds 2560 bytes, which some providers' tokens exceed, and
 /// its names are shared with API keys, so a kit could have asked for the tokens as if they were one.
 pub struct FileStore {
     dir: PathBuf,
@@ -752,7 +752,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "sign-ins can't be kept on this OS yet")]
     fn files_hold_large_tokens_encrypted_per_service() {
         let dir = elpis_testdir::temp_dir("sign-ins");
         let store = FileStore { dir: dir.clone() };
