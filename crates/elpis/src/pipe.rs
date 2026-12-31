@@ -1,7 +1,7 @@
 //! Named two-way byte pipes between the engine, the shim and `elpis attach`: Windows named pipes, or Unix sockets in
 //! a folder only this user can open.
 
-pub use crate::sys::pipe::{BlockingStream, ClientStream, Listener, ServerStream, address, connect, listen, open, remove};
+pub use crate::sys::pipe::{BlockingStream, Bound, ClientStream, Listener, ServerStream, address, bind, connect, listen, open, remove};
 
 #[cfg(test)]
 mod tests {

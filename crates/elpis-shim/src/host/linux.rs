@@ -1,6 +1,7 @@
 //! Linux: libkrun runs the VM on KVM.
 
 use crate::Logger;
+use crate::confine::{Access, Allowed};
 use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
@@ -36,6 +37,91 @@ pub fn end_with_owner() {
         // SAFETY: always allowed. Not `exit`: there is nobody left to tidy up for, and its handlers could hang
         unsafe { libc::_exit(0) }
     });
+}
+
+/// Gives up this process's rights to everything on the host but what `allowed` lists and the hypervisor, for good: files,
+/// programs, TCP, and other processes. Returns a warning where the kernel can't do that. Sockets that have a path are
+/// not covered: no kernel we know of restricts connecting to them.
+pub fn confine(allowed: impl FnOnce() -> Allowed) -> Result<Option<String>> {
+    let allowed = allowed();
+    if std::fs::read_dir("/proc/self/task")?.count() != 1 {
+        bail!("a thread was started before this process was confined"); // it would keep all rights, and share our memory
+    }
+    landlock::restrict(&allowed)
+}
+
+/// Landlock, by its system calls (linux/landlock.h).
+mod landlock {
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const READ_FILE: u64 = 1 << 2;
+    const READ: u64 = READ_FILE | 1 << 3; // and list folders
+    /// Write; remove folders and files; make character devices (only whiteouts: others take root), folders, files, sockets,
+    /// pipes and links; move between folders; truncate. Not: run programs, make block devices, control devices.
+    const WRITE: u64 = READ | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 12 | 1 << 13 | 1 << 14;
+    const SOCKETS: u64 = 1 << 5 | 1 << 9;
+    const DEVICE: u64 = READ_FILE | 1 << 1 | 1 << 15;
+    /// The rights a rule for a file can give; the others are for folders
+    const OF_FILES: u64 = 1 | 1 << 1 | READ_FILE | 1 << 14 | 1 << 15;
+
+    #[repr(C)]
+    struct Ruleset {
+        fs: u64,
+        net: u64,
+        scoped: u64,
+    }
+
+    #[repr(C, packed)]
+    struct PathBeneath {
+        access: u64,
+        fd: RawFd,
+    }
+
+    pub fn restrict(allowed: &Allowed) -> Result<Option<String>> {
+        // SAFETY: asks for the version, which takes no structure
+        let version = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<Ruleset>(), 0, 1) };
+        // The first version refuses every move between folders, which breaks package managers in a workspace
+        if version < 2 {
+            return Ok(Some("the VM's process isn't confined and has all of your rights: that takes Linux 5.19 or newer with Landlock turned on".into()));
+        }
+        let since = |v: i64, bits: u64| if version >= v { bits } else { 0 };
+        // All rights are refused but those a rule gives; TCP (bind, connect) and the scopes (abstract sockets, signals to
+        // other processes) have no rules
+        let handled = ((1 << 14) - 1) | since(3, 1 << 14) | since(5, 1 << 15);
+        let ruleset = Ruleset { fs: handled, net: since(4, 0b11), scoped: since(6, 0b11) };
+        // SAFETY: a valid structure and its size; it returns a new descriptor or -1
+        let fd = check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &ruleset, size_of::<Ruleset>(), 0) }).context("making a Landlock ruleset")?;
+        // SAFETY: just created, and ours
+        let rules = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+        let rights = |a: Access| match a {
+            Access::Read => READ,
+            Access::Write => WRITE,
+            Access::Sockets => SOCKETS,
+        };
+        let devices = [("/dev/kvm", DEVICE), ("/dev/urandom", READ_FILE)].map(|(path, access)| (Path::new(path), access));
+        for (path, access) in allowed.iter().map(|(p, a)| (p.as_path(), rights(*a))).chain(devices) {
+            let file = match OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue, // whatever needs it will say so
+                Err(e) => return Err(e).with_context(|| format!("opening {} to allow its use", path.display())),
+            };
+            let access = access & handled & if file.metadata()?.is_dir() { u64::MAX } else { OF_FILES };
+            let rule = PathBeneath { access, fd: file.as_raw_fd() };
+            // SAFETY: a valid rule of the kind named (1: a path), with an open descriptor
+            check(unsafe { libc::syscall(libc::SYS_landlock_add_rule, rules.as_raw_fd(), 1, &rule, 0) }).with_context(|| format!("allowing {}", path.display()))?;
+        }
+        // SAFETY: plain calls with valid arguments
+        unsafe {
+            check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into()).context("giving up new privileges")?;
+            check(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0)).context("confining this process")?;
+        }
+        Ok(None)
+    }
+
+    fn check(result: i64) -> std::io::Result<i64> {
+        if result < 0 { Err(std::io::Error::last_os_error()) } else { Ok(result) }
+    }
 }
 
 /// Whether this user can run a VM here; if not, what to do about it.
@@ -106,6 +192,77 @@ pub fn resume_notifications(_log: &Logger) -> tokio::sync::mpsc::UnboundedReceiv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confined_thread_reaches_only_what_it_was_allowed() {
+        let dir = elpis_testdir::temp_dir("confined");
+        for sub in ["rw/a", "rw/b", "ro", "sockets", "other"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in ["rw/a/f", "ro/f", "other/f", "disk", "other-disk"] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(dir.join("other/f"), dir.join("rw/link")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap();
+        let mut sleeper = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = sleeper.id() as i32;
+        let allowed = vec![
+            (dir.join("rw"), Access::Write),
+            (dir.join("ro"), Access::Read),
+            (dir.join("disk"), Access::Write),
+            (dir.join("sockets"), Access::Sockets),
+            (dir.join("missing"), Access::Read),
+        ];
+        // Only the thread that asks, and those it starts, are confined
+        std::thread::spawn(move || {
+            let denied = |r: std::io::Result<()>| r.is_err_and(|e| matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::CrossesDevices));
+            let read = |p: &str| File::open(dir.join(p)).map(drop);
+            let write = |p: &str| OpenOptions::new().write(true).truncate(true).open(dir.join(p)).map(drop);
+            // SAFETY: signal 0 only asks
+            let signal = move || if unsafe { libc::kill(pid, 0) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+            let run = || std::process::Command::new("/bin/true").status().map(drop);
+            // The control: all of it works before
+            for r in [read("other/f"), write("ro/f"), write("other-disk"), std::net::TcpStream::connect(port).map(drop), signal(), run()] {
+                r.unwrap();
+            }
+            if let Some(warning) = landlock::restrict(&allowed).unwrap() {
+                eprintln!("not tested: {warning}");
+                return;
+            }
+            // One started later is as confined
+            std::thread::scope(|s| s.spawn(|| {
+                for r in [read("rw/a/f"), write("rw/a/f"), read("ro/f"), read("disk"), write("disk"), read("/dev/urandom")] {
+                    r.unwrap();
+                }
+                std::fs::write(dir.join("rw/new"), "x").unwrap();
+                std::fs::rename(dir.join("rw/a/f"), dir.join("rw/b/f")).unwrap();
+                std::fs::hard_link(dir.join("rw/b/f"), dir.join("rw/a/f")).unwrap();
+                std::os::unix::net::UnixListener::bind(dir.join("sockets/s")).unwrap();
+                std::fs::remove_file(dir.join("sockets/s")).unwrap();
+
+                for p in ["other/f", "other-disk", "rw/link", "/etc/passwd", "/proc/self/environ"] {
+                    assert!(denied(read(p)), "read {p}");
+                }
+                for p in ["ro/f", "other/f", "other-disk", "rw/link"] {
+                    assert!(denied(write(p)), "write {p}");
+                }
+                assert!(denied(std::fs::write(dir.join("sockets/f"), "x")));
+                assert!(denied(std::fs::rename(dir.join("rw/b/f"), dir.join("other/g"))));
+                assert!(denied(std::fs::read_dir(&*dir).map(drop)));
+                assert!(denied(run()), "running a program");
+                // Newer than the rest (Linux 6.7 and 6.12)
+                // SAFETY: as above
+                let version = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) };
+                assert!(version < 4 || denied(std::net::TcpStream::connect(port).map(drop)), "TCP");
+                assert!(version < 6 || denied(signal()), "a signal to another process");
+            }).join().unwrap());
+        })
+        .join()
+        .unwrap();
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+    }
 
     #[test]
     fn a_disk_is_one_vms_at_a_time() {

@@ -9,9 +9,9 @@ and checks that a boundary holds. They run apart from the unit tests so a failur
 ./scripts/security-tests.sh --vm     # boots real VMs; needs WHP or KVM, the guest built, `cargo build --release` done
 ```
 
-The VM tests are `#[ignore]`d, so they show up as ignored (never as silently passing) in a normal run. CI can't run
-them: GitHub-hosted runners have no nested virtualization. `.github/workflows/vm-tests.yml` runs them on a
-self-hosted runner, started by hand. They make their boxes in their own data folder (`ELPIS_TEST_HOME`, else a temp
+The VM tests are `#[ignore]`d, so they show up as ignored (never as silently passing) in a normal run. CI doesn't
+run them on every pull request: `.github/workflows/vm-tests.yml`, started by hand, does on Linux, and on Windows with a
+self-hosted runner (GitHub's have no Windows Hypervisor Platform). They make their boxes in their own data folder (`ELPIS_TEST_HOME`, else a temp
 folder), never in yours, and remove them again. Keep that
 folder's path short: on Windows a box's sockets live in it, and it limits a socket path to 107 characters.
 
@@ -23,8 +23,8 @@ folder's path short: on Windows a box's sockets live in it, and it limits a sock
 | `tests/filesystem/` | VM (Linux): what a box writes to a share belongs to you and is never setuid. VM: a folder that wasn't shared can't be found from inside; a read-only share can't be written; what was just renamed isn't confused with whatever took its name; a file that loses one of its hard links is still reached by the others. Spec: flipping one share leaves the others alone. |
 | `tests/credentials/` | A key reaches only its kit's domains (suffix, subdomain and spelling tricks); nothing the guest receives contains a key or the CA's private key; a box gets only the keys it was granted, on the hosts granted, until they're revoked; registry logins and signing keys never; a subscription sign-in is used by the same rules, and its tokens never reach the guest. |
 | `tests/capsules/` | Hostile payload archives (traversal, links, devices, setuid, bombs); signatures that can't claim a trusted key's identity, replay, or satisfy a namespace they aren't trusted for; tampering; a damaged trust file. |
-| `tests/virtualization/` | Two VMs can't share a writable layer; a box whose owner died is `recovery`, not `running`, and recovers without touching its disks. VM: a VM killed mid-write comes back clean. |
-| `tests/resource_exhaustion/` | The DNS table, the event stream and the event file stay bounded. VM: a guest or remote that never reads can't grow the host's memory; a guest can't open thousands of connections. |
+| `tests/virtualization/` | Two VMs can't share a writable layer; a box whose owner died is `recovery`, not `running`, and recovers without touching its disks. VM: a VM killed mid-write comes back clean; on Linux, the VM's process can open only its own box's files. |
+| `tests/resource_exhaustion/` | The DNS table, the event stream and the event file stay bounded. VM: a guest or remote that never reads can't grow the host's memory; a guest can't open thousands of connections; a box that prints without end can't grow it either. |
 
 `src/lib.rs` holds what the tests share: temp folders, a DNS response builder, and the VM helpers (`TestBox` makes a box
 and removes it, `elpis()` finds the built program).
@@ -46,6 +46,7 @@ and removes it, `elpis()` finds the built program).
 | A box can't use a stored key it wasn't granted, or have it sent to a host its kit added later | `credentials::scope`; `credgrants::tests` in the engine |
 | A Capsule can't escape its extraction directory | `capsules::archives`, and `capsulestore` / `capsuleremote` unit tests |
 | An untrusted signature can't satisfy a trusted namespace | `capsules::signatures` |
+| The VM's process can't open files outside its own box (Linux) | VM `virtualization::confinement`; `confine::tests` and `host::linux::tests` in the shim |
 | A VM killed during disk writes recovers without corruption | VM `virtualization::lifecycle` |
 | Two VMs can't share a writable layer | `virtualization::lifecycle` (lifecycle claim, with a locked layer standing in for a VM), and VM test with real VMs; an interrupted box whose VM is still up, in `lifecycle::tests` |
 | A box can't obtain a sign-in's tokens, use one it wasn't granted, or replace it with another account's | `credentials::sign_in`; `oauth::tests` and `credproxy::tests` in the engine, with a stand-in provider |

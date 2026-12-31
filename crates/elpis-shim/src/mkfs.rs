@@ -96,6 +96,9 @@ pub fn vm_main(args: &[String]) -> Result<()> {
         let path = args.get(3 + 2 * i).context("missing disk path")?;
         disks.push(Disk { path: PathBuf::from(path), read_only: mode == "ro", vmdk: false });
     }
+    std::fs::File::create(&console).with_context(|| format!("creating {}", console.display()))?;
+    // Without a word where it can't be: the box made from this says so when it starts
+    crate::host::confine(|| crate::confine::for_tool(&disks, &console))?;
     let rest = args.get(2 + 2 * n..).unwrap_or_default().to_vec();
     vm::run_tool(&rest, &disks, &console)?;
     Ok(())
