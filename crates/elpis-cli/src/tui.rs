@@ -607,8 +607,8 @@ impl App {
     /// Open an interactive terminal into the running box (a new terminal window running `elpis attach`).
     fn terminal(&mut self, command: &str) {
         let Some(entry) = self.current() else { return };
-        let (address, work, name) = (entry.rt.lock().unwrap().address.clone(), entry.work.path.clone(), entry.work.name.clone());
-        let Some(address) = address else {
+        let (started, work, name) = (entry.rt.lock().unwrap().address.is_some(), entry.work.path.clone(), entry.work.name.clone());
+        let Some((address, id, namespace)) = elpis::session::running(&work).filter(|_| started) else {
             self.say("start the box first", WARN);
             return;
         };
@@ -618,7 +618,7 @@ impl App {
         };
         let mut args: Vec<std::ffi::OsString> = ["attach", "--address", &address, "--work"].map(Into::into).into();
         args.push(work.into());
-        args.extend(["--id", &name, "--ns", &name, "--tty", command].map(Into::into));
+        args.extend(["--id", &id, "--ns", &namespace, "--tty", command].map(Into::into));
         match sys::open_terminal(&format!("elpis: {name}"), &run, &args) {
             Some(Ok(())) => self.say(format!("opened a terminal into {name}"), GOOD),
             Some(Err(e)) => self.say(format!("couldn't open a terminal: {e}"), BAD),

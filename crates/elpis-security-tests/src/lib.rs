@@ -120,6 +120,13 @@ pub mod vm {
             (text(&out), out.status.code().unwrap_or(-1))
         }
 
+        /// The same in the box as it runs now, without starting it; None if it isn't up or the command fails.
+        pub fn sh_if_running(&self, script: &str) -> Option<String> {
+            elpis::session::running(&self.work())?;
+            let (out, code) = self.sh(script);
+            (code == 0).then_some(out)
+        }
+
         pub fn state(&self) -> String {
             let listing = text(&run(&["ls"]));
             listing.lines().find(|l| l.contains(&self.name)).and_then(|l| l.split_whitespace().nth(1)).unwrap_or("?").to_owned()

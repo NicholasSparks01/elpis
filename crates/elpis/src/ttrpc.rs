@@ -128,6 +128,10 @@ impl Client {
         Ok(Self::over(pipe, namespace))
     }
 
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// A client over an already-open stream.
     pub fn over(stream: impl Transport + Unpin, namespace: &str) -> Arc<Self> {
         let stream: Box<dyn Transport + Unpin> = Box::new(stream);

@@ -124,6 +124,31 @@ fn the_engine_refuses_to_boot_a_second_vm_on_a_running_box() {
 
 #[test]
 #[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
+fn a_box_of_the_same_name_in_another_data_folder_is_left_alone() {
+    let ours = TestBox::create("same-name", "alpine:3.20", &[]);
+    let other_home = temp_dir("h2");
+    let elsewhere = |args: &[&str]| vm::command().env("ELPIS_HOME", &other_home).args(args).output().unwrap();
+    let made = elsewhere(&["create", &ours.name, "--image", "alpine:3.20"]);
+    assert!(made.status.success(), "{}", vm::text(&made));
+
+    let mut owner = vm::command().args(["exec", &ours.name, "--", "sleep", "300"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let start = std::time::Instant::now();
+    while ours.sh_if_running("echo up").is_none() {
+        assert!(start.elapsed().as_secs() < 60, "the box never came up");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let both = elsewhere(&["exec", &ours.name, "--", "echo", "the other one"]);
+    let removed = elsewhere(&["rm", &ours.name]);
+    let after = ours.sh_if_running("echo still here");
+    let _ = owner.kill();
+    let _ = owner.wait();
+    assert!(vm::text(&both).contains("the other one"), "both can run at once: {}", vm::text(&both));
+    assert!(removed.status.success(), "{}", vm::text(&removed));
+    assert!(after.as_deref().is_some_and(|out| out.contains("still here")), "starting and removing the other box cut ours off: {after:?}");
+}
+
+#[test]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_vm_killed_while_writing_comes_back_clean() {
     let b = TestBox::create("killed", "alpine:3.20", &[]);
     // The owner is an `elpis exec` that writes to the writable layer in a loop until it is killed

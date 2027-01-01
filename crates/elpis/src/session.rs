@@ -9,6 +9,7 @@ use crate::ttrpc::Client;
 use crate::unixsock::Listener;
 use crate::{TASK_SERVICE, events, hostports, pipe, shimlog, stdio, sys};
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ pub struct Config {
     /// Holds bundle\config.json, rootfs.json and rwlayer.img
     pub work: PathBuf,
     pub id: String,
+    /// What [`Session::start`] makes unique to this box
     pub namespace: String,
     pub shim: PathBuf,
     /// Pass -debug to the shim
@@ -66,9 +68,20 @@ impl Config {
         self.bundle().join("config.json")
     }
 
+    /// This config with a namespace no other box has. Every pipe of a run is named after the namespace and id, and all of
+    /// this user's boxes share one place for pipes, where two data folders can each have a box of the same name.
+    fn in_own_namespace(mut self) -> Self {
+        // However the folder was written; the shim knows it without links
+        let work = std::fs::canonicalize(&self.work).or_else(|_| std::path::absolute(&self.work)).unwrap_or_else(|_| self.work.clone());
+        let hash = Sha256::digest(work.as_os_str().as_encoded_bytes());
+        self.namespace.push('-');
+        self.namespace.extend(hash[..4].iter().map(|b| format!("{b:02x}")));
+        self
+    }
+
     /// The container's stdout and stderr.
     fn stdio_pipes(&self) -> [String; 2] {
-        ["stdout", "stderr"].map(|what| format!("elpis-io-{}-{what}", self.id))
+        ["stdout", "stderr"].map(|what| format!("elpis-io-{}-{}-{what}", self.namespace, self.id))
     }
 
     /// Every pipe of a run: the two above, the shim's log, and elpis-shim's own.
@@ -102,7 +115,7 @@ fn remove_leftovers(work: &Path, pipes: &[String]) {
 pub(crate) fn remove_traces(work: &Path) {
     let _ = crate::lifecycle::recover(work);
     let name = work.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    remove_leftovers(work, &Config::new(work, name.clone(), name).pipes());
+    remove_leftovers(work, &Config::new(work, name.clone(), name).in_own_namespace().pipes());
 }
 
 /// Removes the sockets of a shim that has ended: libkrun ends its process without cleaning up.
@@ -204,7 +217,7 @@ impl Session {
         let work = std::path::absolute(&config.work)?;
         // The shim starts in the bundle, where a path relative to here would name something else
         let shim = std::path::absolute(&config.shim).unwrap_or_default();
-        let config = Config { work: work.clone(), shim, ..config };
+        let config = Config { work: work.clone(), shim, ..config }.in_own_namespace();
         let pipes = config.pipes();
         let (spec, rootfs) = (config.spec(), config.work.join("rootfs.json"));
         if !spec.exists() || !rootfs.exists() {
@@ -645,4 +658,30 @@ async fn wait_for_exit(pid: u32, limit: Duration) -> bool {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boxes_of_the_same_name_in_two_data_folders_share_no_pipe() {
+        let (a, b) = (elpis_testdir::temp_dir("home-a").join("mybox"), elpis_testdir::temp_dir("home-b").join("mybox"));
+        let pipes = |work: &Path| Config::new(work, "mybox", "mybox").in_own_namespace().pipes();
+        for work in [&a, &b] {
+            std::fs::create_dir(work).unwrap();
+        }
+        assert!(pipes(&a).iter().all(|p| !pipes(&b).contains(p)), "{:?}", pipes(&a));
+        // The one that clears up after a box finds them however it writes the box's folder
+        assert_eq!(pipes(&a), pipes(&a.join("..").join("mybox")));
+        // Removing one box leaves the other's alone
+        let (ours, theirs) = (pipe::address(&pipes(&a)[0]).unwrap(), pipe::address(&pipes(&b)[0]).unwrap());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let _running = pipe::listen(&pipes(&b)[0]).unwrap();
+            assert_ne!(ours, theirs);
+            remove_traces(&a);
+            pipe::connect(&theirs, Duration::ZERO).await.expect("the other box's pipe is gone");
+        });
+    }
 }
