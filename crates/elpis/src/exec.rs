@@ -75,6 +75,11 @@ impl Execs {
         }))
     }
 
+    /// The name of one of an exec's pipes. With the namespace, since ids are only unique within it.
+    fn pipe_name(&self, exec_id: &str, what: &str) -> String {
+        format!("elpis-io-{}-{}-{exec_id}-{what}", self.client.namespace(), self.id)
+    }
+
     fn next_id(&self, kind: &str) -> String {
         format!("{}{kind}-{}", self.prefix, self.count.fetch_add(1, Ordering::SeqCst) + 1)
     }
@@ -131,8 +136,7 @@ impl Execs {
     }
 
     async fn try_run(&self, process: Value, label: &str, exec_id: &str) -> Result<u64> {
-        let stdout_name = format!("elpis-io-{}-{exec_id}-stdout", self.id);
-        let stderr_name = format!("elpis-io-{}-{exec_id}-stderr", self.id);
+        let (stdout_name, stderr_name) = (self.pipe_name(exec_id, "stdout"), self.pipe_name(exec_id, "stderr"));
         let stdout_done = stdio::serve(&stdout_name, exec_id.to_owned(), Color::White, &self.log)?;
         let stderr_done = stdio::serve(&stderr_name, exec_id.to_owned(), Color::DarkYellow, &self.log)?;
 
@@ -194,8 +198,7 @@ impl Execs {
         opts.apply(&mut process);
 
         // With a TTY there's no separate stderr; input and output each get a two-way pipe
-        let stdin_name = format!("elpis-io-{}-{exec_id}-stdin", self.id);
-        let stdout_name = format!("elpis-io-{}-{exec_id}-stdout", self.id);
+        let (stdin_name, stdout_name) = (self.pipe_name(exec_id, "stdin"), self.pipe_name(exec_id, "stdout"));
         let (stdin, stdout) = (pipe::listen(&stdin_name)?, pipe::listen(&stdout_name)?);
 
         self.log.line(
