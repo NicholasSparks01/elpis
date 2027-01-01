@@ -31,7 +31,12 @@ mod tests {
         assert_eq!((&got, client.await.unwrap()), (b"hello", *b"hi"));
         assert!(matches!(server.read(&mut got).await, Ok(0) | Err(_)), "the client is gone");
         drop(server);
-        assert!(listen(&name).is_ok(), "the name is free again");
+        // On Windows the runtime lets go of it a moment later
+        let start = std::time::Instant::now();
+        while let Err(e) = listen(&name) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the name isn't free again: {e}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(connect(&address(&name).unwrap(), Duration::ZERO).await.is_err());
     }
 
