@@ -28,13 +28,15 @@ jobs:
       - name: Test
         run: cargo test --release --locked --workspace --exclude elpis-security-tests
       # Adversarial and security-regression tests, run apart from the unit tests so a failure here is unmistakable.
-      # They need no VM; the ones that boot VMs are ignored here and run by vm-tests.yml.
+      # They need no VM; the ones that boot VMs are ignored here and run by vm-tests.yml. Includes libkrun's own for our
+      # patches to its shared folders.
       - name: Security tests
-        run: cargo test -p elpis-security-tests --release --locked
+        shell: bash
+        run: ./scripts/security-tests.sh
       - name: Clippy
         run: cargo clippy --release --locked -- -D clippy::correctness
 
-  # The same on Linux, where the security tests also run libkrun's own for our patches to its shared folders
+  # The same on Linux
   linux:
     runs-on: ubuntu-latest
     steps:

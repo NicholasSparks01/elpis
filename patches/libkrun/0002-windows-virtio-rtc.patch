@@ -171,6 +171,18 @@ index 4643022..81d8ead 100644
  
  use polly::event_manager::{EventManager, Subscriber};
  use utils::epoll::{EpollEvent, EventSet};
+diff --git a/src/devices/src/virtio/rtc/mod.rs b/src/devices/src/virtio/rtc/mod.rs
+--- a/src/devices/src/virtio/rtc/mod.rs
++++ b/src/devices/src/virtio/rtc/mod.rs
+@@ -17,7 +17,7 @@ mod event_handler;
+ mod protocol;
+ mod timer;
+ 
+-#[cfg(test)]
++#[cfg(all(test, unix))]
+ mod tests;
+ 
+ pub use self::defs::uapi::VIRTIO_ID_CLOCK as TYPE_RTC;
 diff --git a/src/devices/src/virtio/rtc/timer.rs b/src/devices/src/virtio/rtc/timer.rs
 index f348589..6b91302 100644
 --- a/src/devices/src/virtio/rtc/timer.rs

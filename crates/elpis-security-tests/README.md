@@ -20,7 +20,7 @@ folder's path short: on Windows a box's sockets live in it, and it limits a sock
 | Folder | What it holds |
 |---|---|
 | `tests/network/` | Policy files that must never mean open network; DNS answers that must not widen a rule (shared addresses, CNAMEs, forged records, rebinding); the Windows host's loopback being opt-in. VM: a box can't reach a host loopback service until a rule names it. |
-| `tests/filesystem/` | VM (Linux): what a box writes to a share belongs to you and is never setuid. VM: a folder that wasn't shared can't be found from inside; a read-only share can't be written; what was just renamed isn't confused with whatever took its name; a file that loses one of its hard links is still reached by the others. Spec: flipping one share leaves the others alone. |
+| `tests/filesystem/` | VM (Linux): what a box writes to a share belongs to you and is never setuid. VM: a folder that wasn't shared can't be found from inside; a read-only share can't be written; what was just renamed isn't confused with whatever took its name; a file that loses one of its hard links is still reached by the others; on Windows, a junction doesn't lead through a symlink. Spec: flipping one share leaves the others alone. |
 | `tests/credentials/` | A key reaches only its kit's domains (suffix, subdomain and spelling tricks); nothing the guest receives contains a key or the CA's private key; a box gets only the keys it was granted, on the hosts granted, until they're revoked; registry logins and signing keys never; a subscription sign-in is used by the same rules, and its tokens never reach the guest. |
 | `tests/capsules/` | Hostile payload archives (traversal, links, devices, setuid, bombs); signatures that can't claim a trusted key's identity, replay, or satisfy a namespace they aren't trusted for; tampering; a damaged trust file. |
 | `tests/virtualization/` | Two VMs can't share a writable layer; a box whose owner died is `recovery`, not `running`, and recovers without touching its disks. VM: a box of the same name in another data folder is left alone; a VM killed mid-write comes back clean; on Linux, the VM's process can open only its own box's files. |
@@ -40,6 +40,7 @@ and removes it, `elpis()` finds the built program).
 | Acting on a file that was renamed, or lost a hard link, never reaches the file that took its old name | VM `filesystem::shares` |
 | A box can't leave a setuid program of yours, or a device node, in a shared folder | VM `filesystem::shares` on Linux; libkrun patch 0011's own tests |
 | A file name from the guest can't lead out of a share | libkrun patch 0010's own tests |
+| A symlink in a share can't lead a box to a host file (Windows) | libkrun patch 0012's own tests; VM `filesystem::shares` for what a box can try without a hostile kernel |
 | A read-only mount can't be modified | VM `filesystem::shares`, spec test in the same file |
 | An agent can't use a credential for an unauthorized service | `credentials::scope`, and the proxy's SNI and `Host` checks in `credproxy::tests` |
 | A box can't get a key written into a request body, where a service could hand it back | `credentials::scope` |
@@ -54,8 +55,10 @@ and removes it, `elpis()` finds the built program).
 | A guest can't exhaust host memory through network buffers | VM `resource_exhaustion::network`; downloads through the credential proxy in `credproxy::tests`; the bounded structures in `resource_exhaustion::bounds` |
 
 Where a guest's request can't be forged from inside a box (it takes a hostile guest kernel), the test is in the libkrun
-patch that fixes it, `patches/libkrun/0010-virtiofs-guest-names.patch`: names that lead out of a share are refused for every
-operation. `scripts/security-tests.sh` runs those tests on Linux.
+patch that fixes it: names that lead out of a share are refused for every operation
+(`patches/libkrun/0010-virtiofs-guest-names.patch`, tested on Linux), and so are symlinks
+(`patches/libkrun/0012-windows-virtiofs-symlinks.patch`, tested on Windows). `scripts/security-tests.sh` runs those tests.
+Making a symlink on Windows takes Developer Mode or an elevated process; without either, the tests that need one print `SKIPPED`.
 
 ## Adding a test
 
