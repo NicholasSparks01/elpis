@@ -111,7 +111,7 @@ A box can't use up the host's memory, threads or sockets through its network. Pe
 
 | What | Limit |
 |---|---|
-| Concurrent TCP connections | 256 (`ELPIS_MAX_CONNECTIONS` changes it); more are refused and logged |
+| Concurrent TCP connections | 256 (`ELPIS_MAX_CONNECTIONS` changes it); more are refused and logged. One the box has dropped counts until the host is done with it too, usually within 10 seconds |
 | UDP destinations | 64, with 32 Windows sockets each; quiet ones close after 2 minutes |
 | Hosts waiting for an answer in `ask` mode | 32; further new hosts are denied until some are answered or expire |
 | Queued data per connection | 16 chunks up from the box and 1 MB down to it; past that, the box's TCP window closes (or the real socket stops being read) so it can't make the host buffer without bound |

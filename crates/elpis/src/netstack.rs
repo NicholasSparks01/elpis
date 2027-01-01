@@ -52,7 +52,7 @@ const FLOW_BUF: usize = 256 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 // Per-box ceilings, so a runaway or hostile guest can't take the host's memory, threads or sockets with it.
-/// Concurrent TCP connections (each has two 256 KiB buffers and a worker thread); `ELPIS_MAX_CONNECTIONS` overrides
+/// Concurrent TCP connections (each has two 256 KiB buffers and two threads); `ELPIS_MAX_CONNECTIONS` overrides
 const MAX_CONNECTIONS: usize = 256;
 /// Guest UDP destinations relayed at once (each has 128 KiB of buffers), and Windows sockets per destination
 const MAX_UDP_RELAYS: usize = 64;
@@ -432,6 +432,7 @@ fn run_stack(
     let _ = iface.routes_mut().add_default_ipv4_route(GATEWAY_V4);
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows: HashMap<FlowKey, Flow> = HashMap::new();
+    let connections = Connections::default();
     let mut relays: HashMap<UdpKey, UdpRelay> = HashMap::new();
     let dns_upstream = host_dns();
     log.line("net", Color::Blue, &format!("DNS at {GATEWAY_IP}:53 forwards to {dns_upstream}"));
@@ -442,14 +443,14 @@ fn run_stack(
         // Connections to published ports: dial the guest from the gateway
         while let Ok(conn) = inbound.try_recv() {
             next_port = if next_port >= 65000 { 49152 } else { next_port + 1 };
-            dial_guest(conn, next_port, &mut iface, &mut sockets, &mut flows, stats, log);
+            dial_guest(conn, next_port, &mut iface, &mut sockets, &mut flows, &connections, stats, log);
         }
 
         // Ingest frames; a new TCP SYN or UDP destination opens a NAT flow before smoltcp sees the frame.
         while let Ok(frame) = rx_rx.try_recv() {
             debug_frame(log, "<-rx", &frame);
             if let Some((key, dst)) = new_tcp_syn(&frame, &flows) {
-                if open_flow(key, dst, &mut sockets, &mut flows, stats, policy, log, proxy) == Opened::Held {
+                if open_flow(key, dst, &mut sockets, &mut flows, &connections, stats, policy, log, proxy) == Opened::Held {
                     continue; // unanswered: drop the SYN, the guest will retry it
                 }
             } else if let Some((key, upstream)) = new_udp(&frame, &relays, dns_upstream) {
@@ -558,6 +559,7 @@ fn open_flow(
     dst: SocketAddr,
     sockets: &mut SocketSet,
     flows: &mut HashMap<FlowKey, Flow>,
+    connections: &Connections,
     stats: &Arc<NetStats>,
     policy: &Policy,
     log: &Log,
@@ -586,7 +588,7 @@ fn open_flow(
     } else {
         stats.resolved(&rule_host);
     }
-    if decision.action == Action::Allow && flows.values().filter(|f| !f.blocked).count() >= limit {
+    if decision.action == Action::Allow && connections.open() >= limit {
         decision = Decision { action: Action::Deny, rule: Some(format!("connection limit ({limit}); ELPIS_MAX_CONNECTIONS changes it")) };
     }
     stats.on_open(&host, &decision);
@@ -608,7 +610,7 @@ fn open_flow(
 
     // The gateway address stands for the Windows host (host.docker.internal), like Docker's convention
     let real = if key.2 == GATEWAY_V4 { SocketAddr::from(([127, 0, 0, 1], dst.port())) } else { dst };
-    let (link, guest) = link();
+    let (link, guest) = if blocked { Connections::default() } else { connections.clone() }.link();
     if !blocked {
         let (wlog, whost) = (log.clone(), host.clone());
         // HTTPS to an address the box looked up under names we add a credential for: the proxy takes the flow, and
@@ -644,12 +646,14 @@ fn open_flow(
 }
 
 /// Open a connection from the gateway to the guest for a published port, bridged to the accepted stream.
+#[allow(clippy::too_many_arguments)]
 fn dial_guest(
     conn: Inbound,
     local_port: u16,
     iface: &mut Interface,
     sockets: &mut SocketSet,
     flows: &mut HashMap<FlowKey, Flow>,
+    connections: &Connections,
     stats: &Arc<NetStats>,
     log: &Log,
 ) {
@@ -661,7 +665,7 @@ fn dial_guest(
     }
     let handle = sockets.add(socket);
     stats.on_open(&conn.label, &Decision { action: Action::Allow, rule: Some("published port".into()) });
-    let (link, guest) = link();
+    let (link, guest) = connections.link();
     std::thread::spawn(move || bridge(conn.stream, guest));
     flows.insert(
         (GATEWAY_V4, local_port, GUEST_V4, conn.guest_port),
@@ -780,6 +784,7 @@ pub struct Guest {
     /// Set by the worker when nothing more will come from the real side
     pub done: Arc<AtomicBool>,
     flow: Weak<()>,
+    counted: Arc<Counted>,
 }
 
 impl Guest {
@@ -797,14 +802,36 @@ pub(crate) struct Link {
     pub queued: Arc<AtomicUsize>,
     pub done: Arc<AtomicBool>,
     _flow: Arc<()>,
+    _counted: Arc<Counted>,
 }
 
-pub(crate) fn link() -> (Link, Guest) {
-    let (to_real, from) = sync_channel(UPLOAD_QUEUE);
-    let (to, from_real) = channel();
-    let (queued, done, flow) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(()));
-    let guest = Guest { from, to, queued: queued.clone(), done: done.clone(), flow: Arc::downgrade(&flow) };
-    (Link { to_real: Some(to_real), from_real, queued, done, _flow: flow }, guest)
+/// The box's connections, each counted until both its [`Link`] and its [`Guest`] are gone: one the box has reset is out of
+/// the stack at once, but its worker and the real socket can stay a while, and a box could pile those up.
+#[derive(Clone, Default)]
+pub(crate) struct Connections(Arc<AtomicUsize>);
+
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Connections {
+    fn open(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn link(&self) -> (Link, Guest) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let counted = Arc::new(Counted(self.0.clone()));
+        let (to_real, from) = sync_channel(UPLOAD_QUEUE);
+        let (to, from_real) = channel();
+        let (queued, done, flow) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(()));
+        let guest = Guest { from, to, queued: queued.clone(), done: done.clone(), flow: Arc::downgrade(&flow), counted: counted.clone() };
+        (Link { to_real: Some(to_real), from_real, queued, done, _flow: flow, _counted: counted }, guest)
+    }
 }
 
 /// Owns the real TCP socket of a connection the box opened.
@@ -827,7 +854,7 @@ pub(crate) fn bridge(stream: TcpStream, guest: Guest) {
 fn bridge_for(mut stream: TcpStream, guest: Guest, linger: Duration) {
     let _ = stream.set_nodelay(true); // the box's own stack has already decided what to send together
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1))); // only to notice that the box is gone
-    let Guest { from, to, queued, done, flow } = guest;
+    let Guest { from, to, queued, done, flow, counted: _counted } = guest;
     let sender = stream.try_clone().and_then(|mut stream| {
         std::thread::Builder::new().name("net-up".into()).spawn(move || {
             while let Ok(data) = from.recv() {
@@ -872,7 +899,8 @@ fn bridge_for(mut stream: TcpStream, guest: Guest, linger: Duration) {
     while ended && !sender.is_finished() && !given_up() {
         std::thread::sleep(Duration::from_millis(100));
     }
-    // Ends a write to a peer that never reads; again, in case that write was only just starting
+    // Ends a write to a peer that never reads; again, in case that write was only just starting. The connection counts for
+    // as long as it has a thread
     crate::sys::end_connection(&stream);
     while !sender.is_finished() {
         std::thread::sleep(Duration::from_millis(100));
@@ -1303,7 +1331,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let real = std::thread::spawn(move || real(listener.accept().unwrap().0));
-        let (link, guest) = link();
+        let (link, guest) = Connections::default().link();
         (link, real, std::thread::spawn(move || bridge_for(stream, guest, linger)))
     }
 
@@ -1366,11 +1394,44 @@ mod tests {
     }
 
     #[test]
+    fn connections_the_box_has_dropped_count_until_their_threads_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Keeps each connection open until told
+        let (over_tx, over) = channel::<()>();
+        let real = std::thread::spawn(move || {
+            let held: Vec<_> = (0..max_connections()).map(|_| listener.accept().unwrap().0).collect();
+            let _ = over.recv();
+            drop(held);
+        });
+        let policy = Policy::initialize(&elpis_testdir::temp_dir("dropped"), crate::policy::NetProfile::Locked).unwrap();
+        policy.add(&format!("host.docker.internal:{port}"), Action::Allow).unwrap();
+        let (connections, stats, log) = (Connections::default(), Arc::new(NetStats::default()), Log::new(|_| {}));
+        let mut guest_port = 1000;
+        // As when the box resets a connection as soon as it has it
+        let mut opens = || {
+            guest_port += 1;
+            let (mut sockets, mut flows) = (SocketSet::new(Vec::new()), HashMap::new());
+            open_flow((GUEST_V4, guest_port, GATEWAY_V4, port), (Ipv4Addr::from(GATEWAY_V4.octets()), port).into(), &mut sockets, &mut flows, &connections, &stats, &policy, &log, None);
+            !flows.values().next().unwrap().blocked
+        };
+        assert_eq!((0..2 * max_connections()).filter(|_| opens()).count(), max_connections());
+        drop(over_tx);
+        real.join().unwrap();
+        let start = Instant::now();
+        while connections.open() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{} still count", connections.open());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(opens(), "there is room again");
+    }
+
+    #[test]
     fn a_box_that_has_finished_sending_still_gets_its_answer() {
         let (mut us, mut guest) = (end(1, GATEWAY_V4), end(2, GUEST_V4));
         us.sockets.get_mut::<tcp::Socket>(us.tcp).listen(80).unwrap();
         guest.sockets.get_mut::<tcp::Socket>(guest.tcp).connect(guest.iface.context(), (IpAddress::Ipv4(GATEWAY_V4), 80), (IpAddress::Ipv4(GUEST_V4), 40000)).unwrap();
-        let (link, real) = link();
+        let (link, real) = Connections::default().link();
         let flow = Flow { handle: us.tcp, host: "real".into(), link, pending: Vec::new(), half_closed: false, blocked: false, last_active: Instant::now(), idle: Some(TCP_IDLE) };
         let mut flows = HashMap::from([((GUEST_V4, 40000, GATEWAY_V4, 80), flow)]);
         let stats = Arc::new(NetStats::default());
