@@ -48,12 +48,14 @@ pub fn prepare_with(store: &Store, built: &Built, trust: &Trust, allow_unsigned:
 /// The folder a Capsule's workspace is shared from: the given one, else `default` (the current folder), for a
 /// Capsule that declares a workspace; None for one that doesn't, which refuses a folder.
 pub fn workspace_for(capsule: &Capsule, given: Option<&Path>, default: &Path) -> Result<Option<PathBuf>> {
-    match (given, capsule.spec.interfaces.workspace.is_some()) {
-        (Some(w), true) => Ok(Some(std::path::absolute(w)?)),
-        (None, true) => Ok(Some(default.to_owned())),
+    let folder = match (given, capsule.spec.interfaces.workspace.is_some()) {
+        (Some(w), true) => std::path::absolute(w)?,
+        (None, true) => default.to_owned(),
         (Some(_), false) => bail!("{} doesn't declare a workspace, so there is no folder to share; leave the folder out", capsule.reference()),
-        (None, false) => Ok(None),
-    }
+        (None, false) => return Ok(None),
+    };
+    crate::workdir::check_new_share(&folder)?; // before anything is asked or pulled
+    Ok(Some(folder))
 }
 
 /// A box name from the parts: letters, digits and hyphens, at most 40 characters.

@@ -12,7 +12,7 @@ Options written `[IP:]HOST:BOX` describe a published port: a port on your comput
 elpis run AGENT [WORKSPACE] [options]
 ```
 
-Runs an agent like `sbx run`: it fetches the kit, pulls its image, makes a box for `WORKSPACE` (default: the current folder), starts it and opens the agent in your terminal. If a box with that name already exists it is reused. `AGENT` is a kit name (`opencode`, `claude`, `codex`, …), a kit reference such as `sbx/opencode-kit:1.0.0`, or an existing box's name.
+Runs an agent like `sbx run`: it fetches the kit, pulls its image, makes a box for `WORKSPACE` (default: the current folder; not one [with Elpis's own data in it](security.md#things-to-know), such as your home folder), starts it and opens the agent in your terminal. If a box with that name already exists it is reused. `AGENT` is a kit name (`opencode`, `claude`, `codex`, …), a kit reference such as `sbx/opencode-kit:1.0.0`, or an existing box's name.
 
 | Option | Meaning |
 |---|---|

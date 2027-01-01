@@ -634,6 +634,10 @@ impl App {
                 let _ = tx.send(AppEvent::Progress(line.to_owned()));
             };
             let result = (|| -> anyhow::Result<String> {
+                let workspace = (!workspace.trim().is_empty()).then(|| PathBuf::from(workspace.trim()));
+                if let Some(folder) = &workspace {
+                    workdir::check_new_share(folder)?; // before the image is pulled
+                }
                 let source = match source {
                     NewSource::Copy(path, _) => Source::Copy(path),
                     NewSource::Template(t) => Source::Template(t),
@@ -643,7 +647,6 @@ impl App {
                     }
                 };
                 progress(&format!("making {name}'s disk"));
-                let workspace = (!workspace.trim().is_empty()).then(|| PathBuf::from(workspace.trim()));
                 // A person is at the dashboard: a new kit box asks before reaching hosts its kit doesn't name
                 let network = matches!(source, Source::Kit(..)).then_some(elpis::policy::NetProfile::Interactive);
                 workdir::create_box(NewBox { workspace, docker, network, ..NewBox::new(name.clone(), source) })?;
