@@ -233,6 +233,11 @@ pub fn remove_socket_dir(work: &Path) {
     }
 }
 
+/// Ends a connection for both sides, and with it any read or write of it that another thread is stuck in.
+pub fn end_connection(stream: &std::net::TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
 /// Returns when the user asks this program to stop: Ctrl-C, `kill`, or closing its terminal.
 pub async fn stop_requested() -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};

@@ -872,7 +872,12 @@ fn bridge_for(mut stream: TcpStream, guest: Guest, linger: Duration) {
     while ended && !sender.is_finished() && !given_up() {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = stream.shutdown(Shutdown::Both); // a write to a peer that never reads ends here
+    // Ends a write to a peer that never reads; again, in case that write was only just starting
+    crate::sys::end_connection(&stream);
+    while !sender.is_finished() {
+        std::thread::sleep(Duration::from_millis(100));
+        crate::sys::end_connection(&stream);
+    }
 }
 
 // ---- UDP NAT and DNS ----
