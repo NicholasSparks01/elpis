@@ -24,7 +24,7 @@ folder's path short: on Windows a box's sockets live in it, and it limits a sock
 | `tests/credentials/` | A key reaches only its kit's domains (suffix, subdomain and spelling tricks); nothing the guest receives contains a key or the CA's private key; a box gets only the keys it was granted, on the hosts granted, until they're revoked; registry logins and signing keys never; a subscription sign-in is used by the same rules, and its tokens never reach the guest. |
 | `tests/capsules/` | Hostile payload archives (traversal, links, devices, setuid, bombs); signatures that can't claim a trusted key's identity, replay, or satisfy a namespace they aren't trusted for; tampering; a damaged trust file. |
 | `tests/virtualization/` | Two VMs can't share a writable layer; a box whose owner died is `recovery`, not `running`, and recovers without touching its disks. VM: a box of the same name in another data folder is left alone; a VM killed mid-write comes back clean; on Linux, the VM's process can open only its own box's files. |
-| `tests/resource_exhaustion/` | The DNS table, the event stream and the event file stay bounded. VM: a guest or remote that never reads can't grow the host's memory; a guest can't open thousands of connections; a box that prints without end can't grow it either. |
+| `tests/resource_exhaustion/` | The DNS table, the event stream and the event file stay bounded. VM: a guest or remote that never reads can't grow the host's memory; a guest can't open thousands of connections, nor pile them up by resetting them; a box that prints without end can't grow it either. |
 
 `src/lib.rs` holds what the tests share: temp folders, a DNS response builder, and the VM helpers (`TestBox` makes a box
 and removes it, `elpis()` finds the built program).

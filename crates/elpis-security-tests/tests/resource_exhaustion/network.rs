@@ -87,6 +87,49 @@ fn a_remote_sending_to_a_guest_that_never_reads_cannot_grow_host_memory() {
 
 #[test]
 #[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
+fn connections_a_guest_has_reset_still_count_while_the_host_has_them() {
+    let b = TestBox::create("resets", "python:3.13-alpine", &[]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(vm::run(&["policy", "--work", &b.work().to_string_lossy(), "allow", &format!("host.docker.internal:{port}")]).status.success());
+    // How many got through in less time than one the guest has dropped is kept for (10 s). None is closed here
+    let count = std::thread::spawn(move || {
+        let mut held = vec![listener.accept().unwrap().0];
+        let first = Instant::now();
+        listener.set_nonblocking(true).unwrap();
+        while first.elapsed() < Duration::from_secs(8) {
+            match listener.accept() {
+                Ok((c, _)) => held.push(c),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        held.len()
+    });
+    let script = format!(
+        r#"python3 -c '
+import socket, struct, time
+end, made = time.time() + 7, 0
+while time.time() < end:
+    try:
+        s = socket.create_connection(("host.docker.internal", {port}), 5)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.send(b"x")
+        time.sleep(0.002)
+        s.close()
+        made += 1
+    except OSError:
+        time.sleep(0.005)
+print("made", made)'"#
+    );
+    let (out, _) = b.sh(&script);
+    assert!(out.contains("made"), "{out}");
+    let n = count.join().unwrap();
+    assert!(n >= 200, "control: the guest was fast enough to reach the limit, got {n}: {out}");
+    assert!(n <= 256 + 8, "{n} connections reached the host at once; the limit is 256 (ELPIS_MAX_CONNECTIONS)");
+}
+
+#[test]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn a_guest_opening_thousands_of_connections_is_held_to_the_limit() {
     let b = TestBox::create("conns", "alpine:3.20", &["--network", "allow"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

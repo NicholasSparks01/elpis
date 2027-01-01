@@ -1377,7 +1377,7 @@ mod tests {
 
     /// A TLS connection from the box to `real`, which it resolved under `names`, asking for `name` and trusting `trust`.
     fn connect(proxy: &Arc<CredProxy>, real: SocketAddr, names: &[&str], name: &str, trust: Arc<ClientConfig>) -> (Guest, Arc<AtomicUsize>, Arc<AtomicBool>) {
-        let (link, guest) = crate::netstack::link();
+        let (link, guest) = crate::netstack::Connections::default().link();
         let (done, queued) = (link.done.clone(), link.queued.clone());
         let (p, names) = (proxy.clone(), names.iter().map(|n| (*n).to_owned()).collect());
         std::thread::spawn(move || p.intercept(real, names, guest, Log::new(|_| {})));
