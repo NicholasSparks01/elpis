@@ -136,6 +136,23 @@ mod tests {
     }
 
     #[test]
+    fn ending_a_connection_frees_a_thread_stuck_sending() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _never_reads = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let writer = std::thread::spawn(move || while writer.write_all(&[0; 1 << 20]).is_ok() {});
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!writer.is_finished(), "control: it has room to send");
+        end_connection(&stream);
+        let start = std::time::Instant::now();
+        while !writer.is_finished() {
+            assert!(start.elapsed().as_secs() < 5, "it is still stuck");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn a_sparse_copy_has_the_same_bytes_and_stays_small() {
         let dir = elpis_testdir::temp_dir("sparse");
         let (from, to) = (dir.join("from.img"), dir.join("to.img"));

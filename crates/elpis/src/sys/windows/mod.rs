@@ -336,6 +336,16 @@ pub fn shim_socket_path(work: &Path, name: &str) -> io::Result<PathBuf> {
 /// Removes a stopped box's socket folder; here it goes with the box's own.
 pub fn remove_socket_dir(_work: &Path) {}
 
+/// Ends a connection for both sides, and with it any read or write of it that another thread is stuck in.
+pub fn end_connection(stream: &std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::System::IO::CancelIoEx;
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    // A write that is already waiting for room goes on waiting after that; a later one fails by itself
+    // SAFETY: an open socket; without an OVERLAPPED it cancels all of this process's I/O on it
+    unsafe { CancelIoEx(stream.as_raw_socket() as _, std::ptr::null()) };
+}
+
 /// Returns when the user asks this program to stop (Ctrl-C).
 pub async fn stop_requested() -> io::Result<()> {
     tokio::signal::ctrl_c().await
