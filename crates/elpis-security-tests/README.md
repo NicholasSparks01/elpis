@@ -49,6 +49,7 @@ and removes it, `elpis()` finds the built program).
 | A Capsule can't escape its extraction directory | `capsules::archives`, and `capsulestore` / `capsuleremote` unit tests |
 | An untrusted signature can't satisfy a trusted namespace | `capsules::signatures` |
 | The VM's process can't open files outside its own box (Linux) | VM `virtualization::confinement`; `confine::tests` and `host::linux::tests` in the shim |
+| The VM's process keeps none of the files open that whatever started `elpis` had open | `tests/handles.rs` in the shim |
 | A VM killed during disk writes recovers without corruption | VM `virtualization::lifecycle` |
 | Two VMs can't share a writable layer | `virtualization::lifecycle` (lifecycle claim, with a locked layer standing in for a VM), and VM test with real VMs; an interrupted box whose VM is still up, in `lifecycle::tests` |
 | A box can't obtain a sign-in's tokens, use one it wasn't granted, or replace it with another account's | `credentials::sign_in`; `oauth::tests` and `credproxy::tests` in the engine, with a stand-in provider |

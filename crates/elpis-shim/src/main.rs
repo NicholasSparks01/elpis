@@ -95,7 +95,7 @@ fn main() {
 /// containerd's "start": launch the long-lived shim, wait until it serves, print its address, exit.
 fn start(args: &Args) -> Result<()> {
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); // the start options; we don't need them
-    host::keep_stdio_to_ourselves();
+    host::keep_handles_to_ourselves()?;
     let mut serve_args: Vec<String> = args.raw.iter().filter(|a| *a != "start").cloned().collect();
     serve_args.push("serve".into());
     let mut server = std::process::Command::new(std::env::current_exe()?);
