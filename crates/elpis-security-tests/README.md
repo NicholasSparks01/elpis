@@ -41,6 +41,7 @@ and removes it, `elpis()` finds the built program).
 | A box can't leave a setuid program of yours, or a device node, in a shared folder | VM `filesystem::shares` on Linux; libkrun patch 0011's own tests |
 | A file name from the guest can't lead out of a share | libkrun patch 0010's own tests |
 | A symlink in a share can't lead a box to a host file (Windows) | libkrun patch 0012's own tests; VM `filesystem::shares` for what a box can try without a hostile kernel |
+| A box can't use a file or connection of the VM's process that it wasn't given (Windows) | libkrun patch 0013's own tests |
 | A read-only mount can't be modified | VM `filesystem::shares`, spec test in the same file |
 | An agent can't use a credential for an unauthorized service | `credentials::scope`, and the proxy's SNI and `Host` checks in `credproxy::tests` |
 | A box can't get a key written into a request body, where a service could hand it back | `credentials::scope` |
@@ -57,7 +58,8 @@ and removes it, `elpis()` finds the built program).
 Where a guest's request can't be forged from inside a box (it takes a hostile guest kernel), the test is in the libkrun
 patch that fixes it: names that lead out of a share are refused for every operation
 (`patches/libkrun/0010-virtiofs-guest-names.patch`, tested on Linux), and so are symlinks
-(`patches/libkrun/0012-windows-virtiofs-symlinks.patch`, tested on Windows). `scripts/security-tests.sh` runs those tests.
+(`patches/libkrun/0012-windows-virtiofs-symlinks.patch`, tested on Windows) and file handles the guest wasn't given
+(`patches/libkrun/0013-windows-virtiofs-file-handles.patch`, tested on Windows). `scripts/security-tests.sh` runs those tests.
 Making a symlink on Windows takes Developer Mode or an elevated process; without either, the tests that need one print `SKIPPED`.
 
 ## Adding a test
