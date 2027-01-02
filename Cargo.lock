@@ -575,6 +575,7 @@ dependencies = [
  "anyhow",
  "elpis-testdir",
  "flate2",
+ "krun-devices",
  "libc",
  "rcgen",
  "ring",
@@ -614,10 +615,12 @@ dependencies = [
  "elpis",
  "elpis-testdir",
  "flate2",
+ "krun-devices",
  "serde_json",
  "serde_yaml",
  "tar",
  "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

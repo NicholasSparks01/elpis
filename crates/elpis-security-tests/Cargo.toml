@@ -16,3 +16,8 @@ serde_json.workspace = true
 serde_yaml = "0.9"
 tar = "0.4"
 tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# What a VM's process asks the engine with
+krun-devices = { path = "../../third_party/libkrun/src/devices" }
+windows-sys.workspace = true

@@ -3,6 +3,9 @@
 pub mod console;
 pub mod pipe;
 pub mod secrets;
+mod share_files;
+
+pub use share_files::{ShareOpener, ask_for_share};
 
 use super::ProcessSample;
 use std::fs::File;
@@ -269,6 +272,12 @@ impl Leash {
     pub fn hold(&mut self, shim: Option<u32>) -> io::Result<()> {
         tie_to_this_process(shim.ok_or_else(|| io::Error::other("couldn't find the shim process"))?)
     }
+}
+
+/// A Windows path (`C:\…`, `\\server\…`), as opposed to a guest path or a bundle-relative one.
+pub fn is_host_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || s.starts_with(r"\\")
 }
 
 /// Keeps a console program from opening a window.

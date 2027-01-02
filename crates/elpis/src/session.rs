@@ -5,6 +5,7 @@ use crate::exec::Execs;
 use crate::lifecycle::{BoxState, Lifecycle};
 use crate::log::{Color, Log};
 use crate::pb::{self, Fields, Pb};
+use crate::shares::{PIPE_VAR, Share};
 use crate::ttrpc::Client;
 use crate::unixsock::Listener;
 use crate::{TASK_SERVICE, events, hostports, pipe, shimlog, stdio, sys};
@@ -90,6 +91,12 @@ impl Config {
         pipes.push(self.log_pipe());
         pipes.push(format!("elpis-shim-{}-{}", self.namespace, self.id));
         pipes
+    }
+
+    /// Where the shim asks for shared files. Never the same twice: the last run's shim may not have let go of its own.
+    fn share_pipe(&self) -> Result<String> {
+        let random: [u8; 8] = ring::rand::generate(&ring::rand::SystemRandom::new()).map_err(|_| anyhow::anyhow!("no random numbers"))?.expose();
+        Ok(format!("elpis-shares-{}-{}-{:016x}", self.namespace, self.id, u64::from_ne_bytes(random)))
     }
 
     /// Where containerd's shims serve their log.
@@ -207,6 +214,7 @@ pub struct Session {
     events: Arc<EventBus>,
     lifecycle: Arc<Lifecycle>,
     _leash: sys::Leash,
+    _shares: sys::ShareOpener,
 }
 
 impl Session {
@@ -306,8 +314,13 @@ impl Session {
             None
         };
 
+        // The files of the shared folders, which the engine opens where the VM's process can do without that right
+        let shares = if krun { Share::of_spec(&serde_json::from_slice(&std::fs::read(&spec)?)?)? } else { Vec::new() };
+        let mut shares = sys::ShareOpener::new(&config.share_pipe()?, &shares).context("opening the shared folders")?;
+
         let events_path = events_path.to_string_lossy().into_owned();
-        let (address, shim_pid, leash) = launch_shim(&config, &events_path, &log).await?;
+        let (address, shim_pid, leash) = launch_shim(&config, &events_path, shares.address(), &log).await?;
+        shares.serve(shim_pid).context("answering the shim about shared folders")?;
         // Lets `elpis exec BOX` find the running box (removed again on stop)
         let _ = std::fs::write(
             running_path(&config.work),
@@ -336,6 +349,7 @@ impl Session {
             events,
             lifecycle,
             _leash: leash,
+            _shares: shares,
         };
         if let Err(e) = session.create_and_start(&rootfs).await {
             session.log.line("run", Color::Red, &format!("{e:#}"));
@@ -565,7 +579,7 @@ pub fn running(work: &Path) -> Option<(String, String, String)> {
     Some((v["address"].as_str()?.to_owned(), v["id"].as_str()?.to_owned(), v["namespace"].as_str()?.to_owned()))
 }
 
-async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(String, Option<u32>, sys::Leash)> {
+async fn launch_shim(config: &Config, events_path: &str, share_pipe: Option<&str>, log: &Log) -> Result<(String, Option<u32>, sys::Leash)> {
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let state = config.work.join("state").to_string_lossy().into_owned();
     let mut args: Vec<&str> = Vec::new();
@@ -597,6 +611,8 @@ async fn launch_shim(config: &Config, events_path: &str, log: &Log) -> Result<(S
         .args(&args)
         .current_dir(config.bundle())
         .env_remove("GOMAXPROCS")
+        .env_remove(PIPE_VAR)
+        .envs(share_pipe.map(|address| (PIPE_VAR, address)))
         .env("TTRPC_ADDRESS", events_path)
         .env("GRPC_ADDRESS", GRPC_ADDRESS)
         .env("NAMESPACE", &config.namespace)

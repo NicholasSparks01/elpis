@@ -3,6 +3,7 @@
 use crate::Logger;
 use crate::confine::Allowed;
 use anyhow::{Context, Result};
+use krun::api::FsDevice;
 use std::fs::File;
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
@@ -70,15 +71,17 @@ pub fn share_root(path: &Path) -> Result<PathBuf> {
     Ok(std::path::absolute(path)?)
 }
 
+/// Has the engine open the share's files, if it said where: then this process needs no right to. Run by sbx or by hand,
+/// nobody did.
+pub fn open_share_elsewhere(share: &mut FsDevice, tag: &str) -> Result<()> {
+    let Some(address) = std::env::var_os(elpis::shares::PIPE_VAR) else { return Ok(()) };
+    let files = elpis::sys::ask_for_share(&address.to_string_lossy(), tag).context("asking the engine to open its files")?;
+    share.set_share_files(files).map_err(|e| anyhow::anyhow!("{e:?}"))
+}
+
 /// An open file the way libkrun takes it.
 pub fn borrowed(file: &'static File) -> BorrowedHandle<'static> {
     file.as_handle()
-}
-
-/// A Windows path (`C:\…`, `\\server\…`), as opposed to a guest path or a bundle-relative one.
-pub fn is_host_path(s: &str) -> bool {
-    let b = s.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || s.starts_with(r"\\")
 }
 
 /// Windows resume events (`PBT_APMRESUMEAUTOMATIC`, `PBT_APMRESUMESUSPEND`), from

@@ -9,6 +9,7 @@ if [ ! -d "$DEST/.git" ]; then
 fi
 git -C "$DEST" fetch --quiet origin "$REV" 2>/dev/null || git -C "$DEST" fetch --quiet origin
 git -C "$DEST" checkout --quiet --force "$REV"
+git -C "$DEST" clean --quiet --force -d src   # files that patches added last time
 for p in patches/libkrun/*.patch; do
     git -C "$DEST" apply --whitespace=nowarn "../../$p"
     echo "applied $p"
