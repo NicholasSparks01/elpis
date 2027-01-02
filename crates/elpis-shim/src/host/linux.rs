@@ -22,13 +22,33 @@ pub fn prepare_process() {
     }
 }
 
-/// Nothing to do: a child gets only the descriptors it is given.
-pub fn keep_stdio_to_ourselves() {}
+/// What we start gets only the stdio set for it and the owner's pipe (see [`end_with_owner`]). A child also gets every
+/// descriptor without close-on-exec, such as one a script left open when it ran `elpis`. The VM's process would hold it
+/// for as long as the box runs, and being confined doesn't take away what is already open.
+pub fn keep_handles_to_ourselves() -> Result<()> {
+    let owner = owner_fd();
+    let open = std::fs::read_dir("/proc/self/fd").context("listing this process's open files, to keep them from the VM's")?;
+    for fd in open {
+        let fd: RawFd = fd?.file_name().to_str().and_then(|n| n.parse().ok()).context("an open file without a number")?;
+        if fd > libc::STDERR_FILENO && Some(fd) != owner {
+            // SAFETY: a plain call on one of this process's descriptors
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                return Err(std::io::Error::last_os_error()).context("keeping an open file from the VM's process");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The descriptor of the pipe that says our owner is gone, if we were given one.
+fn owner_fd() -> Option<RawFd> {
+    std::env::var(elpis::sys::OWNER_FD).ok()?.parse().ok()
+}
 
 /// Ends this process, and the VM in it, when the engine that started it ends, however that happens: the engine holds
 /// the other end of a pipe it passed us (`sys::Leash`). Without one (run by hand) nothing is watched.
 pub fn end_with_owner() {
-    let Some(fd) = std::env::var(elpis::sys::OWNER_FD).ok().and_then(|v| v.parse::<RawFd>().ok()) else { return };
+    let Some(fd) = owner_fd() else { return };
     // SAFETY: the engine passed us this descriptor for us alone
     let mut owner = unsafe { File::from_raw_fd(fd) };
     std::thread::spawn(move || {

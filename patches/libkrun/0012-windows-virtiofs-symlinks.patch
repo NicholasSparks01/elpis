@@ -1,0 +1,1488 @@
+Windows virtio-fs: never follow a symlink on the host.
+
+A guest kernel resolves symlinks itself and never sends a request that uses one
+as the file or directory it leads to. The Windows passthrough counted on that:
+it opened an inode's path, and joined a child's name onto its parent's, and left
+Windows to follow whatever was there. A hostile guest kernel could open a
+symlink's inode, or look up, create, remove or rename through it, and reach any
+host file its target named. It could make the symlink itself where the user may
+(Developer Mode), or use one that was already in the shared directory.
+
+The same happened without a hostile kernel. A junction is a directory to the
+guest and Windows follows it, along with any symlink in the junction's own
+target. And a directory swapped for a symlink, by another guest that shares it,
+was followed for as long as the first guest remembered the directory.
+
+Open everything relative to the root directory's handle with OBJ_DONT_REPARSE, so
+that Windows itself refuses a link anywhere in the path in the same call that
+opens the file. Follow a junction by opening its target the same way. Rename,
+link and symlink creation only take paths: give them the real path of a directory
+that is held open, which keeps Windows from moving or replacing any part of it.
+Answer ELOOP, as Linux does. Keep the root's handle across a remount instead of
+resolving its path again, and query free space through a handle.
+
+Junctions are still followed, out of the shared directory too: only the host can
+make one. Not covered: the alternate data streams that hold ownership and
+extended attributes (LinuxComplete) are still opened by path.
+
+diff --git a/src/devices/Cargo.toml b/src/devices/Cargo.toml
+index 66cadbd5..3bdc03ce 100644
+--- a/src/devices/Cargo.toml
++++ b/src/devices/Cargo.toml
+@@ -78,4 +78,5 @@ windows-sys = { version = "0.61.2", features = [
+     "Win32_UI_Input_KeyboardAndMouse",
+     "Wdk_Foundation",
+     "Wdk_Storage_FileSystem",
++    "Wdk_System_SystemServices",
+ ] }
+diff --git a/src/devices/src/virtio/fs/windows/fs_utils.rs b/src/devices/src/virtio/fs/windows/fs_utils.rs
+index c2f3d680..b7d673e9 100644
+--- a/src/devices/src/virtio/fs/windows/fs_utils.rs
++++ b/src/devices/src/virtio/fs/windows/fs_utils.rs
+@@ -48,6 +48,7 @@ pub fn win_err_to_linux(e: io::Error) -> io::Error {
+ 
+             8 | 14 => libc::ENOMEM, // ERROR_NOT_ENOUGH_MEMORY / ERROR_OUTOFMEMORY
+             487 => libc::EFAULT,    // ERROR_INVALID_ADDRESS (Bad pointer)
++            4395 => libc::ELOOP,    // ERROR_REPARSE_POINT_ENCOUNTERED (a symlink that wasn't followed)
+ 
+             12 | 13 | 24 | 87 | 123 | 160 => libc::EINVAL,
+             // ERROR_INVALID_ACCESS / ERROR_INVALID_DATA / ERROR_BAD_LENGTH / ERROR_INVALID_PARAMETER / ERROR_INVALID_NAME / ERROR_BAD_ARGUMENTS
+diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
+index 944fcc3b..4e5bad9e 100644
+--- a/src/devices/src/virtio/fs/windows/passthrough.rs
++++ b/src/devices/src/virtio/fs/windows/passthrough.rs
+@@ -24,23 +24,26 @@ use windows_sys::Wdk::Storage::FileSystem::{
+     FILE_LINK_ENTRY_INFORMATION, FILE_LINKS_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+     FILE_OPEN_BY_FILE_ID, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE, FILE_OVERWRITE_IF,
+     FILE_STAT_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileAccessInformation, FileAllInformation,
+-    FileAttributeTagInformation, FileDispositionInformation, FileHardLinkInformation,
+-    FileIdBothDirectoryInformation, FileInternalInformation, FileStatInformation,
+-    IO_REPARSE_TAG_LX_SYMLINK, NtCreateFile, NtQueryDirectoryFile, NtQueryInformationFile,
+-    NtSetInformationFile, NtWriteFile, RtlNtStatusToDosErrorNoTeb,
++    FileAttributeTagInformation, FileDispositionInformation, FileFsFullSizeInformation,
++    FileHardLinkInformation, FileIdBothDirectoryInformation, FileInternalInformation,
++    FileStatInformation, IO_REPARSE_TAG_LX_SYMLINK, NtCreateFile, NtQueryDirectoryFile,
++    NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile, NtWriteFile,
++    RtlNtStatusToDosErrorNoTeb,
+ };
++use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
+ use windows_sys::Win32::Foundation::{
+-    CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+-    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+-    STATUS_NO_MORE_FILES, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
++    CloseHandle, ERROR_ACCESS_DENIED, ERROR_REPARSE_POINT_ENCOUNTERED, GENERIC_READ, GENERIC_WRITE,
++    HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, OBJ_DONT_REPARSE, STATUS_BUFFER_OVERFLOW,
++    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES,
++    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
+ };
+ use windows_sys::Win32::Storage::FileSystem::{
+     DeleteFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+     FILE_BASIC_INFO, FILE_END_OF_FILE_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo,
+-    FileEndOfFileInfo, GetDiskFreeSpaceExW, GetVolumeInformationByHandleW, GetVolumePathNameW,
+-    SetFileInformationByHandle,
++    FileEndOfFileInfo, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
++    SetFileInformationByHandle, VOLUME_NAME_NT,
+ };
+ use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+ use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
+@@ -151,7 +154,6 @@ struct InodeData {
+     // Children of a junction or volume mount point may live on another volume.
+     is_mount_point: bool,
+     path: RwLock<Arc<PathBuf>>,
+-    wide_path: RwLock<Arc<Vec<u16>>>,
+     refcount: AtomicU64,
+ }
+ 
+@@ -160,14 +162,9 @@ impl InodeData {
+         Arc::clone(&self.path.read().unwrap())
+     }
+ 
+-    fn get_wide_path(&self) -> Arc<Vec<u16>> {
+-        Arc::clone(&self.wide_path.read().unwrap())
+-    }
+-
+     fn update_path_if_changed(&self, new_path: &Path) {
+         if **self.path.read().unwrap() != *new_path {
+             *self.path.write().unwrap() = Arc::new(new_path.to_path_buf());
+-            *self.wide_path.write().unwrap() = Arc::new(path_to_wide(new_path));
+         }
+     }
+ }
+@@ -314,7 +311,10 @@ fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+ }
+ 
+ fn has_bad_name_byte(bytes: &[u8]) -> bool {
+-    bytes.is_empty() || bytes.iter().any(|&b| matches!(b, b'/' | b'\\' | b':') || b < 0x20)
++    bytes.is_empty()
++        || bytes
++            .iter()
++            .any(|&b| matches!(b, b'/' | b'\\' | b':') || b < 0x20)
+ }
+ 
+ const FILETIME_UNIX_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+@@ -614,7 +614,8 @@ fn build_stat64(
+     st
+ }
+ 
+-fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
++/// The tag and data of a reparse point, opened with `FILE_OPEN_REPARSE_POINT`.
++fn read_reparse_point(handle: HANDLE) -> io::Result<(u32, Vec<u8>)> {
+     let mut buffer = [0u8; 16384];
+     let mut bytes_returned = 0u32;
+ 
+@@ -637,20 +638,47 @@ fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
+ 
+     // Inspect ReparseTag (first 4 bytes)
+     let tag = u32::from_le_bytes(buffer[0..4].try_into().unwrap());
+-    if tag != IO_REPARSE_TAG_LX_SYMLINK as u32 {
+-        return Err(io::Error::other("Not an LX_SYMLINK reparse point"));
+-    }
+-
+     let data_len = u16::from_le_bytes(buffer[4..6].try_into().unwrap()) as usize;
+     if bytes_returned < (8 + data_len) as u32 {
+         return Err(io::Error::new(
+             io::ErrorKind::InvalidData,
+-            "Truncated LX_SYMLINK payload",
++            "Truncated reparse point payload",
+         ));
+     }
+ 
+-    // Target UTF-8 bytes start at offset 8
+-    Ok(buffer[8..8 + data_len].to_vec())
++    // The data starts at offset 8
++    Ok((tag, buffer[8..8 + data_len].to_vec()))
++}
++
++fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
++    match read_reparse_point(handle)? {
++        // The data is the target, in UTF-8
++        (tag, target) if tag == IO_REPARSE_TAG_LX_SYMLINK as u32 => Ok(target),
++        _ => Err(io::Error::other("Not an LX_SYMLINK reparse point")),
++    }
++}
++
++/// The target stored in the data of a Windows symlink or a mount point
++/// (`REPARSE_DATA_BUFFER`), without the `\??\` an absolute one starts with.
++fn windows_link_target(tag: u32, data: &[u8]) -> io::Result<OsString> {
++    let target = || {
++        // The name's offset and length, the display name's, a symlink's flags, then both names
++        let names = match tag {
++            IO_REPARSE_TAG_MOUNT_POINT => 8,
++            IO_REPARSE_TAG_SYMLINK => 12,
++            _ => return None,
++        };
++        let field = |at| Some(u16::from_le_bytes(*data.get(at..)?.first_chunk()?) as usize);
++        let start = names + field(0)?;
++        let name = data.get(start..start + field(2)?)?;
++        let (units, _) = name.as_chunks();
++        let name: Vec<u16> = units.iter().map(|&c| u16::from_le_bytes(c)).collect();
++        let prefix = b"\\??\\".map(u16::from);
++        Some(OsString::from_wide(
++            name.strip_prefix(&prefix).unwrap_or(&name),
++        ))
++    };
++    target().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+ }
+ 
+ // ADS-backed override_stat helpers  (uid:gid:0mode)
+@@ -1000,13 +1028,24 @@ fn parse_linux_open_flags(linux_flags: i32, writeback: bool) -> OpenFlags {
+     }
+ }
+ 
+-/// Open a file via NtCreateFile with case-sensitive semantics.
+-fn open_handle(path: &Path, flags: &OpenFlags) -> io::Result<HANDLE> {
+-    open_handle_reporting_creation(path, flags).map(|(h, _)| h)
+-}
++/// Opens a file or directory to look at, or a link itself rather than what it leads to.
++const OPEN_ITSELF: OpenFlags = OpenFlags {
++    desired_access: FILE_READ_ATTRIBUTES,
++    create_disposition: FILE_OPEN,
++    create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
++};
++
++/// Opens a directory to open something else relative to it.
++const OPEN_DIR: OpenFlags = OpenFlags {
++    desired_access: FILE_READ_ATTRIBUTES,
++    create_disposition: FILE_OPEN,
++    create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE,
++};
+ 
+-/// Like `open_handle`, also telling whether the call created the file.
+-fn open_handle_reporting_creation(path: &Path, flags: &OpenFlags) -> io::Result<(HANDLE, bool)> {
++/// Open a file via NtCreateFile with case-sensitive semantics. This follows
++/// symlinks, so it is only for paths the guest has no part in: everything in
++/// the share goes through `PassthroughFs::open_path` or `open_inode`.
++fn open_handle(path: &Path, flags: &OpenFlags) -> io::Result<HANDLE> {
+     let mut nt_path = path_to_nt_wide(path);
+     let byte_len = (nt_path.len() - 1) * 2; // excluding null terminator
+ 
+@@ -1045,14 +1084,15 @@ fn open_handle_reporting_creation(path: &Path, flags: &OpenFlags) -> io::Result<
+     };
+ 
+     if status >= 0 {
+-        Ok((handle, iosb.Information == FILE_CREATED))
++        Ok(handle)
+     } else {
+         Err(nt_status_to_io_error(status))
+     }
+ }
+ 
+ /// Open an existing file by its NTFS file index, using a volume-relative handle
+-/// as the root directory
++/// as the root directory. Fails as `is_link_error` tells for a link, unless
++/// `flags` ask for the link itself.
+ fn open_by_id(root_handle: HANDLE, file_index: u64, flags: &OpenFlags) -> io::Result<HANDLE> {
+     let id_bytes = file_index.to_le_bytes();
+     let mut us = UNICODE_STRING {
+@@ -1065,7 +1105,7 @@ fn open_by_id(root_handle: HANDLE, file_index: u64, flags: &OpenFlags) -> io::Re
+         Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+         RootDirectory: root_handle,
+         ObjectName: &mut us,
+-        Attributes: 0,
++        Attributes: OBJ_DONT_REPARSE,
+         SecurityDescriptor: std::ptr::null(),
+         SecurityQualityOfService: std::ptr::null(),
+     };
+@@ -1096,10 +1136,28 @@ fn open_by_id(root_handle: HANDLE, file_index: u64, flags: &OpenFlags) -> io::Re
+     }
+ }
+ 
+-/// Open a child entry relative to a parent handle by name.
+-fn open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::Result<HANDLE> {
+-    let name_path = guest_name(name)?;
+-    let mut wide: Vec<u16> = name_path.as_os_str().encode_wide().collect();
++/// Open `path`, relative to a directory handle; empty, it is the directory
++/// itself. Also tells whether the call created the file. Windows follows no
++/// link on the way: with one in `path`, this fails as `is_link_error` tells,
++/// unless it is the last name and `flags` ask for the link itself.
++fn open_relative(
++    parent_handle: HANDLE,
++    path: &Path,
++    flags: &OpenFlags,
++) -> io::Result<(HANDLE, bool)> {
++    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
++    open_relative_sharing(parent_handle, path, flags, share)
++}
++
++/// `open_relative` with a choice of what others may do to the file meanwhile.
++/// With no directory handle, `path` is a device path.
++fn open_relative_sharing(
++    parent_handle: HANDLE,
++    path: &Path,
++    flags: &OpenFlags,
++    share: u32,
++) -> io::Result<(HANDLE, bool)> {
++    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+     wide.push(0);
+     let byte_len = (wide.len() - 1) * 2;
+ 
+@@ -1113,7 +1171,7 @@ fn open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::R
+         Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+         RootDirectory: parent_handle,
+         ObjectName: &mut us,
+-        Attributes: 0,
++        Attributes: OBJ_DONT_REPARSE,
+         SecurityDescriptor: std::ptr::null(),
+         SecurityQualityOfService: std::ptr::null(),
+     };
+@@ -1129,7 +1187,7 @@ fn open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::R
+             &mut iosb,
+             std::ptr::null(),
+             FILE_ATTRIBUTE_NORMAL,
+-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            share,
+             flags.create_disposition,
+             flags.create_options,
+             std::ptr::null(),
+@@ -1138,12 +1196,131 @@ fn open_relative(parent_handle: HANDLE, name: &CStr, flags: &OpenFlags) -> io::R
+     };
+ 
+     if status >= 0 {
+-        Ok(handle)
++        Ok((handle, iosb.Information == FILE_CREATED))
+     } else {
+         Err(nt_status_to_io_error(status))
+     }
+ }
+ 
++/// Whether an open failed because it came to a symlink or a junction.
++fn is_link_error(e: &io::Error) -> bool {
++    e.raw_os_error() == Some(ERROR_REPARSE_POINT_ENCOUNTERED as i32)
++}
++
++/// How many junctions may lead to one another.
++const MAX_JUNCTIONS: u32 = 16;
++
++/// Open `path`, relative to a directory handle, like `open_relative`, but
++/// through junctions and volume mount points. Symlinks are still refused.
++fn open_through_junctions(
++    dir: HANDLE,
++    path: &Path,
++    flags: &OpenFlags,
++    junctions: u32,
++) -> io::Result<(HANDLE, bool)> {
++    match open_relative(dir, path, flags) {
++        Err(e) if is_link_error(&e) => {}
++        result => return result,
++    }
++
++    // Find the link by taking one name at a time.
++    let mut parent: Option<HandleGuard> = None;
++    let mut names = path.iter().peekable();
++    while let Some(name) = names.next() {
++        let dir = parent.as_ref().map_or(dir, HandleGuard::as_raw);
++        let is_last = names.peek().is_none();
++        let flags = if is_last { flags } else { &OPEN_DIR };
++        let opened = match open_relative(dir, Path::new(name), flags) {
++            Err(e) if is_link_error(&e) => {
++                let link = HandleGuard(open_relative(dir, Path::new(name), &OPEN_ITSELF)?.0);
++                (follow_junction(link.as_raw(), flags, junctions)?, false)
++            }
++            result => result?,
++        };
++        if is_last {
++            return Ok(opened);
++        }
++        parent = Some(HandleGuard(opened.0));
++    }
++    // Only a path without names gets here, and that has no link in it.
++    Err(io::Error::from_raw_os_error(
++        ERROR_REPARSE_POINT_ENCOUNTERED as i32,
++    ))
++}
++
++/// Open the directory that `link`, a junction or volume mount point opened as
++/// itself, leads to. Windows isn't left to follow it, because it would then
++/// also follow a symlink in the target's path, where the guest may have put one.
++fn follow_junction(link: HANDLE, flags: &OpenFlags, junctions: u32) -> io::Result<HANDLE> {
++    let (tag, data) = read_reparse_point(link)?;
++    if tag != IO_REPARSE_TAG_MOUNT_POINT || junctions == MAX_JUNCTIONS {
++        return Err(io::Error::from_raw_os_error(
++            ERROR_REPARSE_POINT_ENCOUNTERED as i32,
++        ));
++    }
++    // `C:\dir` or `Volume{..}\dir`, of which the first part is the volume
++    let mut target = OsString::from(r"\\?\");
++    target.push(windows_link_target(tag, &data)?);
++    let mut parts = Path::new(&target).components();
++    let (Some(volume), Some(root)) = (parts.next(), parts.next()) else {
++        return Err(io::ErrorKind::InvalidData.into());
++    };
++    let volume = PathBuf::from_iter([volume, root]);
++    let volume = HandleGuard(open_handle(&volume, &OPEN_DIR)?);
++    let flags = OpenFlags {
++        create_disposition: FILE_OPEN,
++        ..*flags
++    };
++    open_through_junctions(volume.as_raw(), parts.as_path(), &flags, junctions + 1).map(|(h, _)| h)
++}
++
++/// A directory held open so that neither it nor anything above it can be
++/// renamed, removed or replaced, and its real path, for the calls that only
++/// take a path. With no link in that path, they can't be led elsewhere.
++struct PinnedDir {
++    path: PathBuf,
++    _handle: HandleGuard,
++}
++
++impl PinnedDir {
++    fn new(dir: HANDLE) -> io::Result<Self> {
++        // A device path, which every volume has, and which no drive letter or
++        // mount point can change the meaning of.
++        let mut buf = vec![0u16; 512];
++        loop {
++            let size = buf.len() as u32;
++            let len =
++                unsafe { GetFinalPathNameByHandleW(dir, buf.as_mut_ptr(), size, VOLUME_NAME_NT) };
++            if len == 0 {
++                return Err(io::Error::last_os_error());
++            }
++            buf.resize(len as usize, 0);
++            if len < size {
++                break;
++            }
++        }
++        let path = PathBuf::from(OsString::from_wide(&buf));
++
++        // Not sharing deletion keeps the directory where it is, and Windows
++        // never moves a directory that has an open one inside it. That takes a
++        // handle that reads the directory, and was opened by name: one that
++        // comes from a file ID holds nothing in place.
++        let flags = OpenFlags {
++            desired_access: GENERIC_READ,
++            ..OPEN_DIR
++        };
++        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
++        let (handle, _) = open_relative_sharing(ptr::null_mut(), &path, &flags, share)?;
++
++        let mut win32_path = OsString::from(r"\\?\GLOBALROOT");
++        win32_path.push(path);
++        Ok(PinnedDir {
++            path: win32_path.into(),
++            _handle: HandleGuard(handle),
++        })
++    }
++}
++
+ /// Duplicate a handle within this process, with the same access rights.
+ fn duplicate_handle(handle: HANDLE) -> io::Result<HANDLE> {
+     const DUPLICATE_SAME_ACCESS: u32 = 2;
+@@ -1317,8 +1494,9 @@ pub struct PassthroughFs {
+ 
+     dir_caches: RwLock<BTreeMap<Handle, Mutex<Vec<CachedDirEntry>>>>,
+ 
+-    /// Handle to the root directory, kept open for FILE_OPEN_BY_FILE_ID.
+-    root_handle: RwLock<HANDLE>,
++    /// Handle to the root directory, which everything else is opened relative
++    /// to. Kept across a remount: by then its path may lead elsewhere.
++    root_handle: HandleGuard,
+     /// File IDs only resolve on this volume.
+     root_volume_serial: u32,
+ 
+@@ -1336,21 +1514,15 @@ unsafe impl Sync for PassthroughFs {}
+ 
+ impl PassthroughFs {
+     pub fn new(cfg: Config, inode_alloc: Arc<InodeAllocator>) -> io::Result<Self> {
+-        let root_handle = openat(&cfg.root_dir)?;
+-        let root_volume_serial = match get_volume_serial_by_handle(root_handle) {
+-            Ok(serial) => serial,
+-            Err(e) => {
+-                unsafe { CloseHandle(root_handle) };
+-                return Err(e);
+-            }
+-        };
++        let root_handle = HandleGuard(openat(&cfg.root_dir)?);
++        let root_volume_serial = get_volume_serial_by_handle(root_handle.as_raw())?;
+ 
+         Ok(PassthroughFs {
+             inodes: RwLock::new(MultikeyBTreeMap::new()),
+             inode_alloc,
+             next_handle: AtomicU64::new(1),
+             dir_caches: RwLock::new(BTreeMap::new()),
+-            root_handle: RwLock::new(root_handle),
++            root_handle,
+             root_volume_serial,
+             writeback: AtomicBool::new(false),
+             announce_submounts: AtomicBool::new(false),
+@@ -1369,17 +1541,63 @@ impl PassthroughFs {
+     }
+ 
+     /// Open an inode by file ID when it lives on the root's volume, by path
+-    /// otherwise.
++    /// otherwise. Never follows a symlink: the guest resolves those itself, and
++    /// one that asks for it anyway could be led out of the share. Junctions are
++    /// directories to the guest, so they are followed.
+     fn open_inode(&self, data: &InodeData, flags: &OpenFlags) -> io::Result<HANDLE> {
+-        if data.volume_serial == self.root_volume_serial {
+-            let root_h = *self.root_handle.read().unwrap();
+-            open_by_id(root_h, data.file_index, flags)
+-                .or_else(|_| open_handle(&data.get_path(), flags))
+-        } else {
+-            open_handle(&data.get_path(), flags)
++        let by_path = || self.open_path(&data.get_path(), flags);
++        if data.volume_serial != self.root_volume_serial {
++            return by_path();
++        }
++        let root_h = self.root_handle.as_raw();
++        match open_by_id(root_h, data.file_index, flags) {
++            Err(e) if is_link_error(&e) => {
++                let link = HandleGuard(open_by_id(root_h, data.file_index, &OPEN_ITSELF)?);
++                follow_junction(link.as_raw(), flags, 0)
++            }
++            Err(_) => by_path(),
++            opened => opened,
+         }
+     }
+ 
++    /// Open a path recorded for the share without following a symlink in it.
++    /// The guest, another one or the host may have put one there since.
++    fn open_path(&self, path: &Path, flags: &OpenFlags) -> io::Result<HANDLE> {
++        open_through_junctions(self.root_handle.as_raw(), self.in_share(path)?, flags, 0)
++            .map(|(h, _)| h)
++    }
++
++    fn in_share<'a>(&self, path: &'a Path) -> io::Result<&'a Path> {
++        path.strip_prefix(&self.cfg.root_dir)
++            .map_err(|_| io::ErrorKind::InvalidInput.into())
++    }
++
++    /// Open `name` in a directory, telling whether that created it. By path
++    /// first, which takes one open instead of two.
++    fn open_child(
++        &self,
++        parent: &InodeData,
++        name: &CStr,
++        flags: &OpenFlags,
++    ) -> io::Result<(HANDLE, bool)> {
++        let path = join_guest_name(&parent.get_path(), name)?;
++        match open_relative(self.root_handle.as_raw(), self.in_share(&path)?, flags) {
++            Err(e) if is_link_error(&e) => {
++                let dir = HandleGuard(self.open_inode(parent, &OPEN_DIR)?);
++                open_relative(dir.as_raw(), &guest_name(name)?, flags)
++            }
++            opened => opened,
++        }
++    }
++
++    fn pin_inode(&self, dir: Inode) -> io::Result<PinnedDir> {
++        let data = self.inode_data(dir)?;
++        self.open_inode(&data, &OPEN_DIR)
++            .map(HandleGuard)
++            .and_then(|h| PinnedDir::new(h.as_raw()))
++            .map_err(win_err_to_linux)
++    }
++
+     fn inode_path(&self, inode: Inode) -> io::Result<Arc<PathBuf>> {
+         Ok(self.inode_data(inode)?.get_path())
+     }
+@@ -1389,16 +1607,11 @@ impl PassthroughFs {
+     /// their entries time out, and a stale path fails or, if the old name has
+     /// been reused, reaches the wrong file.
+     fn paths_renamed(&self, parent_data: &InodeData, moves: &[(&Path, &Path)]) {
+-        let flags = OpenFlags {
+-            desired_access: FILE_READ_ATTRIBUTES,
+-            create_disposition: FILE_OPEN,
+-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+-        };
+         // Nothing can be inside a file, so find its inode by ID rather than
+         // going through all of them.
+         if let [(_, to)] = moves
+             && !parent_data.is_mount_point
+-            && let Ok(handle) = open_handle(to, &flags).map(HandleGuard)
++            && let Ok(handle) = self.open_path(to, &OPEN_ITSELF).map(HandleGuard)
+             && let Ok(info) = get_file_info_by_handle(handle.as_raw())
+             && info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+         {
+@@ -1437,13 +1650,8 @@ impl PassthroughFs {
+         let Some(data) = get(file_index) else {
+             return;
+         };
+-        let flags = OpenFlags {
+-            desired_access: FILE_READ_ATTRIBUTES,
+-            create_disposition: FILE_OPEN,
+-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+-        };
+         let is_this_file = |path: &Path| {
+-            open_handle(path, &flags)
++            self.open_path(path, &OPEN_ITSELF)
+                 .map(HandleGuard)
+                 .and_then(|h| get_file_id_by_handle(h.as_raw()))
+                 .is_ok_and(|id| id == file_index)
+@@ -1494,12 +1702,10 @@ impl PassthroughFs {
+         let child_path = join_guest_name(&parent_data.get_path(), name)
+             .map_err(|_| io::Error::from_raw_os_error(linux_errno_raw(libc::ENOENT)))?;
+ 
+-        let flags = OpenFlags {
+-            desired_access: FILE_READ_ATTRIBUTES,
+-            create_disposition: FILE_OPEN,
+-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+-        };
+-        let handle = HandleGuard(open_handle(&child_path, &flags)?);
++        let handle = self
++            .open_child(&parent_data, name, &OPEN_ITSELF)
++            .map(|(h, _)| HandleGuard(h))
++            .map_err(win_err_to_linux)?;
+         self.entry_from_handle(
+             ctx,
+             parent,
+@@ -1569,7 +1775,6 @@ impl PassthroughFs {
+                                 != 0
+                                 && file_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT,
+                             path: RwLock::new(Arc::new(child_path.to_path_buf())),
+-                            wide_path: RwLock::new(Arc::new(path_to_wide(child_path))),
+                             refcount: AtomicU64::new(1),
+                         }),
+                     );
+@@ -1635,7 +1840,8 @@ impl PassthroughFs {
+         inode: Inode,
+         handle: Option<Handle>,
+     ) -> io::Result<(stat64, Duration)> {
+-        let path = self.inode_path(inode)?;
++        let data = self.inode_data(inode)?;
++        let path = data.get_path();
+ 
+         let (raw_h, _guard) = match handle.and_then(as_file_handle) {
+             Some(h) => (h as HANDLE, None),
+@@ -1643,14 +1849,13 @@ impl PassthroughFs {
+                 (guard.as_raw(), Some(guard))
+             }
+             _ => {
+-                let h = open_handle(
+-                    &path,
+-                    &OpenFlags {
+-                        desired_access: FILE_READ_ATTRIBUTES,
+-                        create_disposition: FILE_OPEN,
+-                        create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+-                    },
+-                )?;
++                let root_h = self.root_handle.as_raw();
++                let h = match open_relative(root_h, self.in_share(&path)?, &OPEN_ITSELF) {
++                    // Below a junction, by file ID is quicker than name by name.
++                    Err(e) if is_link_error(&e) => self.open_inode(&data, &OPEN_ITSELF),
++                    opened => opened.map(|(h, _)| h),
++                }
++                .map_err(win_err_to_linux)?;
+                 // HandleGuard will call CloseHandle automatically when dropped at end of scope!
+                 (h, Some(HandleGuard(h)))
+             }
+@@ -1918,14 +2123,8 @@ impl FileSystem for PassthroughFs {
+ 
+     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
+         let root_path = PathBuf::from(&self.cfg.root_dir);
+-        let file_info = {
+-            let mut root_h = self.root_handle.write().unwrap();
+-            // destroy() closes the root handle; a later init() remounts.
+-            if *root_h == INVALID_HANDLE_VALUE {
+-                *root_h = openat(&self.cfg.root_dir)?;
+-            }
+-            get_file_info_by_handle(*root_h).map_err(win_err_to_linux)?
+-        };
++        let file_info =
++            get_file_info_by_handle(self.root_handle.as_raw()).map_err(win_err_to_linux)?;
+ 
+         let alt_key = InodeAltKey {
+             file_index: file_info.FileId as u64,
+@@ -1943,8 +2142,7 @@ impl FileSystem for PassthroughFs {
+                 volume_serial: self.root_volume_serial,
+                 // openat() refuses a reparse point as the shared root.
+                 is_mount_point: false,
+-                path: RwLock::new(Arc::new(root_path.clone())),
+-                wide_path: RwLock::new(Arc::new(path_to_wide(&root_path))),
++                path: RwLock::new(Arc::new(root_path)),
+                 refcount: AtomicU64::new(2),
+             }),
+         );
+@@ -1970,49 +2168,36 @@ impl FileSystem for PassthroughFs {
+         self.dir_caches.write().unwrap().clear();
+         self.open_files.lock().unwrap().clear();
+         self.inodes.write().unwrap().clear();
+-        let h = std::mem::replace(
+-            &mut *self.root_handle.write().unwrap(),
+-            INVALID_HANDLE_VALUE,
+-        );
+-        if h != INVALID_HANDLE_VALUE {
+-            unsafe { CloseHandle(h) };
+-        }
+     }
+ 
+     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<bindings::statvfs64> {
+         let data = self.inode_data(inode)?;
+-        let wide_path = data.get_wide_path();
+-
+-        // Dynamically size the buffer based on the input path.
+-        // Add +1 to safely handle cases like "C:" expanding to "C:\"
+-        let mut volume_root = vec![0u16; wide_path.len() + 1];
+-        // Resolve any input path down to its absolute host volume
+-        // GetDiskFreeSpaceExW only expects a directory but on linux we could
+-        // execute commands on simple files (e.g. df -h file)
+-        // which would fail if we directly call GetDiskFreeSpaceExW
+-        let vol_ok = unsafe {
+-            GetVolumePathNameW(
+-                wide_path.as_ptr(),
+-                volume_root.as_mut_ptr(),
+-                volume_root.len() as u32,
+-            )
+-        };
+-
+-        let fallback_buffer;
+-        let path_to_query = if vol_ok != 0 {
+-            volume_root.as_ptr()
+-        } else {
+-            fallback_buffer = path_to_wide(Path::new(&self.cfg.root_dir));
+-            fallback_buffer.as_ptr()
++        // A symlink is on the volume of the directory it is in; the root's will do.
++        let flags = OpenFlags {
++            create_options: FILE_SYNCHRONOUS_IO_NONALERT,
++            ..OPEN_ITSELF
+         };
++        let guard = self.open_inode(&data, &flags).map(HandleGuard).ok();
++        let handle = guard.as_ref().unwrap_or(&self.root_handle).as_raw();
+ 
+-        let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+-        let ok = unsafe {
+-            GetDiskFreeSpaceExW(path_to_query, &mut free_avail, &mut total, &mut total_free)
++        let mut info = FILE_FS_FULL_SIZE_INFORMATION::default();
++        let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
++        let status = unsafe {
++            NtQueryVolumeInformationFile(
++                handle,
++                &mut iosb,
++                &mut info as *mut _ as *mut core::ffi::c_void,
++                mem::size_of_val(&info) as u32,
++                FileFsFullSizeInformation,
++            )
+         };
+-        if ok == 0 {
+-            return Err(win_err_to_linux(io::Error::last_os_error()));
++        if status < 0 {
++            return Err(win_err_to_linux(nt_status_to_io_error(status)));
+         }
++        let unit = info.SectorsPerAllocationUnit as u64 * info.BytesPerSector as u64;
++        let total = info.TotalAllocationUnits as u64 * unit;
++        let total_free = info.ActualAvailableAllocationUnits as u64 * unit;
++        let free_avail = info.CallerAvailableAllocationUnits as u64 * unit;
+ 
+         let bsize: u64 = 4096;
+         Ok(bindings::statvfs64 {
+@@ -2095,14 +2280,15 @@ impl FileSystem for PassthroughFs {
+         let child_g = HandleGuard(
+             open_relative(
+                 parent_g.as_raw(),
+-                name,
++                &guest_name(name)?,
+                 &OpenFlags {
+                     desired_access: GENERIC_READ | GENERIC_WRITE,
+                     create_disposition: FILE_CREATE,
+                     create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE,
+                 },
+             )
+-            .map_err(win_err_to_linux)?,
++            .map_err(win_err_to_linux)?
++            .0,
+         );
+ 
+         let dir_mode = mode & !umask;
+@@ -2144,7 +2330,7 @@ impl FileSystem for PassthroughFs {
+         let child_g = HandleGuard(
+             open_relative(
+                 parent_g.as_raw(),
+-                name,
++                &guest_name(name)?,
+                 &OpenFlags {
+                     desired_access: DELETE,
+                     create_disposition: FILE_OPEN,
+@@ -2153,7 +2339,8 @@ impl FileSystem for PassthroughFs {
+                         | FILE_OPEN_REPARSE_POINT,
+                 },
+             )
+-            .map_err(win_err_to_linux)?,
++            .map_err(win_err_to_linux)?
++            .0,
+         );
+ 
+         set_delete_disposition(child_g.as_raw()).map_err(win_err_to_linux)
+@@ -2464,21 +2651,18 @@ impl FileSystem for PassthroughFs {
+ 
+         let path = data.get_path();
+ 
+-        let handle = HandleGuard(open_handle(
+-            &path,
+-            &OpenFlags {
+-                desired_access: FILE_READ_ATTRIBUTES,
+-                create_disposition: FILE_OPEN,
+-                create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+-            },
+-        )?);
++        let handle = self
++            .open_path(&path, &OPEN_ITSELF)
++            .map(HandleGuard)
++            .map_err(win_err_to_linux)?;
+ 
+-        let mut buf = match read_lx_symlink_by_handle(handle.as_raw()) {
+-            Ok(buf) => buf,
+-            _ => {
+-                let target = fs::read_link(&*path).map_err(win_err_to_linux)?;
+-                target.to_string_lossy().into_owned().into_bytes()
+-            }
++        let mut buf = match read_reparse_point(handle.as_raw()).map_err(win_err_to_linux)? {
++            (tag, target) if tag == IO_REPARSE_TAG_LX_SYMLINK as u32 => target,
++            (tag, data) => windows_link_target(tag, &data)
++                .map_err(win_err_to_linux)?
++                .to_string_lossy()
++                .into_owned()
++                .into_bytes(),
+         };
+ 
+         // Convert Windows path formatting back to a Linux-friendly format.
+@@ -2522,8 +2706,8 @@ impl FileSystem for PassthroughFs {
+             return Err(io::Error::from_raw_os_error(linux_errno_raw(libc::EINVAL)));
+         }
+ 
+-        let parent_path = self.inode_path(parent)?;
+-        let link_path = join_guest_name(&parent_path, name)?;
++        let parent_dir = self.pin_inode(parent)?;
++        let link_path = join_guest_name(&parent_dir.path, name)?;
+         let target = cstr_to_path(linkname);
+ 
+         // Windows requires knowing if a symlink target is a file or a directory.
+@@ -2582,7 +2766,7 @@ impl FileSystem for PassthroughFs {
+         let child_g = HandleGuard(
+             open_relative(
+                 parent_g.as_raw(),
+-                name,
++                &guest_name(name)?,
+                 &OpenFlags {
+                     desired_access: GENERIC_READ | GENERIC_WRITE,
+                     create_disposition: FILE_CREATE,
+@@ -2590,7 +2774,8 @@ impl FileSystem for PassthroughFs {
+                     create_options: FILE_SYNCHRONOUS_IO_NONALERT,
+                 },
+             )
+-            .map_err(win_err_to_linux)?,
++            .map_err(win_err_to_linux)?
++            .0,
+         );
+ 
+         let node_mode = mode & !umask;
+@@ -2640,7 +2825,7 @@ impl FileSystem for PassthroughFs {
+         let child_g = HandleGuard(
+             open_relative(
+                 parent_g.as_raw(),
+-                name,
++                &guest_name(name)?,
+                 &OpenFlags {
+                     desired_access: DELETE,
+                     create_disposition: FILE_OPEN,
+@@ -2649,7 +2834,8 @@ impl FileSystem for PassthroughFs {
+                         | FILE_NON_DIRECTORY_FILE,
+                 },
+             )
+-            .map_err(win_err_to_linux)?,
++            .map_err(win_err_to_linux)?
++            .0,
+         );
+ 
+         // Failing to list the links only leaves the recorded path as it is.
+@@ -2682,17 +2868,22 @@ impl FileSystem for PassthroughFs {
+         let new_parent = self.inode_data(newdir)?;
+         let new_path = join_guest_name(&new_parent.get_path(), newname)?;
+ 
++        // The paths above are as the guest knows them, these as they are on the host.
++        let (old_dir, new_dir) = (self.pin_inode(olddir)?, self.pin_inode(newdir)?);
++        let old_host = join_guest_name(&old_dir.path, oldname)?;
++        let new_host = join_guest_name(&new_dir.path, newname)?;
++
+         // RENAME_EXCHANGE (Swap two files)
+         if (flags as i32 & LINUX_RENAME_EXCHANGE) != 0 {
+             // Atomic exchange is not natively supported by the base Win32 API without TxF;
+             // emulate via a temporary file exchange sequence.
+-            let tmp = new_path.with_extension(".__exchange_tmp__");
+-            fs::rename(&new_path, &tmp).map_err(win_err_to_linux)?;
+-            if let Err(e) = fs::rename(&old_path, &new_path) {
+-                let _ = fs::rename(&tmp, &new_path); // Rollback
++            let tmp = new_host.with_extension(".__exchange_tmp__");
++            fs::rename(&new_host, &tmp).map_err(win_err_to_linux)?;
++            if let Err(e) = fs::rename(&old_host, &new_host) {
++                let _ = fs::rename(&tmp, &new_host); // Rollback
+                 return Err(win_err_to_linux(e));
+             }
+-            fs::rename(&tmp, &old_path).map_err(win_err_to_linux)?;
++            fs::rename(&tmp, &old_host).map_err(win_err_to_linux)?;
+             self.paths_renamed(
+                 &new_parent,
+                 &[(&old_path, &new_path), (&new_path, &old_path)],
+@@ -2704,8 +2895,8 @@ impl FileSystem for PassthroughFs {
+         if (flags as i32 & LINUX_RENAME_NOREPLACE) != 0 {
+             use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+ 
+-            let old_wide = path_to_wide(&old_path);
+-            let new_wide = path_to_wide(&new_path);
++            let old_wide = path_to_wide(&old_host);
++            let new_wide = path_to_wide(&new_host);
+ 
+             // MoveFileW inherently fails atomically if the target exists
+             let res = unsafe { MoveFileW(old_wide.as_ptr(), new_wide.as_ptr()) };
+@@ -2717,13 +2908,12 @@ impl FileSystem for PassthroughFs {
+         }
+ 
+         // A file replaced by the rename loses this name, but may have others.
+-        let flags = OpenFlags {
+-            desired_access: FILE_READ_ATTRIBUTES,
+-            create_disposition: FILE_OPEN,
+-            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+-        };
+         let replaced = (!new_parent.is_mount_point)
+-            .then(|| open_handle(&new_path, &flags).map(HandleGuard).ok())
++            .then(|| {
++                self.open_path(&new_path, &OPEN_ITSELF)
++                    .map(HandleGuard)
++                    .ok()
++            })
+             .flatten()
+             .and_then(|h| {
+                 let links = get_hard_links_by_handle(h.as_raw()).ok()?;
+@@ -2731,7 +2921,7 @@ impl FileSystem for PassthroughFs {
+             })
+             .filter(|(_, links)| links.len() > 1);
+ 
+-        fs::rename(&old_path, &new_path).map_err(win_err_to_linux)?;
++        fs::rename(&old_host, &new_host).map_err(win_err_to_linux)?;
+         self.paths_renamed(&new_parent, &[(&old_path, &new_path)]);
+         if let Some((file_index, links)) = replaced {
+             self.link_removed(file_index, new_parent.volume_serial, &links);
+@@ -2746,14 +2936,24 @@ impl FileSystem for PassthroughFs {
+         newparent: Inode,
+         newname: &CStr,
+     ) -> io::Result<Entry> {
+-        let existing = self.inode_path(inode)?;
+-        let new_path = join_guest_name(&self.inode_path(newparent)?, newname)?;
++        let path = self.inode_path(inode)?;
++        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
++            return Err(einval());
++        };
++        let existing_dir = self
++            .open_path(dir, &OPEN_DIR)
++            .map(HandleGuard)
++            .and_then(|h| PinnedDir::new(h.as_raw()))
++            .map_err(win_err_to_linux)?;
++        let existing = existing_dir.path.join(name);
++        let new_dir = self.pin_inode(newparent)?;
++        let new_path = join_guest_name(&new_dir.path, newname)?;
+ 
+         // Note: fs::hard_link wraps CreateHardLinkW. If the target already exists,
+         // it fails with an error that win_err_to_linux perfectly maps to EEXIST.
+         // Because NTFS shares MFT records for hard links, the existing ADS
+         // permissions are natively shared with the new link!
+-        fs::hard_link(&*existing, &new_path).map_err(win_err_to_linux)?;
++        fs::hard_link(&existing, &new_path).map_err(win_err_to_linux)?;
+         self.do_lookup(&ctx, newparent, newname)
+     }
+ 
+@@ -2803,8 +3003,9 @@ impl FileSystem for PassthroughFs {
+         let mut oflags = parse_linux_open_flags(flags as i32 | LINUX_O_CREAT, wb);
+         // The entry of a created file is built from this handle's metadata.
+         oflags.desired_access |= FILE_READ_ATTRIBUTES;
+-        let (h, created) =
+-            open_handle_reporting_creation(&child_path, &oflags).map_err(win_err_to_linux)?;
++        let (h, created) = self
++            .open_child(&parent_data, name, &oflags)
++            .map_err(win_err_to_linux)?;
+         let guard = HandleGuard(h);
+         let linux_complete = matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete);
+ 
+@@ -2833,8 +3034,6 @@ impl FileSystem for PassthroughFs {
+                 remove_security_capability(&child_path);
+             }
+ 
+-            // An existing name may be a symlink, in which case `h` refers to
+-            // its target while the entry must describe the link itself.
+             self.do_lookup(&ctx, parent, name)?
+         };
+         mem::forget(guard);
+@@ -3367,14 +3566,34 @@ mod guest_name_tests {
+     fn accepts_plain_names() {
+         let root = Path::new(r"C:\share\dir");
+         for n in ["a", "file.txt", ".hidden", "...", "a b", "\u{e9}t\u{e9}"] {
+-            assert_eq!(join_guest_name(root, &name(n)).unwrap(), root.join(n), "{n}");
++            assert_eq!(
++                join_guest_name(root, &name(n)).unwrap(),
++                root.join(n),
++                "{n}"
++            );
+         }
+     }
+ 
+     #[test]
+     fn rejects_names_that_leave_the_parent_or_pick_a_stream() {
+         let root = Path::new(r"C:\share\dir");
+-        for n in ["", ".", "..", "C:", "c:x", "a:b", "file:stream", "file::$DATA", r"\x", r"\?\C:\x", r"\server\s", r"..\x", "a/b", "/etc", "a\u{1}"] {
++        for n in [
++            "",
++            ".",
++            "..",
++            "C:",
++            "c:x",
++            "a:b",
++            "file:stream",
++            "file::$DATA",
++            r"\x",
++            r"\?\C:\x",
++            r"\server\s",
++            r"..\x",
++            "a/b",
++            "/etc",
++            "a\u{1}",
++        ] {
+             assert!(join_guest_name(root, &name(n)).is_err(), "{n:?} accepted");
+             assert!(guest_name(&name(n)).is_err(), "{n:?} accepted");
+         }
+@@ -3395,24 +3614,29 @@ mod rename_tests {
+     use super::*;
+     use std::ffi::CString;
+ 
+-    const CTX: Context = Context {
++    pub(super) const CTX: Context = Context {
+         uid: 0,
+         gid: 0,
+         pid: 1,
+     };
+ 
+-    struct Share {
+-        fs: PassthroughFs,
+-        dir: PathBuf,
++    pub(super) struct Share {
++        pub(super) fs: PassthroughFs,
++        pub(super) dir: PathBuf,
+     }
+ 
+     impl Share {
+         fn new(name: &str) -> Self {
++            Share::with(name, PermissionSemantics::LinuxComplete)
++        }
++
++        pub(super) fn with(name: &str, semantics: PermissionSemantics) -> Self {
+             let dir = std::env::temp_dir().join(format!("krun-{name}-{}", std::process::id()));
+             let _ = fs::remove_dir_all(&dir);
+             fs::create_dir_all(&dir).unwrap();
+             let cfg = Config {
+                 root_dir: dir.to_str().unwrap().to_owned(),
++                semantics,
+                 ..Default::default()
+             };
+             let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+@@ -3420,7 +3644,7 @@ mod rename_tests {
+             Share { fs, dir }
+         }
+ 
+-        fn lookup(&self, parent: Inode, name: &str) -> Inode {
++        pub(super) fn lookup(&self, parent: Inode, name: &str) -> Inode {
+             let name = CString::new(name).unwrap();
+             self.fs.lookup(CTX, parent, &name).unwrap().inode
+         }
+@@ -3454,7 +3678,7 @@ mod rename_tests {
+         }
+     }
+ 
+-    const ROOT: Inode = fuse::ROOT_ID;
++    pub(super) const ROOT: Inode = fuse::ROOT_ID;
+ 
+     #[test]
+     fn a_renamed_file_is_linked_from_its_new_name() {
+@@ -3571,3 +3795,435 @@ mod rename_tests {
+         assert_eq!(links, expected);
+     }
+ }
++
++/// Requests no ordinary guest sends, since it resolves symlinks itself: they
++/// use one as if it were the file or directory it leads to.
++#[cfg(test)]
++mod link_tests {
++    use super::rename_tests::{CTX, ROOT, Share};
++    use super::*;
++    use std::ffi::CString;
++    use std::io::Write;
++    use std::os::windows::fs::{symlink_dir, symlink_file};
++
++    fn share(name: &str) -> Share {
++        Share::with(name, PermissionSemantics::LinuxSimplified)
++    }
++
++    fn c(s: &str) -> CString {
++        CString::new(s).unwrap()
++    }
++
++    fn skip(why: &str) {
++        // Straight to stderr: the test harness would hide eprintln!'s output.
++        let test = std::thread::current();
++        let test = test.name().unwrap_or_default();
++        let _ = writeln!(io::stderr(), "SKIPPED {test}: {why}");
++    }
++
++    /// Making symlinks takes Developer Mode or an elevated process.
++    fn can_symlink(s: &Share) -> bool {
++        let probe = s.dir.join("probe");
++        let made = symlink_file("nowhere", &probe);
++        if let Err(e) = &made {
++            assert_eq!(e.raw_os_error(), Some(1314), "{e}");
++            skip("this process may not make symlinks");
++        } else {
++            fs::remove_file(probe).unwrap();
++        }
++        made.is_ok()
++    }
++
++    fn junction(target: &Path, at: &Path) {
++        let mut mklink = std::process::Command::new("cmd");
++        let out = mklink.args(["/C", "mklink", "/J"]).arg(at).arg(target);
++        assert!(out.output().unwrap().status.success(), "{at:?}");
++    }
++
++    fn names(s: &PassthroughFs, dir: Inode) -> io::Result<Vec<String>> {
++        let handle = s.opendir(CTX, dir, 0)?.0.unwrap();
++        let mut names = vec![];
++        s.readdir(CTX, dir, handle, 4096, 0, |e| {
++            names.push(String::from_utf8_lossy(e.name).into_owned());
++            Ok(1)
++        })?;
++        s.releasedir(CTX, dir, 0, handle)?;
++        names.retain(|n| n != "." && n != "..");
++        names.sort();
++        Ok(names)
++    }
++
++    fn open(s: &PassthroughFs, inode: Inode, flags: i32) -> io::Result<String> {
++        let handle = s.open(CTX, inode, false, flags as u32)?.0.unwrap();
++        let file = unsafe { File::from_raw_handle(duplicate_handle(handle as HANDLE)? as _) };
++        s.release(CTX, inode, 0, handle, false, false, None)?;
++        // A directory has nothing to read, but a handle to it is as bad.
++        Ok(io::read_to_string(file).unwrap_or_default())
++    }
++
++    fn create(s: &PassthroughFs, parent: Inode, name: &str) -> io::Result<()> {
++        let ext = Extensions::default();
++        let (entry, handle, _) = s.create(CTX, parent, &c(name), 0o644, false, 2, 0, ext)?;
++        s.release(CTX, entry.inode, 0, handle.unwrap(), false, false, None)
++    }
++
++    const ENOENT: i32 = 2;
++    const ELOOP: i32 = 40;
++
++    fn assert_refused<T: std::fmt::Debug>(what: &str, result: io::Result<T>) {
++        assert_fails_as(&[ELOOP], what, result);
++    }
++
++    fn assert_fails_as<T: std::fmt::Debug>(errnos: &[i32], what: &str, result: io::Result<T>) {
++        let errno = result.as_ref().err().and_then(io::Error::raw_os_error);
++        assert!(
++            errno.is_some_and(|e| errnos.contains(&e)),
++            "{what}: {result:?}"
++        );
++    }
++
++    /// What only reads, so that it can be tried on a link to anything.
++    fn assert_not_read_through(s: &PassthroughFs, link: Inode, known_name: &str, errnos: &[i32]) {
++        assert_refused("open", open(s, link, 0));
++        assert_refused("lseek", s.lseek(CTX, link, 0, 0, 2));
++        assert_fails_as(errnos, "readdir", names(s, link));
++        assert_fails_as(
++            errnos,
++            "lookup",
++            s.lookup(CTX, link, &c(known_name)).map(|e| e.inode),
++        );
++        // The link itself is still there to see.
++        let (attr, _) = s.getattr(CTX, link, None).unwrap();
++        assert_eq!(attr.st_mode & 0o170000, S_IFLNK as u32);
++        assert!(!s.readlink(CTX, link).unwrap().is_empty());
++        assert!(s.statfs(CTX, link).unwrap().f_blocks > 0);
++    }
++
++    fn windows_users() -> PathBuf {
++        PathBuf::from(std::env::var("SystemDrive").unwrap() + r"\Users")
++    }
++
++    fn share_of(dir: &Path) -> PassthroughFs {
++        let cfg = Config {
++            root_dir: dir.to_str().unwrap().to_owned(),
++            semantics: PermissionSemantics::LinuxSimplified,
++            ..Default::default()
++        };
++        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
++        fs.init(FsOptions::empty()).unwrap();
++        fs
++    }
++
++    /// Every Windows has the symlink `C:\Users\All Users`, to `C:\ProgramData`,
++    /// so this needs no right to make one. It only reads.
++    #[test]
++    fn the_symlink_windows_comes_with_is_not_followed() {
++        let users = windows_users();
++        if !fs::symlink_metadata(users.join("All Users")).is_ok_and(|m| m.is_symlink()) {
++            return skip("no symlink 'All Users'");
++        }
++        let s = share_of(&users);
++        let link = s.lookup(CTX, ROOT, &c("All Users")).unwrap().inode;
++        assert_not_read_through(&s, link, "Microsoft", &[ELOOP]);
++        // EEXIST if it came to C:\ProgramData
++        let ext = Extensions::default();
++        let made = s.mkdir(CTX, link, &c("Microsoft"), 0o755, 0, ext);
++        assert_refused("mkdir", made.map(|e| e.inode));
++        // The same share without the link in the way
++        let public = s.lookup(CTX, ROOT, &c("Public")).unwrap().inode;
++        assert!(!names(&s, public).unwrap().is_empty());
++    }
++
++    #[test]
++    fn a_junction_is_not_followed_through_a_symlink() {
++        let link = windows_users().join("All Users");
++        if !fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink()) {
++            return skip("no symlink 'All Users'");
++        }
++        let s = share("junction-symlink");
++        junction(&link.join("Microsoft"), &s.dir.join("j"));
++        let j = s.lookup(ROOT, "j");
++        assert_refused("readdir", names(&s.fs, j));
++        assert_refused(
++            "lookup",
++            s.fs.lookup(CTX, j, &c("Windows")).map(|e| e.inode),
++        );
++        // The same place by its real path
++        junction(
++            &fs::canonicalize(link.join("Microsoft")).unwrap(),
++            &s.dir.join("k"),
++        );
++        let k = s.lookup(ROOT, "k");
++        assert!(names(&s.fs, k).unwrap().contains(&"Windows".to_owned()));
++        s.lookup(k, "Windows");
++    }
++
++    #[test]
++    fn junctions_are_still_followed() {
++        let (s, outside) = (share("junction"), share("junction-target"));
++        fs::create_dir(outside.dir.join("d")).unwrap();
++        fs::write(outside.dir.join("f"), "hi").unwrap();
++        fs::write(s.dir.join("own"), "own").unwrap();
++        junction(&outside.dir, &s.dir.join("first"));
++        // One that leads to another, and on from there
++        junction(&s.dir.join(r"first\d"), &s.dir.join("second"));
++
++        let first = s.lookup(ROOT, "first");
++        assert_eq!(names(&s.fs, first).unwrap(), ["d", "f"]);
++        let f = s.lookup(first, "f");
++        assert_eq!(open(&s.fs, f, 0).unwrap(), "hi");
++        assert!(s.fs.getattr(CTX, f, None).is_ok());
++        assert!(s.fs.statfs(CTX, first).unwrap().f_blocks > 0);
++
++        let second = s.lookup(ROOT, "second");
++        let ext = Extensions::default;
++        create(&s.fs, second, "new").unwrap();
++        s.fs.mkdir(CTX, second, &c("dir"), 0o755, 0, ext()).unwrap();
++        s.fs.link(CTX, f, second, &c("hard")).unwrap();
++        s.fs.rename(CTX, ROOT, &c("own"), second, &c("moved"), 0)
++            .unwrap();
++        assert_eq!(
++            names(&s.fs, second).unwrap(),
++            ["dir", "hard", "moved", "new"]
++        );
++        assert_eq!(
++            fs::read_to_string(outside.dir.join(r"d\hard")).unwrap(),
++            "hi"
++        );
++        assert_eq!(
++            fs::read_to_string(outside.dir.join(r"d\moved")).unwrap(),
++            "own"
++        );
++        let moved = s.lookup(second, "moved");
++        s.fs.rename(
++            CTX,
++            second,
++            &c("moved"),
++            ROOT,
++            &c("own"),
++            LINUX_RENAME_NOREPLACE as u32,
++        )
++        .unwrap();
++        assert_eq!(open(&s.fs, moved, 0).unwrap(), "own");
++        s.fs.unlink(CTX, second, &c("new")).unwrap();
++        s.fs.rmdir(CTX, second, &c("dir")).unwrap();
++        assert_eq!(names(&s.fs, second).unwrap(), ["hard"]);
++        // Removing a junction leaves what it leads to.
++        s.fs.rmdir(CTX, ROOT, &c("first")).unwrap();
++        assert!(outside.dir.join("f").exists());
++    }
++
++    #[test]
++    fn junctions_in_a_circle_end() {
++        let s = share("circle");
++        fs::create_dir(s.dir.join("b")).unwrap();
++        junction(&s.dir.join("b"), &s.dir.join("a"));
++        fs::remove_dir(s.dir.join("b")).unwrap();
++        junction(&s.dir.join("a"), &s.dir.join("b"));
++        let a = s.lookup(ROOT, "a");
++        assert_refused("readdir", names(&s.fs, a));
++    }
++
++    #[test]
++    fn a_pinned_directory_stays_where_it_is() {
++        let s = share("pin");
++        fs::create_dir_all(s.dir.join(r"a\b")).unwrap();
++        let a = s.lookup(ROOT, "a");
++        let pin = s.fs.pin_inode(s.lookup(a, "b")).unwrap();
++        let (a, b) = (s.dir.join("a"), s.dir.join(r"a\b"));
++        assert_eq!(
++            fs::canonicalize(&pin.path).unwrap(),
++            fs::canonicalize(&b).unwrap()
++        );
++        assert!(fs::rename(&b, s.dir.join("c")).is_err());
++        assert!(fs::rename(&a, s.dir.join("c")).is_err());
++        assert!(fs::remove_dir(&b).is_err());
++        fs::write(pin.path.join("f"), "hi").unwrap();
++        assert_eq!(fs::read_to_string(b.join("f")).unwrap(), "hi");
++        drop(pin);
++        fs::rename(&a, s.dir.join("c")).unwrap();
++    }
++
++    #[test]
++    fn a_remount_keeps_the_shared_directory() {
++        let s = share("remount");
++        fs::create_dir_all(s.dir.join("root")).unwrap();
++        fs::write(s.dir.join(r"root\f"), "hi").unwrap();
++        let inner = share_of(&s.dir.join("root"));
++        // Another directory takes the shared one's name while nothing is mounted.
++        fs::rename(s.dir.join("root"), s.dir.join("old")).unwrap();
++        fs::create_dir(s.dir.join("root")).unwrap();
++        inner.destroy();
++        inner.init(FsOptions::empty()).unwrap();
++        assert_eq!(names(&inner, ROOT).unwrap(), ["f"]);
++        inner.lookup(CTX, ROOT, &c("f")).unwrap();
++    }
++
++    #[test]
++    fn link_data_that_is_cut_short_is_an_error() {
++        // A mount point to `C:\`: offsets and lengths, then the names
++        let mut data: Vec<u8> = [0, 14, 16, 0].map(u16::to_le_bytes).concat();
++        data.extend(r"\??\C:\".encode_utf16().flat_map(u16::to_le_bytes));
++        let target = |data: &[u8]| windows_link_target(IO_REPARSE_TAG_MOUNT_POINT, data);
++        assert_eq!(target(&data).unwrap(), r"C:\");
++        for len in 0..data.len() {
++            assert!(target(&data[..len]).is_err(), "{len}");
++        }
++        assert!(windows_link_target(IO_REPARSE_TAG_LX_SYMLINK as u32, &data).is_err());
++    }
++
++    #[test]
++    fn no_request_follows_a_symlink() {
++        let (s, outside) = (share("symlink"), share("symlink-target"));
++        if !can_symlink(&s) {
++            return;
++        }
++        fs::create_dir(outside.dir.join("d")).unwrap();
++        fs::write(outside.dir.join("f"), "secret").unwrap();
++        fs::write(s.dir.join("own"), "own").unwrap();
++        symlink_dir(&outside.dir, s.dir.join("dir")).unwrap();
++        // The guest's own are file symlinks, whatever they lead to.
++        let target = c(outside.dir.to_str().unwrap());
++        let ext = Extensions::default;
++        s.fs.symlink(CTX, &target, ROOT, &c("made"), ext()).unwrap();
++
++        let own = s.lookup(ROOT, "own");
++        // To Windows a file symlink isn't a directory, which it may say first.
++        for (link, errnos) in [("dir", &[ELOOP][..]), ("made", &[ELOOP, ENOENT])] {
++            let refused = |what: &str, result: io::Result<u64>| {
++                assert_fails_as(errnos, &format!("{link}: {what}"), result);
++            };
++            let l = s.lookup(ROOT, link);
++            assert_not_read_through(&s.fs, l, "f", errnos);
++            refused("create", create(&s.fs, l, "new").map(|_| 0));
++            refused("create over", create(&s.fs, l, "f").map(|_| 0));
++            refused(
++                "mkdir",
++                s.fs.mkdir(CTX, l, &c("new"), 0o755, 0, ext())
++                    .map(|e| e.inode),
++            );
++            let mknod = s.fs.mknod(CTX, l, &c("new"), 0o644, 0, 0, ext());
++            refused("mknod", mknod.map(|e| e.inode));
++            let symlink = s.fs.symlink(CTX, &c("x"), l, &c("new"), ext());
++            refused("symlink", symlink.map(|e| e.inode));
++            refused("link", s.fs.link(CTX, own, l, &c("new")).map(|e| e.inode));
++            refused("unlink", s.fs.unlink(CTX, l, &c("f")).map(|_| 0));
++            refused("rmdir", s.fs.rmdir(CTX, l, &c("d")).map(|_| 0));
++            for flags in [0, LINUX_RENAME_NOREPLACE, LINUX_RENAME_EXCHANGE] {
++                let flags = flags as u32;
++                refused(
++                    "move out",
++                    s.fs.rename(CTX, l, &c("f"), ROOT, &c("got"), flags)
++                        .map(|_| 0),
++                );
++                refused(
++                    "move in",
++                    s.fs.rename(CTX, ROOT, &c("own"), l, &c("f"), flags)
++                        .map(|_| 0),
++                );
++            }
++        }
++
++        symlink_file(outside.dir.join("f"), s.dir.join("file")).unwrap();
++        let l = s.lookup(ROOT, "file");
++        for flags in [0, 2, LINUX_O_TRUNC, LINUX_O_CREAT | LINUX_O_TRUNC] {
++            assert_refused("open", open(&s.fs, l, flags));
++        }
++        // By name, as a guest that doesn't know yet that it is a symlink would
++        assert_refused("create", create(&s.fs, ROOT, "file"));
++        // This is the link's own size, if it has one at all.
++        let mut attr: stat64 = unsafe { mem::zeroed() };
++        attr.st_size = 1;
++        let _ = s.fs.setattr(CTX, l, attr, None, SetattrValid::SIZE);
++
++        assert_eq!(fs::read_to_string(outside.dir.join("f")).unwrap(), "secret");
++        assert_eq!(names(&share_of(&outside.dir), ROOT).unwrap(), ["d", "f"]);
++        assert_eq!(names(&s.fs, ROOT).unwrap(), ["dir", "file", "made", "own"]);
++    }
++
++    /// Two guests that share a folder can do this without a hostile kernel: one
++    /// swaps a directory for a symlink while the other still knows it.
++    #[test]
++    fn a_directory_replaced_by_a_symlink_leads_nowhere() {
++        let (s, outside) = (share("link-swap"), share("link-swap-target"));
++        if !can_symlink(&s) {
++            return;
++        }
++        for dir in [s.dir.join("a"), outside.dir.join("a")] {
++            fs::create_dir_all(dir.join("b")).unwrap();
++            fs::write(dir.join(r"b\f"), "secret").unwrap();
++        }
++        fs::write(s.dir.join(r"a\b\f"), "own").unwrap();
++        junction(&s.dir.join(r"a\b"), &s.dir.join("j"));
++        let a = s.lookup(ROOT, "a");
++        let b = s.lookup(a, "b");
++        let f = s.lookup(b, "f");
++        let j = s.lookup(ROOT, "j");
++        fs::rename(s.dir.join("a"), s.dir.join("old")).unwrap();
++        symlink_dir(outside.dir.join("a"), s.dir.join("a")).unwrap();
++
++        // By its file ID, the directory is still the one the guest knows.
++        assert_eq!(names(&s.fs, b).unwrap(), ["f"]);
++        assert_eq!(open(&s.fs, f, 0).unwrap(), "own");
++        create(&s.fs, b, "new").unwrap();
++        assert!(s.dir.join(r"old\b\new").exists());
++        assert_eq!(s.fs.getattr(CTX, f, None).unwrap().0.st_size, 3);
++        // By its path, it is out of reach.
++        assert_refused("link", s.fs.link(CTX, f, ROOT, &c("got")).map(|e| e.inode));
++        // So is what a junction reaches through that path.
++        assert_refused("junction", names(&s.fs, j));
++        assert_refused("junction", s.fs.lookup(CTX, j, &c("f")).map(|e| e.inode));
++        // And what is gone isn't looked for there.
++        fs::remove_dir_all(s.dir.join("old")).unwrap();
++        for what in [
++            names(&s.fs, b).map(|_| ()),
++            create(&s.fs, b, "x"),
++            open(&s.fs, f, 0).map(|_| ()),
++        ] {
++            assert!(what.is_err());
++        }
++        assert_eq!(
++            names(&share_of(&outside.dir.join(r"a\b")), ROOT).unwrap(),
++            ["f"]
++        );
++    }
++
++    #[test]
++    fn symlinks_themselves_work_as_before() {
++        let s = share("plain-symlink");
++        if !can_symlink(&s) {
++            return;
++        }
++        fs::create_dir(s.dir.join("d")).unwrap();
++        fs::write(s.dir.join("f"), "hi").unwrap();
++        let d = s.lookup(ROOT, "d");
++        let ext = Extensions::default;
++        s.fs.symlink(CTX, &c("../f"), d, &c("l"), ext()).unwrap();
++        assert_eq!(
++            fs::read_link(s.dir.join(r"d\l")).unwrap(),
++            Path::new("../f")
++        );
++        let l = s.lookup(d, "l");
++        assert_eq!(s.fs.readlink(CTX, l).unwrap(), b"../f");
++        assert!(s.fs.symlink(CTX, &c("x"), d, &c("l"), ext()).is_err());
++        for flags in [0, LINUX_RENAME_NOREPLACE] {
++            s.fs.rename(CTX, d, &c("l"), ROOT, &c("m"), flags as u32)
++                .unwrap();
++            assert_eq!(s.fs.readlink(CTX, l).unwrap(), b"../f");
++            s.fs.rename(CTX, ROOT, &c("m"), d, &c("l"), flags as u32)
++                .unwrap();
++        }
++        // A second link to the symlink, not to the file
++        s.fs.link(CTX, l, ROOT, &c("h")).unwrap();
++        assert!(fs::symlink_metadata(s.dir.join("h")).unwrap().is_symlink());
++        s.fs.unlink(CTX, ROOT, &c("h")).unwrap();
++        s.fs.unlink(CTX, d, &c("l")).unwrap();
++        // One that leads nowhere is as good.
++        s.fs.symlink(CTX, &c("nowhere"), ROOT, &c("l"), ext())
++            .unwrap();
++        let l = s.lookup(ROOT, "l");
++        assert_eq!(s.fs.readlink(CTX, l).unwrap(), b"nowhere");
++        s.fs.unlink(CTX, ROOT, &c("l")).unwrap();
++        assert_eq!(fs::read_to_string(s.dir.join("f")).unwrap(), "hi");
++    }
++}

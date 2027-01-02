@@ -120,6 +120,47 @@ fn a_file_is_not_confused_with_what_replaced_one_of_its_links() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "boots a VM: needs WHP or KVM, the guest built and `cargo build --release` (see the crate README)"]
+fn a_junction_does_not_lead_a_box_through_a_symlink() {
+    // A junction is a directory to the box, so this takes no hostile kernel. Every Windows has the symlink
+    // `C:\Users\All Users`, to C:\ProgramData; the box only lists names there.
+    let link = std::path::PathBuf::from(std::env::var("SystemDrive").unwrap() + r"\Users\All Users");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "{} is not a symlink", link.display());
+    let junction = |at: &std::path::Path, target: &std::path::Path| {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(target).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    };
+    let (shared, other) = (temp_dir("junction"), temp_dir("junction-target"));
+    std::fs::write(other.join("there.txt"), "THERE").unwrap();
+    junction(&shared.join("plain"), &other);
+    junction(&shared.join("through"), &link.join("Microsoft"));
+    let b = TestBox::create("fs-junction", "alpine:3.20", &["--workspace", &shared.to_string_lossy()]);
+    let at = guest_path(&shared);
+
+    // The control: a junction itself is followed
+    let (out, code) = b.sh(&format!("cd {at}/plain && cat there.txt && echo made > new.txt && mv new.txt moved.txt && ls"));
+    assert!(code == 0 && out.contains("THERE"), "a junction should be followed: {out}");
+    assert!(other.join("moved.txt").exists());
+
+    let (out, _) = b.sh(&format!("ls {at}/through/ 2>&1; ls -d {at}/through/Windows 2>&1; echo done"));
+    assert!(out.contains("done") && out.contains("ymbolic link"), "expected ELOOP from both: {out}");
+    assert!(!out.lines().any(|l| l.trim() == "Windows"), "the box was led through the symlink: {out}");
+
+    // What a box with the right to make symlinks can do with a junction that stays in the share: put one in its way
+    std::fs::create_dir(shared.join("dir")).unwrap();
+    junction(&shared.join("inside"), &shared.join("dir"));
+    let (out, code) = b.sh(&format!("cd {at} && ls inside/ && mv dir kept && ln -s '{}' dir", other.display()));
+    if code != 0 {
+        assert!(out.contains("not permitted"), "{out}");
+        eprintln!("SKIPPED the swapped folder: this process may not make symlinks");
+        return;
+    }
+    let (out, _) = b.sh(&format!("ls {at}/inside/ 2>&1; echo done"));
+    assert!(out.contains("done") && !out.contains("there.txt"), "the box was led out of the share: {out}");
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 #[ignore = "boots a VM: needs KVM, the guest built and `cargo build --release` (see the crate README)"]
 fn what_a_box_writes_is_yours_and_never_setuid() {

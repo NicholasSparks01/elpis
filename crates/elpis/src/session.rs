@@ -223,6 +223,7 @@ impl Session {
         if !spec.exists() || !rootfs.exists() {
             bail!("missing {} or {}; make the box with `elpis create` or `run`", spec.display(), rootfs.display());
         }
+        crate::workdir::check_shares(&config.work)?;
         if !config.shim.is_file() {
             bail!("there is no shim at {}; build it with `cargo build --release` and its guest with ./scripts/build-guest.sh --install", config.shim.display());
         }

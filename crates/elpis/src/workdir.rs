@@ -161,6 +161,7 @@ fn check_workspace(host: &Path, guest: &str) -> Result<()> {
     if !host.is_dir() {
         bail!("the workspace {} isn't a folder", host.display());
     }
+    check_new_share(host)?;
     let parts: Vec<&str> = guest.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let covers = match parts[..] {
         [] => true,
@@ -169,6 +170,76 @@ fn check_workspace(host: &Path, guest: &str) -> Result<()> {
     };
     if covers {
         bail!("{} can't be the workspace: it would be {guest} in the box, which the box needs for its own system; share a folder inside it, or another one", host.display());
+    }
+    Ok(())
+}
+
+/// What is in the data folder beside the boxes.
+const OWN_FOLDERS: [&str; 6] = ["capsules", "images", "kits", "proxy", "standalone", "templates"];
+
+/// `path` without links or `..`, as far as it exists and by name from there on.
+fn real_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let real = |a: &Path| {
+        let mut real = std::fs::canonicalize(a).ok()?;
+        for part in path.strip_prefix(a).ok()?.components() {
+            match part {
+                // On Linux `absolute` leaves these in, and `missing/..` must not hide what it is in
+                std::path::Component::ParentDir => _ = real.pop(),
+                part => real.push(part),
+            }
+        }
+        Some(real)
+    };
+    path.ancestors().find_map(real).unwrap_or_else(|| path.clone())
+}
+
+/// Refuses to share a folder that has Elpis's own data in it, or is a part of that. Read-only doesn't help: the proxy's CA
+/// key is there.
+fn refuse_own_data(folder: &Path, data: &Path, work: &Path) -> Result<()> {
+    let (mut real, data, work) = (real_path(folder), real_path(data), real_path(work));
+    if real.is_file() {
+        real.pop(); // the shim shares the folder a file is in
+    }
+    let holds = data.starts_with(&real) || work.starts_with(&real);
+    let part = real.strip_prefix(&data).ok().and_then(|p| p.components().next()).is_some_and(|top| {
+        OWN_FOLDERS.iter().any(|own| top.as_os_str().eq_ignore_ascii_case(own)) || data.join(top).join("bundle").exists()
+    });
+    // As the engine shares it with sbx's shim, which has no other way to reach host ports
+    let host_ports = real == real_path(&work.join("sockets"));
+    if (holds || part || real.starts_with(&work)) && !host_ports {
+        let which = if holds { "has Elpis's own data in it" } else { "is part of Elpis's own data" };
+        bail!(
+            "{} can't be shared with a box: it {which} ({}), so the box could change its own network rules and use keys it wasn't given; share another folder{}",
+            folder.display(),
+            debug_root().display(),
+            if holds { ", or one inside it" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a folder a new box can't have as its workspace. Nothing in the data folder is allowed, not even a folder of the
+/// user's own: what a box writes there can look like another box. Boxes made before this may have one, and still start.
+pub fn check_new_share(folder: &Path) -> Result<()> {
+    let data = debug_root();
+    refuse_own_data(folder, &data, &data)?;
+    if real_path(folder).starts_with(real_path(&data)) {
+        bail!("{} can't be shared with a new box: it is in Elpis's data folder ({}); use a folder somewhere else", folder.display(), data.display());
+    }
+    Ok(())
+}
+
+/// Checks every host folder the box in `work` shares, wherever its settings came from: a copy, a template, or a hand edit.
+/// The data folder may also have moved since.
+pub fn check_shares(work: &Path) -> Result<()> {
+    let data = debug_root();
+    let binds = fs_rules(work)?.into_iter().map(|rule| rule.source);
+    let spec = read_spec(work)?;
+    let mounts = spec["mounts"].as_array().into_iter().flatten().filter(|m| m["type"] == "bind").filter_map(|m| m["source"].as_str().map(str::to_owned));
+    // A relative source is the shim's own, in the bundle
+    for source in binds.chain(mounts).filter(|s| Path::new(s).is_absolute()) {
+        refuse_own_data(Path::new(&source), &data, work)?;
     }
     Ok(())
 }
@@ -1003,6 +1074,28 @@ mod tests {
     fn guest_paths() {
         assert_eq!(guest_path(Path::new(r"E:\Project")), "/e/Project");
         assert_eq!(guest_path(Path::new(r"C:\Users\me\code\")), "/c/Users/me/code");
+    }
+
+    #[test]
+    fn a_box_never_gets_a_folder_with_elpiss_own_data() {
+        let home = elpis_testdir::temp_dir("own-data");
+        let (data, elsewhere) = (home.join("elpis"), elpis_testdir::temp_dir("by-hand").join("mybox"));
+        for dir in [data.join("mybox/bundle"), data.join("other/bundle"), data.join("other/state"), data.join("proxy"), data.join("plain"), home.join("elpis-code"), elsewhere.join("bundle")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(data.join("capsule-trust.json"), "{}").unwrap();
+        let work = data.join("mybox");
+        let refused = |folder: PathBuf, work: &Path| refuse_own_data(&folder, &data, work).is_err();
+        for folder in ["", "elpis", "elpis/", "elpis-code/..", "missing/..", "elpis-code/missing/../../elpis", "elpis/proxy", "elpis/images", "elpis/mybox", "elpis/mybox/bundle", "elpis/other", "elpis/other/state", "elpis/capsule-trust.json"] {
+            assert!(refused(home.join(folder), &work), "{folder:?}");
+        }
+        assert!(refused(home.ancestors().last().unwrap().to_owned(), &work), "a whole drive");
+        for folder in ["elpis-code", "elpis-not-there", "elpis/plain", "elpis/mybox/sockets"] {
+            assert!(!refused(home.join(folder), &work), "{folder:?}");
+        }
+        // A box that isn't in the data folder
+        assert!(refused(elsewhere.clone(), &elsewhere) && refused(elsewhere.parent().unwrap().to_owned(), &elsewhere));
+        assert!(!refused(home.join("elpis-code"), &elsewhere));
     }
 
     #[test]

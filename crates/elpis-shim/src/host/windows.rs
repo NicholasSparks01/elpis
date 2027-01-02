@@ -2,7 +2,7 @@
 
 use crate::Logger;
 use crate::confine::Allowed;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::fs::File;
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
@@ -10,16 +10,41 @@ use std::path::{Path, PathBuf};
 /// Nothing to set up.
 pub fn prepare_process() {}
 
-/// Our caller waits for our stdout to close, so the server we start must not inherit it.
-pub fn keep_stdio_to_ourselves() {
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-    // SAFETY: plain calls on this process's own handles
-    unsafe {
-        for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0);
+/// What we start gets none of the handles we have, only the stdio set for it (std passes on copies of that). Windows
+/// gives a child every inheritable handle: our stdout, whose closing our caller waits for, and all that our caller was
+/// itself given, such as the file `elpis` prints to, which the VM's process would hold for as long as the box runs.
+pub fn keep_handles_to_ourselves() -> Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Diagnostics::ProcessSnapshotting::{
+        PSS_CAPTURE_HANDLES, PSS_HANDLE_ENTRY, PSS_WALK_HANDLES, PssCaptureSnapshot, PssFreeSnapshot, PssWalkMarkerCreate, PssWalkMarkerFree, PssWalkSnapshot,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let (mut snapshot, mut marker) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: plain calls on this process, with valid out pointers; the snapshot and its marker are freed below
+    let walked = unsafe {
+        let mut err = PssCaptureSnapshot(GetCurrentProcess(), PSS_CAPTURE_HANDLES, 0, &mut snapshot);
+        if err == 0 {
+            err = PssWalkMarkerCreate(std::ptr::null(), &mut marker);
         }
+        while err == 0 {
+            let mut entry: PSS_HANDLE_ENTRY = std::mem::zeroed();
+            err = PssWalkSnapshot(snapshot, PSS_WALK_HANDLES, marker, &mut entry as *mut _ as _, size_of::<PSS_HANDLE_ENTRY>() as u32);
+            if err == 0 {
+                SetHandleInformation(entry.Handle, HANDLE_FLAG_INHERIT, 0); // fails only for one closed since
+            }
+        }
+        if !marker.is_null() {
+            PssWalkMarkerFree(marker);
+        }
+        if !snapshot.is_null() {
+            PssFreeSnapshot(GetCurrentProcess(), snapshot);
+        }
+        err
+    };
+    if walked != ERROR_NO_MORE_ITEMS {
+        return Err(std::io::Error::from_raw_os_error(walked as i32)).context("listing this process's handles, to keep them from the VM's");
     }
+    Ok(())
 }
 
 /// The engine's job object does that.

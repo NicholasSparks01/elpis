@@ -65,6 +65,7 @@ fn in_vm(args: &[String], disks: &[Disk], near: &Path) -> Result<()> {
     }
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
     elpis::sys::no_window(&mut cmd);
+    crate::host::keep_handles_to_ourselves()?;
     let mut child = cmd.spawn().context("starting the tools VM")?;
     let clock = std::time::Instant::now();
     while child.try_wait()?.is_none() {
