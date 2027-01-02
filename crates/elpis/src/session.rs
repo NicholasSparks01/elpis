@@ -293,6 +293,9 @@ impl Session {
         if let Some(p) = &proxy {
             p.set_events(events.clone());
             log.line("proxy", Color::Cyan, &format!("credential proxy on for {}", p.services().join(", ")));
+            for why in p.unreadable() {
+                log.line("proxy", Color::Yellow, why);
+            }
         }
 
         // Networking: inject the NIC annotations and bring up the host datapath before the shim launches

@@ -55,7 +55,7 @@ The real tokens stay on the host. The agent gets placeholders, saves those, and 
 - **`secret logout SERVICE`** makes Elpis forget the tokens; boxes stop using them at their next request. It doesn't end the session at the provider. Do that on the provider's site.
 - **A sign-in file in the box is replaced** at each start with one holding placeholders, if the box is allowed a sign-in that Elpis keeps. The box's own earlier sign-in is lost.
 
-Tokens are kept in `proxy\sign-ins\` in the data folder, encrypted for your account: on Windows with DPAPI, on Linux with a key that is kept in the keyring. They can't be read on another computer or by another account (with `ELPIS_SECRETS=file` the key is in the data folder too, so a copy of the folder is enough).
+Tokens are kept in `proxy\sign-ins\` in the data folder, encrypted for your account: on Windows with DPAPI, on Linux with a key that is kept in the keyring. If that is locked, requests that need the sign-in get an error from Elpis that says so and aren't sent on; unlock it and try again, there's no need to sign in again. They can't be read on another computer or by another account (with `ELPIS_SECRETS=file` the key is in the data folder too, so a copy of the folder is enough).
 
 ## Which boxes may use a key
 

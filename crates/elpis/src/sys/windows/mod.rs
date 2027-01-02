@@ -394,9 +394,18 @@ pub fn dns_server() -> Option<IpAddr> {
     }
 }
 
-/// Encrypts (`seal`) or decrypts `data` for this Windows account (DPAPI). Tied to `context`, so what was sealed for
-/// one can't stand in for another.
-pub fn seal(data: &[u8], context: &str, seal: bool) -> anyhow::Result<Vec<u8>> {
+/// Encrypts `data` for this Windows account (DPAPI). Tied to `context`, so what was sealed for one can't stand in for
+/// another.
+pub fn seal(data: &[u8], context: &str) -> anyhow::Result<Vec<u8>> {
+    dpapi(data, context, true)
+}
+
+/// What [`seal`] sealed; None if it's damaged or another account's. Never an error here: nothing has to be unlocked first.
+pub fn unseal(data: &[u8], context: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    Ok(dpapi(data, context, false).ok())
+}
+
+fn dpapi(data: &[u8], context: &str, seal: bool) -> anyhow::Result<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
     let blob = |b: &[u8]| CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 };

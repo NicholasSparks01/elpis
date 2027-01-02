@@ -27,8 +27,8 @@ const KIT: &str = "credentials:
 /// Signed in to every service a kit may name, with a minute left on the token.
 struct SignedIn;
 impl TokenStore for SignedIn {
-    fn load(&self, _: &str) -> Option<Tokens> {
-        Some(Tokens { access: ACCESS.into(), refresh: REFRESH.into(), expires_at: now_ms() + 60_000, ..Default::default() })
+    fn load(&self, _: &str) -> anyhow::Result<Option<Tokens>> {
+        Ok(Some(Tokens { access: ACCESS.into(), refresh: REFRESH.into(), expires_at: now_ms() + 60_000, ..Default::default() }))
     }
     fn save(&self, _: &str, _: &Tokens) -> anyhow::Result<()> {
         panic!("nothing here should be saved")
@@ -64,6 +64,18 @@ fn a_box_that_was_not_granted_a_sign_in_cannot_use_it() {
     // Control: granted, both tokens go to their hosts
     let p = proxy(KIT, granted("sign-in")).unwrap();
     assert!(sent(&p, "api.example.com", USE).contains(ACCESS) && sent(&p, "auth.example.com", &refresh("auth.example.com")).contains(REFRESH));
+}
+
+/// The proxy used to be left out of a box whose API key couldn't be read, as with a locked keyring. A sign-in made in the
+/// box then left its real tokens there, though the box had been granted the service so that they'd be kept outside.
+#[test]
+fn a_locked_keyring_does_not_leave_sign_ins_to_the_box() {
+    own_home();
+    let kit: Kit = serde_yaml::from_str(&KIT.replace("  oauth:", "  apiKey: { name: K, inject: [{ domain: api.example.com, header: x-api-key }] }\n  oauth:")).unwrap();
+    assert!(kit.credentials[0].api_key.is_some() && kit.credentials[0].oauth.is_some());
+    let p = CredProxy::reading(&kit, granted("locked"), |_| anyhow::bail!("the keyring is locked"), Arc::new(SignedIn)).unwrap().expect("the box must have its proxy");
+    assert!(p.intercepts("auth.example.com") && p.intercepts("api.example.com"));
+    assert!(p.unreadable().iter().any(|why| why.contains("the keyring is locked")), "{:?}", p.unreadable());
 }
 
 #[test]

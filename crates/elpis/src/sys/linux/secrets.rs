@@ -77,14 +77,14 @@ impl SecretStore for Chosen {
     }
 }
 
-/// The key that sign-ins are encrypted with; `make` it if there is none yet. Kept where the secrets are but not as one of
+/// The key that sign-ins are encrypted with; None if there is none, unless told to `make` it. Kept where the secrets are but not as one of
 /// them, so there's no service name a kit could ask for it by.
-pub(super) fn sign_in_key(make: bool) -> Result<[u8; 32]> {
+pub(super) fn sign_in_key(make: bool) -> Result<Option<[u8; 32]>> {
     // Every request that uses a sign-in needs it, and asking the keyring takes a while
     static KNOWN: Mutex<Option<[u8; 32]>> = Mutex::new(None);
     let mut known = KNOWN.lock().unwrap();
     if let Some(key) = *known {
-        return Ok(key);
+        return Ok(Some(key));
     }
     let new = || -> Result<String> {
         let key: [u8; 32] = ring::rand::generate(&ring::rand::SystemRandom::new()).map_err(|_| anyhow::anyhow!("no random numbers"))?.expose();
@@ -110,10 +110,10 @@ pub(super) fn sign_in_key(make: bool) -> Result<[u8; 32]> {
         }
         Place::File(file) => file.read()?.sign_in_key,
     };
-    let kept = kept.context("the key that sign-ins are encrypted with is gone; sign in again")?;
+    let Some(kept) = kept else { return Ok(None) };
     let key = crate::b64::decode(&kept)?.try_into().map_err(|_| anyhow::anyhow!("the key that sign-ins are encrypted with is damaged"))?;
     *known = Some(key);
-    Ok(key)
+    Ok(Some(key))
 }
 
 // ---- the file ----
