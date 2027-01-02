@@ -4,6 +4,24 @@ The program is `elpis`. With no command it opens the [dashboard](tui.md). `elpis
 
 Options written `[IP:]HOST:BOX` describe a published port: a port on your computer forwarded into the box. Without an IP it listens on loopback only.
 
+## Checking this computer
+
+### `doctor`
+
+```bash
+elpis doctor
+```
+
+Says whether boxes can run on this computer, and what to do about each problem. The exit code is 0 if they can, and 1 if they can't. It starts no VM, leaves your boxes alone, and can be run at any time.
+
+| Check | What it looks at |
+|---|---|
+| Data folder | The [data folder](configuration.md#the-data-folder) can be made and written to, and has working file locks |
+| Shim | `elpis-shim` is beside `elpis`, starts, and is of the same version |
+| Hypervisor | Windows Hypervisor Platform is on; on Linux, you may use `/dev/kvm` and it can make a VM |
+| Guest | The guest's kernel and rootfs are there and can be read |
+| Confinement | A process started the way a box's VM is can be [confined](security.md#things-to-know), in an AppContainer on Windows, with Landlock and a filter for system calls on Linux. Where it can only partly or not at all, boxes run with less protection, so this is a warning and the exit code stays 0 |
+
 ## Running agents and boxes
 
 ### `run`

@@ -1,8 +1,8 @@
 //! Windows: libkrun runs the VM on Windows Hypervisor Platform.
 
 use crate::Logger;
-use crate::confine::{Allowed, Confinement, NO_VMS_HERE};
-use anyhow::{Context, Result};
+use crate::confine::{Allowed, Confinement, NO_VMS_HERE, WINDOWS_TOO_OLD};
+use anyhow::{Context, Result, bail};
 use elpis::sys::Process;
 use krun::api::FsDevice;
 use std::fs::File;
@@ -103,8 +103,31 @@ pub fn confine(_allowed: impl FnOnce() -> Allowed) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// libkrun's own error says what is missing.
+/// What to do about a warning of [`confine`].
+pub fn confinement_advice(warning: &str) -> &'static str {
+    use elpis::sys::{NOT_YOURS, NO_ACCESS_LISTS};
+    let advice = [
+        (WINDOWS_TOO_OLD, "update Windows"),
+        (NO_ACCESS_LISTS, "keep Elpis and its data folder (ELPIS_HOME) on an NTFS drive in this PC"),
+        (NOT_YOURS, "the file named belongs to another account: keep Elpis and its data in folders of your own"),
+    ];
+    advice.iter().find(|(why, _)| warning.contains(why)).map_or("see \"The VM doesn't start\" in Elpis's troubleshooting guide", |(_, what)| what)
+}
+
+/// Whether this user can run a VM here; if not, what to do about it.
 pub fn check_hypervisor() -> Result<()> {
+    use windows_sys::Win32::System::Hypervisor::{WHV_CAPABILITY, WHvCapabilityCodeHypervisorPresent, WHvGetCapability};
+    // SAFETY: a valid out pointer and its size. What it holds for this code is a BOOL, and zero is one
+    let (result, present) = unsafe {
+        let mut capability: WHV_CAPABILITY = std::mem::zeroed();
+        let result = WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &mut capability as *mut _ as _, size_of::<WHV_CAPABILITY>() as u32, std::ptr::null_mut());
+        (result, capability.HypervisorPresent)
+    };
+    if result < 0 || present == 0 {
+        bail!(
+            "Windows Hypervisor Platform isn't running: turn it on in \"Turn Windows features on or off\" and restart; if it is on, turn on virtualization (VT-x or AMD-V) in this PC's firmware"
+        );
+    }
     Ok(())
 }
 

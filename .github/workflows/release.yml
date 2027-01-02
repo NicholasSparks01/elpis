@@ -1,0 +1,182 @@
+name: Release
+
+# Builds what people download. A pushed tag vX.Y.Z, the version in Cargo.toml, makes a DRAFT release: nobody else sees it
+# until someone has tried the packages and published it by hand. Started by hand from the Actions tab, it builds and tests
+# the same packages and keeps them with the run, without a release.
+#
+# Nothing here is signed with a key. GitHub attests which commit and workflow each file came from, which
+# `gh attestation verify FILE --repo OWNER/REPO` checks.
+#
+# Other people's actions are pinned to a commit, as a tag can be moved. No caches: another workflow could have filled them.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  # Both downloads have the same guest in them
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version
+        if: ${{ github.ref_type == 'tag' }}
+        run: |
+          version=$(python3 scripts/package.py --version)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+      - name: Build the guest, and get its sources
+        run: ./scripts/build-guest.sh --sources
+      - name: Package the sources
+        run: python3 scripts/package.py --sources
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest
+          path: |
+            guest/out/elpis-*
+            guest/out/licenses
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-sources
+          path: target/package/*.tar
+          if-no-files-found: error
+
+  windows:
+    needs: guest
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Fetch libkrun
+        shell: bash
+        run: ./scripts/fetch-libkrun.sh
+      - name: Build
+        run: cargo build --release --locked -p elpis-cli -p elpis-shim
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest
+          path: guest/out
+      # To sign the programs, do it here, between the build and the package: Authenticode's signature is in the file
+      - name: Package
+        shell: bash
+        run: |
+          cp guest/out/elpis-* target/release/
+          python scripts/package.py
+      # GitHub's Windows runners run no VMs, so this only shows that the programs start and find each other and the guest.
+      # Before a release is published, run a box from its zip on a real PC
+      - name: Try the package
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP" && unzip -q "$GITHUB_WORKSPACE"/target/package/elpis-*.zip && cd elpis-*/
+          ./elpis.exe doctor | tee doctor.txt || true
+          grep -Eq "ok +Guest|hypervisor's libraries" doctor.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-windows
+          path: target/package/*.zip
+          if-no-files-found: error
+
+  linux:
+    needs: guest
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Programs run with the glibc they were built with or a newer one, and this has 2.35: Ubuntu 22.04, Debian 12 and later
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tools
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The checkout belongs to another user than the container's
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Fetch libkrun
+        run: ./scripts/fetch-libkrun.sh
+      - name: Build
+        run: cargo build --release --locked -p elpis-cli -p elpis-shim
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest
+          path: guest/out
+      - name: Package
+        run: |
+          cp guest/out/elpis-* target/release/
+          python3 scripts/package.py --newest-glibc 2.35
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-linux
+          path: target/package/*.tar.gz
+          if-no-files-found: error
+
+  # As someone who downloaded it would: no checkout, no Rust, no Docker
+  try-linux:
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-linux
+      - name: Allow KVM
+        run: sudo chmod 666 /dev/kvm
+      - name: Run a box
+        run: |
+          tar -xf elpis-*.tar.gz && cd elpis-*/
+          ./elpis doctor
+          ./elpis create try --image alpine:3.20 --network allow
+          ./elpis exec try -- sh -c "uname -a && wget -qO- https://example.com | grep -i '<title>'"
+          ./elpis rm try
+
+  release:
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    needs: [guest, windows, linux, try-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write      # the draft release
+      id-token: write      # the attestation: who is asking
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: packages
+      - name: Checksums
+        run: cd packages && sha256sum elpis-* | tee SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: packages/*
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<END
+          Unpack the download for your system, then run \`elpis doctor\` in its folder: [Getting started](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/getting-started.md).
+
+          To check a download: \`gh attestation verify FILE --repo $GITHUB_REPOSITORY\`, or compare it with \`SHA256SUMS\`. The programs aren't signed, so Windows may warn about them.
+
+          \`elpis-*-guest-sources.tar\` has the sources of the guest's GPL and LGPL programs. You don't need it to run Elpis.
+          END
+          gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Elpis ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes

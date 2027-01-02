@@ -33,9 +33,13 @@ Software that building or running this project downloads (not in this repository
     BSD, ISC, Zlib, MPL-2.0, Unicode-3.0, CDLA-Permissive-2.0 and similar).
   - The guest (guest/Dockerfile) builds or fetches the Linux kernel (GPL-2.0),
     crun (GPL-2.0-or-later), erofs-utils (GPL-2.0-or-later) and e2fsprogs
-    (GPL-2.0, LGPL parts). Anyone who distributes built guest images
-    (elpis-kernel-*, elpis-rootfs-*.erofs) must meet those licenses' terms,
-    including offering the corresponding source.
+    (GPL-2.0, LGPL parts), with the libraries they use. Anyone who distributes
+    built guest images (elpis-kernel-*, elpis-rootfs-*.erofs) must meet those
+    licenses' terms, including offering the corresponding source.
+
+    Elpis's release packages contain both of these. The licenses are in their
+    licenses/ folder, and the corresponding source of the guest is in
+    elpis-VERSION-guest-sources.tar, published beside them.
   - Container images and sbx "kits" pulled from registries such as Docker Hub
     belong to their publishers and are under their own terms; this project
     downloads them at the user's request and does not redistribute them.

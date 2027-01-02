@@ -6,7 +6,7 @@ pub mod pipe;
 pub mod secrets;
 mod share_files;
 
-pub use appcontainer::{Process, contained, forget_container, start_contained};
+pub use appcontainer::{NO_ACCESS_LISTS, NOT_YOURS, Process, contained, forget_container, start_contained};
 pub use share_files::{ShareOpener, ask_for_share};
 
 use super::ProcessSample;
@@ -299,6 +299,21 @@ pub fn is_host_path(s: &str) -> bool {
 pub fn no_window(cmd: &mut Command) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Keeps Windows from opening a message box, which waits for someone to close it, when a program that this one starts from
+/// now on lacks a library.
+pub fn no_error_boxes() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode};
+    // SAFETY: plain calls; the programs it starts inherit the mode
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
+}
+
+/// Whether the shim ended like this because the hypervisor's own libraries aren't there, and what to do about that.
+pub fn no_hypervisor_libraries(shim: std::process::ExitStatus) -> Option<&'static str> {
+    const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
+    let what = "Windows Hypervisor Platform isn't there: turn it on in \"Turn Windows features on or off\" and restart";
+    (shim.code() == Some(STATUS_DLL_NOT_FOUND as i32)).then_some(what)
 }
 
 /// Whether a file is open elsewhere (a running VM holds its writable layer open).

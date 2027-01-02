@@ -30,11 +30,21 @@ This project is independent and is not affiliated with Docker, Inc. (see [NOTICE
 ## Requirements
 
 - Windows with Windows Hypervisor Platform available, or Linux on x86_64 with access to `/dev/kvm`
-- Rust (stable, MSVC) to build; Docker (buildx) to build the guest once
-- Without elpis's guest: Docker Sandboxes installed (`%LOCALAPPDATA%\DockerSandboxes`)
 - Internet access to Docker Hub (or another registry) for images and agents
 
+## Install
+
+Download the package for Windows or Linux from the [releases page](https://github.com/NicholasSparks01/elpis/releases), unpack it, and in its folder run:
+
+```bash
+elpis doctor
+```
+
+It says whether boxes can run on this computer, and what to do if they can't. A package has the programs and the guest in it, and needs neither Rust nor Docker. [Getting started](docs/getting-started.md#2-install) has the steps, and how to check a download. If there is no release yet, build it.
+
 ## Build
+
+Building takes Rust (stable, MSVC on Windows), and Docker (buildx) for the guest, once.
 
 ```bash
 ./scripts/fetch-libkrun.sh

@@ -150,6 +150,14 @@ pub fn is_host_path(s: &str) -> bool {
 /// Programs don't open windows here.
 pub fn no_window(_cmd: &mut Command) {}
 
+/// Nothing opens one here.
+pub fn no_error_boxes() {}
+
+/// The hypervisor is the kernel's here, with no libraries.
+pub fn no_hypervisor_libraries(_shim: std::process::ExitStatus) -> Option<&'static str> {
+    None
+}
+
 /// Whether a file is locked by someone else (a running VM's shim holds its disks locked).
 pub fn file_in_use(path: &Path) -> bool {
     match File::open(path) {

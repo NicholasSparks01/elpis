@@ -36,7 +36,7 @@ fn erofs(tar: &Path, out: &Path) -> Result<()> {
 }
 
 /// The image's size from its superblock (at byte 1024: magic, …, blkszbits at +12, blocks at +36).
-fn erofs_size(path: &Path) -> Result<u64> {
+pub fn erofs_size(path: &Path) -> Result<u64> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
     let mut sb = [0u8; 128];
