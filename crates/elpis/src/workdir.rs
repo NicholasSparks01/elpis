@@ -177,11 +177,20 @@ fn check_workspace(host: &Path, guest: &str) -> Result<()> {
 /// What is in the data folder beside the boxes.
 const OWN_FOLDERS: [&str; 6] = ["capsules", "images", "kits", "proxy", "standalone", "templates"];
 
-/// `path` without links, or as much of it as exists.
+/// `path` without links or `..`, as far as it exists and by name from there on.
 fn real_path(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    // By component: joining an empty rest would end a file's path in a separator
-    let real = |a: &Path| Some(std::fs::canonicalize(a).ok()?.components().chain(path.strip_prefix(a).ok()?.components()).collect());
+    let real = |a: &Path| {
+        let mut real = std::fs::canonicalize(a).ok()?;
+        for part in path.strip_prefix(a).ok()?.components() {
+            match part {
+                // On Linux `absolute` leaves these in, and `missing/..` must not hide what it is in
+                std::path::Component::ParentDir => _ = real.pop(),
+                part => real.push(part),
+            }
+        }
+        Some(real)
+    };
     path.ancestors().find_map(real).unwrap_or_else(|| path.clone())
 }
 
@@ -1077,7 +1086,7 @@ mod tests {
         std::fs::write(data.join("capsule-trust.json"), "{}").unwrap();
         let work = data.join("mybox");
         let refused = |folder: PathBuf, work: &Path| refuse_own_data(&folder, &data, work).is_err();
-        for folder in ["", "elpis", "elpis/", "elpis-code/..", "elpis/proxy", "elpis/images", "elpis/mybox", "elpis/mybox/bundle", "elpis/other", "elpis/other/state", "elpis/capsule-trust.json"] {
+        for folder in ["", "elpis", "elpis/", "elpis-code/..", "missing/..", "elpis-code/missing/../../elpis", "elpis/proxy", "elpis/images", "elpis/mybox", "elpis/mybox/bundle", "elpis/other", "elpis/other/state", "elpis/capsule-trust.json"] {
             assert!(refused(home.join(folder), &work), "{folder:?}");
         }
         assert!(refused(home.ancestors().last().unwrap().to_owned(), &work), "a whole drive");
