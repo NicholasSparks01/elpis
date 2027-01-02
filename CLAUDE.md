@@ -19,7 +19,7 @@ cargo clippy --release --locked
 - `./scripts/build-guest.sh --install` builds the guest kernel and rootfs in Docker (slow; only for `guest/` changes) and copies them beside `target/release/elpis-shim.exe`.
 - The code isn't rustfmt-formatted; don't run `cargo fmt` over the tree (it would rewrite every file). Match the surrounding style: long lines (~150), terse comments that say *why*.
 - `./scripts/keyring-test.sh` (Linux) tests stored keys and sign-ins against a real GNOME Keyring in a session of its own. Unit tests never touch the keyring.
-- CI (GitHub-hosted Windows and Linux) builds, tests and lints but **doesn't boot VMs**; `vm-tests.yml` does, when started by hand.
+- CI (GitHub-hosted Windows and Linux) builds, tests and lints but **doesn't boot VMs**; `vm-tests.yml` does, on Linux, for pull requests that could change how a box runs (its `paths`) and on `main`. On Windows nothing does unless you run them: `./scripts/security-tests.sh --vm`.
 
 ## Map
 

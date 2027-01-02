@@ -28,7 +28,7 @@ cargo test --release --locked
 cargo clippy --release --locked
 ```
 
-Changes that affect booting, networking, disks or the guest can't be covered by unit tests. Describe what you ran on a real box (for example: created from a kit, booted, Docker inside, network, workspace, stop and restart) in the pull request.
+Changes that affect booting, networking, disks or the guest can't be covered by unit tests. For those, GitHub also runs the tests that boot real VMs, on Linux only (`vm-tests.yml`). Describe what you ran on a real box (for example: created from a kit, booted, Docker inside, network, workspace, stop and restart) in the pull request.
 
 ## Guidelines
 
