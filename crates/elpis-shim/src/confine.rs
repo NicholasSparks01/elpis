@@ -37,17 +37,20 @@ impl Confinement {
 /// How a confined process that may not run VMs ends, before there is anything of a guest in it.
 pub const NO_VMS_HERE: i32 = 117;
 
-/// For the box with this bundle, where it opens the files of its shares itself: [`own_files`], and those.
-pub fn for_box(bundle: &Path, sockets: &Sockets) -> Allowed {
+/// For the box with this bundle, where it opens the files of its shares itself: [`own_files`], those, and the pipes of its
+/// `container`.
+pub fn for_box(bundle: &Path, sockets: &Sockets, container: &str) -> Allowed {
     let mut allowed = own_files(bundle, sockets);
+    allowed.extend(elpis::pipe::folder(container).map(|dir| (dir, Access::Connect)));
     if let Ok(p) = setup::prepare(bundle, "", &rootfs_mounts(bundle).unwrap_or_default()) {
         allowed.extend(p.shares.into_iter().map(|s| (s.path, if s.read_only { Access::Read } else { Access::Write })));
     }
     allowed
 }
 
-/// The files that the box with this bundle is made of, and the engine's sockets for it. The engine has written what the VM is made of before it starts us, so it is known
-/// before the Create request comes. Where it can't be read, less is allowed, and Create says what is wrong.
+/// The files that the box with this bundle is made of, and the engine's sockets for it. The engine has written what the VM is
+/// made of before it starts us, so it is known before the Create request comes. Where it can't be read, less is allowed, and
+/// Create says what is wrong.
 pub fn own_files(bundle: &Path, sockets: &Sockets) -> Allowed {
     let mut allowed = vec![(bundle.to_path_buf(), Access::Read), (bundle.join("vm"), Access::Write)];
     allowed.extend([&sockets.rpc, &sockets.stream].iter().filter_map(|s| s.parent()).map(|dir| (dir.to_path_buf(), Access::Sockets)));
@@ -107,7 +110,7 @@ mod tests {
         }
         let sockets = Sockets { rpc: work.join("s/rpc.sock"), stream: work.join("s/stream.sock") };
 
-        let allowed = for_box(&bundle, &sockets);
+        let allowed = for_box(&bundle, &sockets, "box");
         let of = |name: &str| allowed.iter().filter(|(p, _)| *p == work.join(name)).map(|(_, a)| *a).collect::<Vec<_>>();
         assert_eq!((of("ws"), of("ro")), (vec![Access::Write], vec![Access::Read]));
         assert_eq!((of("rwlayer.img"), of("docker.img")), (vec![Access::Write], vec![Access::Write]));
@@ -116,10 +119,10 @@ mod tests {
         assert_eq!(of("tcp-1.sock"), [Access::Connect]);
         assert!(!allowed.iter().any(|(p, _)| work.starts_with(p)), "nothing above the box's own: {allowed:?}");
         let own = own_files(&bundle, &sockets);
-        assert!(own.iter().all(|(p, _)| *p != ws && *p != ro) && own.len() == allowed.len() - 2, "not the shares: {own:?}");
+        assert!(own.iter().all(|(p, _)| *p != ws && *p != ro) && allowed.len() - own.len() == 2 + elpis::pipe::folder("box").iter().len(), "not the shares: {own:?}");
 
         // A spec that can't be used is Create's to report
         std::fs::write(bundle.join("config.json"), "{").unwrap();
-        assert!(for_box(&bundle, &sockets).iter().any(|(p, _)| *p == bundle));
+        assert!(for_box(&bundle, &sockets, "box").iter().any(|(p, _)| *p == bundle));
     }
 }

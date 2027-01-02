@@ -135,8 +135,12 @@ impl ShareOpener {
     }
 }
 
-/// Nothing to do: the VM's process confines itself, and that ends with it.
-pub fn forget_container(_container: &str) {}
+/// Removes the folder of a stopped box's pipes. (The VM's process confined itself, and that ended with it.)
+pub fn forget_container(container: &str) {
+    if let Ok(dir) = pipe::folder(container) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 /// An absolute path. The guest's own look the same, so ask only about those that came from the engine.
 pub fn is_host_path(s: &str) -> bool {

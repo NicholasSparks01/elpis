@@ -110,12 +110,13 @@ impl Config {
     }
 }
 
-/// Names the container that elpis-shim starts a box's VM in, on an OS that has such a thing. Without it, as when sbx
-/// starts the shim, the VM's process isn't confined there: it couldn't open pipes that weren't made for it.
+/// Names the container that elpis-shim starts a box's VM in, on Windows. Without it, as when sbx starts the shim, the
+/// VM's process isn't confined there: it couldn't open pipes that weren't made for it.
 pub const CONTAINER_VAR: &str = "ELPIS_CONTAINER";
 
-/// The container of a box: one for each, for they must not reach each other.
-pub(crate) fn container(namespace: &str, id: &str) -> String {
+/// The container of a box: one for each, for they must not reach each other. On Linux it is only what its pipes are kept
+/// apart by.
+pub fn container(namespace: &str, id: &str) -> String {
     format!("{namespace}-{id}")
 }
 
@@ -124,10 +125,10 @@ pub const SHIM_SOCKETS: [&str; 2] = ["run_vminitd.sock", "streaming.sock"];
 
 /// Removes what a run that has ended may have left of its pipes, sockets and container.
 fn remove_leftovers(work: &Path, pipes: &[String], container: &str) {
-    sys::forget_container(container);
-    for address in pipes.iter().filter_map(|name| pipe::address(name).ok()) {
+    for address in pipes.iter().filter_map(|name| pipe::address(name, container).ok()) {
         pipe::remove(&address);
     }
+    sys::forget_container(container);
     remove_shim_sockets(work);
     sys::remove_socket_dir(work);
 }
@@ -350,7 +351,7 @@ impl Session {
         );
 
         // Read even when off (the lines are dropped): an unread log pipe stalls the shim
-        let log_pipe = log_pipe.map_or_else(|| pipe::address(&config.log_pipe()), Ok)?;
+        let log_pipe = log_pipe.map_or_else(|| pipe::address(&config.log_pipe(), &config.container()), Ok)?;
         tokio::spawn(shimlog::follow(log_pipe, config.shim_log, log.clone()));
 
         let client = Client::connect(&address, &config.namespace).await?;
@@ -420,7 +421,7 @@ impl Session {
             let [stdout_pipe, stderr_pipe] = config.stdio_pipes();
             stdio::serve(&stdout_pipe, &config.container(), "ctr".into(), Color::Cyan, &self.log)?;
             stdio::serve(&stderr_pipe, &config.container(), "ctr".into(), Color::DarkCyan, &self.log)?;
-            create = create.str(6, &pipe::address(&stdout_pipe)?).str(7, &pipe::address(&stderr_pipe)?);
+            create = create.str(6, &pipe::address(&stdout_pipe, &config.container())?).str(7, &pipe::address(&stderr_pipe, &config.container())?);
         }
 
         // containerd sends Create first; Connect is only for re-attaching and fails until the VM exists
@@ -730,10 +731,11 @@ mod tests {
         // The one that clears up after a box finds them however it writes the box's folder
         assert_eq!(pipes(&a), pipes(&a.join("..").join("mybox")));
         // Removing one box leaves the other's alone
-        let (ours, theirs) = (pipe::address(&pipes(&a)[0]).unwrap(), pipe::address(&pipes(&b)[0]).unwrap());
+        let container = |work: &Path| Config::new(work, "mybox", "mybox").in_own_namespace().container();
+        let (ours, theirs) = (pipe::address(&pipes(&a)[0], &container(&a)).unwrap(), pipe::address(&pipes(&b)[0], &container(&b)).unwrap());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let _running = pipe::listen(&pipes(&b)[0], "b").unwrap();
+            let _running = pipe::listen(&pipes(&b)[0], &container(&b)).unwrap();
             assert_ne!(ours, theirs);
             remove_traces(&a);
             pipe::connect(&theirs, Duration::ZERO).await.expect("the other box's pipe is gone");

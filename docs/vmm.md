@@ -88,6 +88,19 @@ A process can't give up its rights on Windows as it can on Linux, so the VM's pr
 - `bundle\vm` is the one folder it can write, so that is removed and made anew before each start. A process that had been taken over could have left a junction there, for the next start to follow.
 - It can make named pipes only in a folder of its own. The shim's reply to `start` therefore says where its log is, as `log`, next to the address. The pipes the engine makes for it let in the container as well as you.
 
+### Confinement on Linux
+
+The VM's process gives up its rights itself, before it starts a thread (`host/linux.rs` in the shim), to all but what `confine.rs` lists.
+
+- **Landlock** takes away files, and what else this kernel's version of it covers.
+- **A filter for system calls** (seccomp, `host/linux/sockets.rs`) takes away what Landlock doesn't: every kind of socket but local stream sockets, `io_uring` (whose requests no filter sees), and the ways programs share data that aren't files.
+- **A helper connects its sockets.** A filter sees the numbers in a call and not what they point to, so it can't tell one address from another. So the process forks first. The child runs the VM; its parent, as confined as the child is but for the filter, gets each of its `connect` calls from the kernel, reads the address, and if it is one of the box's own, connects the socket itself. It doesn't let the child's own call go on, because the child could change the address after it was checked. That adds a fraction of a millisecond to a connection.
+- The helper ends when the VM's process does, with its exit code, and the VM's process when the helper does. So there are two `elpis-shim` processes for each box. The pid in the reply to `start` is the helper's; the one in `shim.log` is the VM's process.
+- From Linux 7.1 on, Landlock can refuse connections by path too, and does so as well.
+- Each box has a folder for its pipes in the [runtime folder](architecture.md#host-operating-systems), so that it can be let in to its own and not to another's.
+
+The tools VM has no sockets, and so no helper.
+
 ### Transport
 virtio-mmio is the default; virtio-pci (legacy INTx) works with this project's libkrun patch 0003.
 
@@ -134,6 +147,6 @@ Also learned:
 - the guest needs ACPI even on MMIO (seen on WHP; used on KVM too)
 - virtio-fs needs absolute host paths
 - on Windows, an open folder can be made a junction with no more than the right to write its attributes
-- on Linux, the shim confines itself to its box's files before it starts any thread, and on Windows it is [started confined](#confinement-on-windows) ([security](security.md#things-to-know)); a new file or device it needs goes in `confine.rs`
+- on Linux, the shim [confines itself](#confinement-on-linux) before it starts any thread, and on Windows it is [started confined](#confinement-on-windows) ([security](security.md#things-to-know)); a new file or device it needs goes in `confine.rs`
 - on Linux, a share keeps a file open for every file the guest has looked up, so the shim raises its limit on open files
 - with no terminal attached, `hvc0` output reaches the host through libkrun's log

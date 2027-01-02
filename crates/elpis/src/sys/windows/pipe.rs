@@ -12,7 +12,12 @@ pub type ClientStream = NamedPipeClient;
 /// A client that blocks, for plain threads.
 pub type BlockingStream = std::fs::File;
 
-pub fn address(name: &str) -> io::Result<String> {
+/// There is none: here pipes aren't files. Who may open one is up to the pipe ([`listen`]).
+pub fn folder(_container: &str) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn address(name: &str, _container: &str) -> io::Result<String> {
     Ok(format!(r"\\.\pipe\{name}"))
 }
 
@@ -26,7 +31,7 @@ pub struct Listener {
 /// A pipe's name, for a process that is not yet running tokio: here a pipe can only be made once it is.
 pub struct Bound(String);
 
-pub fn bind(name: &str) -> io::Result<Bound> {
+pub fn bind(name: &str, _container: &str) -> io::Result<Bound> {
     Ok(Bound(name.to_owned()))
 }
 
@@ -40,13 +45,13 @@ impl Bound {
     pub fn listen(self) -> io::Result<Listener> {
         // The name that folder has for the process itself
         let folder = if own_pipes().is_some() { r"LOCAL\" } else { "" };
-        Listener::new(address(&format!("{folder}{}", self.0))?, None)
+        Listener::new(address(&format!("{folder}{}", self.0), "")?, None)
     }
 }
 
 /// A pipe that exists from now on, for this user and the process in `container`; fails if there already is one called `name`.
 pub fn listen(name: &str, container: &str) -> io::Result<Listener> {
-    Listener::new(address(name)?, Some(PipeSecurity::of(container)?))
+    Listener::new(address(name, container)?, Some(PipeSecurity::of(container)?))
 }
 
 impl Listener {

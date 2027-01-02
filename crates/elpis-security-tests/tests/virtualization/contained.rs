@@ -115,7 +115,7 @@ fn a_contained_process_can_use_what_it_was_let_in_to_and_nothing_else() {
     let _in_runtime = runtime.enter();
     // Each serves one client, so every run gets its own
     let listen = || [&ours, &theirs].map(|name| pipe::listen(name, name).unwrap());
-    let pipe_of = |name: &str| pipe::address(name).unwrap();
+    let pipe_of = |name: &str| pipe::address(name, name).unwrap();
     let variables = [
         ("ELPIS_TEST_INSIDE", dir.to_string_lossy().into_owned()),
         ("ELPIS_TEST_PIPE", pipe_of(&ours)),

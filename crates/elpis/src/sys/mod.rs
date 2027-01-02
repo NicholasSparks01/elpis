@@ -50,9 +50,9 @@ pub enum Access {
     Read,
     /// Read and change a file, or a folder and all in it
     Write,
-    /// Make and remove sockets in a folder
+    /// Make and remove sockets in a folder, and connect to them
     Sockets,
-    /// Connect to a socket
+    /// Connect to a socket, or to any in a folder
     Connect,
 }
 
