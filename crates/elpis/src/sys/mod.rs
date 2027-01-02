@@ -118,6 +118,9 @@ mod tests {
         assert!(process_running_since(me, now));
         assert!(!process_running_since(me, now - 24 * 3600 * 1000), "this process didn't exist yesterday");
         assert!(!process_exists(0x7fff_fff0) && !process_running_since(0x7fff_fff0, now), "no such process");
+        let started = process_started(me).unwrap();
+        assert_eq!(process_started(me).unwrap(), started);
+        assert_eq!(process_started(0x7fff_fff0), None);
     }
 
     #[test]

@@ -42,8 +42,17 @@ pub fn process_exists(pid: u32) -> bool {
     stat(pid).is_some()
 }
 
+/// When `pid` started, in a form only good for comparing: with its id it names one process, also after a restart or a
+/// change of the clock.
+pub fn process_started(pid: u32) -> Option<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    // Counted from boot, so setting the clock doesn't move it
+    Some(format!("{}/{}", boot.trim(), field(&stat(pid)?, 22)?))
+}
+
 /// Whether `pid` is a process that was already running at `at_ms` (Unix milliseconds). Process ids are reused, after
-/// a restart above all, so an id noted down earlier may now belong to an unrelated program.
+/// a restart above all, so an id noted down earlier may now belong to an unrelated program. Goes by the clock, so it's
+/// wrong after that was changed; [`process_started`] isn't.
 pub fn process_running_since(pid: u32, at_ms: u64) -> bool {
     let started = || {
         let ticks = field(&stat(pid)?, 22)?;
@@ -220,6 +229,21 @@ mod tests {
         assert!(launch(&mut Command::new("true")).is_ok());
         assert!(launch(&mut Command::new("false")).is_err());
         assert_eq!(launch(&mut Command::new("no-such-terminal")).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn processes_started_apart_are_told_apart() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let (child_started, ours) = (process_started(child.id()), process_started(std::process::id()));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut later = Command::new("sleep").arg("30").spawn().unwrap();
+        let later_started = process_started(later.id());
+        for c in [&mut child, &mut later] {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+        assert!(child_started.is_some() && later_started.is_some() && ours.is_some() && child_started != later_started);
+        assert_eq!(process_started(child.id()), None);
     }
 
     #[test]
