@@ -11,7 +11,7 @@ Virtualization must be enabled in firmware. You don't need Rust, Docker or Docke
 
 ## 2. Install
 
-Download the package for your system from the [releases page](https://github.com/NicholasSparks01/elpis/releases) and unpack it. If there is no release there yet, [build Elpis yourself](#build-it-yourself).
+Download the package for your system from the [releases page](https://github.com/NicholasSparks01/elpis/releases) and unpack it. Or [build Elpis yourself](#build-it-yourself).
 
 | System | Download | For example |
 |---|---|---|

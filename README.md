@@ -40,7 +40,7 @@ Download the package for Windows or Linux from the [releases page](https://githu
 elpis doctor
 ```
 
-It says whether boxes can run on this computer, and what to do if they can't. A package has the programs and the guest in it, and needs neither Rust nor Docker. [Getting started](docs/getting-started.md#2-install) has the steps, and how to check a download. If there is no release yet, build it.
+It says whether boxes can run on this computer, and what to do if they can't. A package has the programs and the guest in it, and needs neither Rust nor Docker. [Getting started](docs/getting-started.md#2-install) has the steps, and how to check a download.
 
 ## Build
 
