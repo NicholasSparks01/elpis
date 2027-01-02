@@ -1,8 +1,7 @@
 name: VM tests
 
-# Boots real VMs. On Linux, whose runners at GitHub have KVM: on pull requests that could change how a box runs, on main,
-# and by hand from the Actions tab. On Windows only by hand, on a self-hosted runner with the labels below, and with Docker for
-# the guest build. GitHub's Windows runners can run boxes too (release.yml does), but would need the guest from the Linux job.
+# Boots real VMs, on Linux with KVM and on Windows with WHP, both of which GitHub's runners have: on pull requests that could
+# change how a box runs, on main, and by hand from the Actions tab.
 #
 # Don't make this a required check: a pull request that it skips would wait for it forever.
 
@@ -37,15 +36,6 @@ on:
     branches: [main]
     paths-ignore: ['**/*.md', 'docs/**', 'assets/**']
   workflow_dispatch:
-    inputs:
-      windows:
-        description: Also on Windows (needs a self-hosted runner; without one, the job waits for it until it's cancelled)
-        type: boolean
-        default: false
-      build_guest:
-        description: Windows - rebuild the guest kernel and rootfs first (slow; needed only when guest/ changed)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -56,6 +46,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # For Windows, whose runners can't build it: that takes Docker with Linux containers
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # The kernel takes a while, and changes only with guest/
+      - uses: actions/cache@v4
+        id: guest
+        with:
+          path: guest/out
+          key: guest-${{ hashFiles('guest/**', 'scripts/build-guest.sh') }}
+      - name: Build the guest
+        if: ${{ steps.guest.outputs.cache-hit != 'true' }}
+        run: ./scripts/build-guest.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest
+          path: guest/out/elpis-*
+          if-no-files-found: error
+          retention-days: 1
+
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -75,8 +87,8 @@ jobs:
         run: ./scripts/fetch-libkrun.sh
       - name: Build
         run: cargo build --release --locked
-      # The kernel takes a while, and changes only with guest/
-      - uses: actions/cache@v4
+      # The same cache as the guest job's. Without it this builds its own, rather than wait for that job every time
+      - uses: actions/cache/restore@v4
         id: guest
         with:
           path: guest/out
@@ -89,31 +101,31 @@ jobs:
       - name: VM security tests
         run: ./scripts/security-tests.sh --vm
 
-  # Never for a pull request: it would run a stranger's code on the machine of whoever registered the runner
   windows:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows }}
-    runs-on: [self-hosted, windows, whp]
-    timeout-minutes: 120
+    needs: guest
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The one that CI's Windows job, `build`, keeps
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build
+          save-if: false
       - name: Fetch libkrun
         shell: bash
         run: ./scripts/fetch-libkrun.sh
       - name: Build
         run: cargo build --release --locked
-      - name: Build the guest
-        if: ${{ inputs.build_guest }}
-        shell: bash
-        run: ./scripts/build-guest.sh --install
-      - name: Check the guest is installed
-        shell: bash
-        run: |
-          for f in elpis-shim.exe elpis-kernel-x86_64 elpis-rootfs-x86_64.erofs; do
-            test -e "target/release/$f" || { echo "target/release/$f is missing: run this workflow with build_guest, or ./scripts/build-guest.sh --install"; exit 1; }
-          done
-      # One test at a time: each boots a VM and some measure the host's memory
+      - name: Install the guest
+        uses: actions/download-artifact@v8
+        with:
+          name: guest
+          path: target/release
       - name: VM security tests
-        run: cargo test -p elpis-security-tests --release --locked -- --ignored --test-threads=1
+        shell: bash
+        run: ./scripts/security-tests.sh --vm
         env:
-          ELPIS_TEST_HOME: ${{ runner.temp }}\elpis-test-home
+          # Short, as the paths of a box's sockets are limited to 107 characters
+          ELPIS_TEST_HOME: ${{ runner.temp }}\h
