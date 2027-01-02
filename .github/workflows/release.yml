@@ -77,16 +77,18 @@ jobs:
         run: |
           cp guest/out/elpis-* target/release/
           python scripts/package.py
-      # GitHub's Windows runners run no VMs, so this only shows that the programs start and find each other and the guest.
-      # Before a release is published, run a box from its zip on a real PC
+      # As someone who downloaded it would
       - name: Try the package
         shell: bash
         run: |
           # Git Bash has no unzip here
           python -m zipfile -e target/package/elpis-*.zip "$RUNNER_TEMP/try"
           cd "$RUNNER_TEMP"/try/elpis-*/
-          ./elpis.exe doctor | tee doctor.txt || true
-          grep -Eq "ok +Guest|hypervisor's libraries" doctor.txt
+          ./elpis.exe doctor
+          trap 'cat ~/elpis/try/bundle/vm/*.log' ERR
+          ./elpis.exe create try --image alpine:3.20 --network allow
+          ./elpis.exe exec try -- sh -c "uname -a && wget -qO- https://example.com | grep -i '<title>'"
+          ./elpis.exe rm try
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-windows
