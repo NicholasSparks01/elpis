@@ -73,6 +73,8 @@ pub struct CredProxy {
     answered: Mutex<HashMap<String, Instant>>,
     /// The kit's services, each with how the box is signed in to it ([`mode_var`])
     modes: Vec<(String, &'static str)>,
+    /// Why keys or sign-ins that are kept couldn't be read when the box started
+    unreadable: Vec<String>,
     /// `NAME=proxy-managed` for the kit's proxy-managed key variables that have a secret
     env: Vec<String>,
     /// What this box was granted, re-read as it changes: a rule only counts while its grant stands
@@ -104,14 +106,26 @@ impl CredProxy {
         if let Some(fault) = grants.fault() {
             bail!("{} can't be used ({fault}); fix or delete it, then grant the box its keys again", Grants::path_for(work).display());
         }
+        Self::reading(&kit, grants, crate::secrets::get, Arc::new(oauth::FileStore::in_data_folder()))
+    }
+
+    /// [`Self::for_kit`], with keys from a store that may be locked. That is said, rather than taken for a key that was
+    /// never stored.
+    pub fn reading(kit: &Kit, grants: Arc<Grants>, secret: impl Fn(&str) -> Result<Option<String>>, store: Arc<dyn TokenStore>) -> Result<Option<Arc<CredProxy>>> {
         let fault = std::cell::RefCell::new(None);
-        let secret = |service: &str| crate::secrets::get(service).unwrap_or_else(|e| {
+        let found = |service: &str| secret(service).unwrap_or_else(|e| {
             fault.replace(Some(e));
             None
         });
-        let proxy = Self::for_kit(&kit, grants, secret, Arc::new(oauth::FileStore::in_data_folder()))?;
-        // Said, rather than taken for a key that was never stored
-        fault.into_inner().map_or(Ok(proxy), |e| Err(e.context("reading the keys this box was granted")))
+        let mut proxy = Self::for_kit(kit, grants, found, store)?;
+        let Some(e) = fault.into_inner() else { return Ok(proxy) };
+        let e = e.context("reading the keys this box was granted");
+        // Still needed for sign-ins: without it the placeholders would go to the provider, and a new sign-in's tokens to the box
+        match proxy.as_mut().and_then(Arc::get_mut).filter(|p| !p.sign_ins.is_empty()) {
+            Some(p) => p.unreadable.insert(0, format!("{e:#}")),
+            None => return Err(e),
+        }
+        Ok(proxy)
     }
 
     /// The rules of `kit` that `grants` covers and for which `secret` has a value, and the sign-ins it covers. Those
@@ -146,11 +160,19 @@ impl CredProxy {
         if rules.is_empty() && sign_ins.is_empty() {
             return Ok(None);
         }
-        let mode = |service: &str| {
+        let mut unreadable = Vec::new();
+        let mut mode = |service: &str| {
             if rules.iter().any(|r| r.service == service) {
                 "apikey" // wins over a sign-in: it was stored on purpose
-            } else if sign_ins.iter().any(|s| s.service == service) && store.load(service).is_some() {
-                "oauth"
+            } else if sign_ins.iter().any(|s| s.service == service) {
+                match store.load(service) {
+                    Ok(Some(_)) => "oauth",
+                    Ok(None) => "none",
+                    Err(e) => {
+                        unreadable.push(format!("{e:#}"));
+                        "none"
+                    }
+                }
             } else {
                 "none"
             }
@@ -169,7 +191,7 @@ impl CredProxy {
         let mut server = ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_no_client_auth().with_cert_resolver(resolver);
         // HTTP/1.1 only, so every request head is ours to read
         server.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Some(Arc::new(CredProxy { rules, sign_ins, store, answered: Mutex::default(), modes, env, grants, ca, client: Arc::new(client), server: Arc::new(server), events: std::sync::OnceLock::new() })))
+        Ok(Some(Arc::new(CredProxy { rules, sign_ins, store, answered: Mutex::default(), modes, unreadable, env, grants, ca, client: Arc::new(client), server: Arc::new(server), events: std::sync::OnceLock::new() })))
     }
 
     /// The rule for a host the box connects to (exact name match, case-insensitive), if its grant still stands.
@@ -199,10 +221,16 @@ impl CredProxy {
     /// key: (service, path, content). They hold only placeholders. Paths may start with `~/`.
     pub fn sign_in_files(&self) -> Vec<(String, String, String)> {
         let file = |s: &SignIn| {
-            let (path, content) = oauth::credential_file(&s.spec, &self.store.load(&s.service)?)?;
+            let (path, content) = oauth::credential_file(&s.spec, &self.store.load(&s.service).ok()??)?;
             Some((s.service.clone(), path, content))
         };
         self.sign_ins.iter().filter(|s| !self.rules.iter().any(|r| r.service == s.service)).filter_map(file).collect()
+    }
+
+    /// Why keys or sign-ins that are kept couldn't be read when the box started, as when the keyring is locked. Tokens are
+    /// looked for again at each request, so unlocking it is enough for a box that has its credential file already.
+    pub fn unreadable(&self) -> &[String] {
+        &self.unreadable
     }
 
     /// `SBX_CRED_SERVICE_MODE=…` for each of the kit's services.
@@ -222,6 +250,7 @@ impl CredProxy {
             refused: None,
             capture: None,
             answer: None,
+            unread: None,
         }
     }
 
@@ -371,7 +400,10 @@ impl CredProxy {
                             bail!("refused a request from the box: {why}; the server might read it differently, and a credential could end up where the box can see it");
                         }
                         if let Some(answer) = requests.answer.take() {
-                            log.line("proxy", Color::Cyan, &format!("{host}: refresh answered from the sign-in kept here"));
+                            match requests.unread.take() {
+                                Some(why) => log.line("proxy", Color::Yellow, &format!("{host}: {why}; the box got an error instead")),
+                                None => log.line("proxy", Color::Cyan, &format!("{host}: refresh answered from the sign-in kept here")),
+                            }
                             server.writer().write_all(&answer)?;
                             server.send_close_notify();
                             closing = true;
@@ -706,8 +738,10 @@ struct RequestRewriter {
     refused: Option<&'static str>,
     /// A token request went to the provider
     capture: Option<Capture>,
-    /// What to answer the box, in place of sending a token request on
+    /// What to answer the box, in place of sending a request on
     answer: Option<Vec<u8>>,
+    /// Why that is an error: the sign-in the request needs can't be read now
+    unread: Option<String>,
 }
 
 /// Whether a Host header or SNI value names `domain` (a port, case and a trailing dot don't matter).
@@ -977,18 +1011,31 @@ impl RequestRewriter {
         out
     }
 
-    /// The sign-in whose access placeholder this request carries as its bearer token, and the real token for it.
+    /// Answers the box itself: the sign-in its request needs is kept, but can't be read now. Sent on, the placeholder would
+    /// be refused, and the agent would take itself for signed out.
+    fn answer_unread(&mut self, why: &anyhow::Error) {
+        let why = format!("{why:#}");
+        self.answer = Some(oauth::withheld(&why));
+        self.unread = Some(why);
+        self.state = State::Done;
+    }
+
+    /// The sign-in whose access placeholder this request carries as its bearer token, and the real token for it. An error
+    /// if that can't be read now.
     ///
     /// Only there, and only as the whole token: a placeholder in any other header would put the real token somewhere
     /// an error message could quote it back to the box.
-    fn bearer(&self, head: &Head) -> Option<(SignIn, String)> {
-        let mut found = head.fields.iter().filter(|f| f.name.eq_ignore_ascii_case("authorization"));
-        let value = found.next().filter(|_| found.next().is_none())?.value.as_str();
-        let (scheme, token) = value.split_once(' ')?;
-        let sign_in = self.proxy.sign_ins_at(&self.domain).find(|s| scheme.eq_ignore_ascii_case("bearer") && token.trim() == s.spec.sentinels.access_token)?;
-        let real = self.proxy.store.load(&sign_in.service)?.access;
+    fn bearer(&self, head: &Head) -> Result<Option<(SignIn, String)>> {
+        let wanted = || {
+            let mut found = head.fields.iter().filter(|f| f.name.eq_ignore_ascii_case("authorization"));
+            let value = found.next().filter(|_| found.next().is_none())?.value.as_str();
+            let (scheme, token) = value.split_once(' ')?;
+            self.proxy.sign_ins_at(&self.domain).find(|s| scheme.eq_ignore_ascii_case("bearer") && token.trim() == s.spec.sentinels.access_token)
+        };
+        let Some(sign_in) = wanted() else { return Ok(None) };
+        let real = self.proxy.store.load(&sign_in.service)?.map(|t| t.access);
         // It becomes part of a header line
-        real.bytes().all(|b| b.is_ascii_graphic()).then(|| (sign_in.clone(), real))
+        Ok(real.filter(|r| r.bytes().all(|b| b.is_ascii_graphic())).map(|r| (sign_in.clone(), r)))
     }
 
     /// The head with its credential in place, and how the body that follows is framed.
@@ -1011,7 +1058,13 @@ impl RequestRewriter {
             }
         }
         let rule = self.rule.clone().filter(|r| ours && self.proxy.grants.allows(&r.service, &r.domain));
-        let bearer = if ours { self.bearer(&head) } else { None };
+        let bearer = match if ours { self.bearer(&head) } else { Ok(None) } {
+            Ok(bearer) => bearer,
+            Err(e) => {
+                self.answer_unread(&e);
+                return (Vec::new(), State::Done);
+            }
+        };
         // The agent chose the sign-in by sending its placeholder, so its service's key, or one in the same header, stays out
         let rule = rule.filter(|r| bearer.as_ref().is_none_or(|(s, _)| s.service != r.service && !r.header.eq_ignore_ascii_case("authorization")));
         let mut out = head.request_line.clone();
@@ -1049,10 +1102,23 @@ impl RequestRewriter {
         // Held across reading the tokens and keeping the new ones
         let sign_in = self.proxy.token_endpoint(&self.domain).cloned();
         let lock = sign_in.as_ref().and_then(|s| self.proxy.store.lock(&s.service));
-        let request = sign_in.as_ref().map_or(TokenRequest::Pass, |s| {
-            let answered = self.proxy.answered.lock().unwrap().get(&s.service).is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-            oauth::token_request(&s.spec, self.proxy.store.load(&s.service).as_ref(), &body, answered)
-        });
+        let request = match &sign_in {
+            None => TokenRequest::Pass,
+            Some(s) => {
+                let answered = self.proxy.answered.lock().unwrap().get(&s.service).is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                match self.proxy.store.load(&s.service) {
+                    Ok(held) => oauth::token_request(&s.spec, held.as_ref(), &body, answered),
+                    // Any tokens will do to see whether it's a request we'd have a part in
+                    Err(e) => {
+                        if oauth::token_request(&s.spec, Some(&oauth::Tokens::default()), &body, answered) != TokenRequest::Pass {
+                            self.answer_unread(&e);
+                            return Vec::new();
+                        }
+                        TokenRequest::Pass
+                    }
+                }
+            }
+        };
         let (body, capture) = match (request, sign_in) {
             (TokenRequest::Answer(answer), Some(s)) => {
                 self.proxy.answered.lock().unwrap().insert(s.service, Instant::now());
@@ -1181,7 +1247,7 @@ mod tests {
 
     use crate::oauth::Tokens;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use crate::oauth::tests::MapStore;
+    use crate::oauth::tests::{Locked, MapStore};
 
     fn sign_in() -> SignIn {
         let spec: OAuthSpec = serde_yaml::from_str("tokenEndpoint: {host: auth.example.com, path: /oauth/token}\nsentinels: {accessToken: AT-SENTINEL, refreshToken: RT-SENTINEL}\n").unwrap();
@@ -1212,7 +1278,7 @@ mod tests {
         let grants = Grants::load(&dir);
         grants.grant("example", &["api.example.com".into()]).unwrap();
         grants.grant("svc", &["api.example.com".into(), "auth.example.com".into()]).unwrap();
-        Arc::new(CredProxy { rules, sign_ins, store, answered: Mutex::default(), modes: Vec::new(), env: Vec::new(), grants, ca, client: internet.unwrap_or(client), server, events: Default::default() })
+        Arc::new(CredProxy { rules, sign_ins, store, answered: Mutex::default(), modes: Vec::new(), unreadable: Vec::new(), env: Vec::new(), grants, ca, client: internet.unwrap_or(client), server, events: Default::default() })
     }
 
     fn keyed() -> RequestRewriter {
@@ -1458,7 +1524,7 @@ mod tests {
         // Signing in: both names are at the one address, and the box asks for the token endpoint
         let out = ask(&p, real, "auth.example.com", trust.clone(), &post("auth.example.com", "grant_type=authorization_code&code=xyz"));
         assert!(out.starts_with("HTTP/1.1 200") && out.contains("AT-SENTINEL") && out.contains("RT-SENTINEL"), "{out}");
-        assert_eq!(store.load("svc").unwrap().access, "real-at-1");
+        assert_eq!(store.load("svc").unwrap().unwrap().access, "real-at-1");
         box_saw += &out;
 
         // Using it, on the other name
@@ -1471,10 +1537,10 @@ mod tests {
         box_saw += &out;
         let sent = seen.lock().unwrap()[2].clone();
         assert!(sent.contains("real-rt-1") && sent.contains("Accept-Encoding: identity") && !sent.contains("gzip"), "{sent}");
-        assert_eq!(store.load("svc").unwrap().refresh, "real-rt-3");
+        assert_eq!(store.load("svc").unwrap().unwrap().refresh, "real-rt-3");
 
         // Fresh again (another box did it): answered here
-        store.save("svc", &Tokens { expires_at: oauth::now_ms() + 3_600_000, ..store.load("svc").unwrap() }).unwrap();
+        store.save("svc", &Tokens { expires_at: oauth::now_ms() + 3_600_000, ..store.load("svc").unwrap().unwrap() }).unwrap();
         let out = ask(&p, real, "auth.example.com", trust.clone(), &refresh);
         assert!(out.contains("AT-SENTINEL") && seen.lock().unwrap().len() == 3, "{out}");
         box_saw += &out;
@@ -1486,6 +1552,28 @@ mod tests {
         let mut open = p.rewriter("api.example.com");
         let sent = String::from_utf8(open.feed(b"GET / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer AT-SENTINEL\r\n\r\n")).unwrap();
         assert!(!sent.contains("real-"), "{sent}");
+    }
+
+    #[test]
+    fn a_locked_keyring_is_not_taken_for_a_missing_sign_in() {
+        let (client, server) = tls(&Ca::load_or_create(&temp_dir("internet")).unwrap());
+        let (real, seen) = internet(server, plain);
+        let p = proxy(Vec::new(), vec![sign_in()], Arc::new(Locked), Some(client));
+        let trust = tls(&p.ca).0;
+        // Sent on, each would fail in a way that means "signed out" to the agent, or use up the code of a new sign-in
+        for (host, request) in [
+            ("api.example.com", "GET /me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer AT-SENTINEL\r\n\r\n".to_owned()),
+            ("auth.example.com", post("auth.example.com", "grant_type=refresh_token&refresh_token=RT-SENTINEL")),
+            ("auth.example.com", post("auth.example.com", "grant_type=authorization_code&code=xyz")),
+        ] {
+            let out = ask(&p, real, host, trust.clone(), &request);
+            assert!(out.starts_with("HTTP/1.1 502") && out.contains("keyring is locked") && seen.lock().unwrap().is_empty(), "{request}: {out}");
+        }
+        // What doesn't need the sign-in still works
+        let out = ask(&p, real, "api.example.com", trust.clone(), "GET /public HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+        assert!(out.contains("got: GET /public"), "{out}");
+        ask(&p, real, "auth.example.com", trust, &post("auth.example.com", "grant_type=refresh_token&refresh_token=the-boxes-own"));
+        assert!(seen.lock().unwrap()[1].contains("the-boxes-own"));
     }
 
     #[test]
@@ -1517,7 +1605,7 @@ mod tests {
             while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(store.load("svc").unwrap().refresh.starts_with("real-rt-"), "polite: {polite}");
+            assert!(store.load("svc").unwrap().unwrap().refresh.starts_with("real-rt-"), "polite: {polite}");
         }
     }
 
@@ -1543,7 +1631,7 @@ mod tests {
         let mut out = Vec::new();
         let _ = guest.read_to_end(&mut out);
         let out = String::from_utf8(out).unwrap();
-        assert_eq!(store.load("svc").unwrap().access, "real-at-2");
+        assert_eq!(store.load("svc").unwrap().unwrap().access, "real-at-2");
         assert!(out.contains("AT-SENTINEL") && !out.contains("real-") && !out.contains("/slow"), "{out}");
     }
 
@@ -1642,7 +1730,7 @@ mod tests {
         let grants = Grants::load(&dir);
         let all = ["api.example.com", "app.example.com", "auth.example.com"].map(str::to_owned);
         grants.grant("svc", &all).unwrap();
-        let of = |key: Option<&str>, store: Arc<MapStore>| CredProxy::for_kit(&kit, grants.clone(), |_| key.map(str::to_owned), store).unwrap();
+        let of = |key: Option<&str>, store: Arc<dyn TokenStore>| CredProxy::for_kit(&kit, grants.clone(), |_| key.map(str::to_owned), store).unwrap();
         let p = of(None, holding(3_600_000)).unwrap();
         assert!(all.iter().all(|h| p.intercepts(h)) && p.intercepts("API.example.com.") && !p.intercepts("example.com"));
         assert_eq!(p.sign_in_files(), [("svc".into(), "~/.svc.json".into(), r#"{"a":"AT-SENTINEL"}"#.into())]);
@@ -1653,9 +1741,20 @@ mod tests {
         // Not signed in yet: the token endpoint is still watched
         let p = of(None, Arc::new(MapStore::default())).unwrap();
         assert!(p.sign_in_files().is_empty() && p.intercepts("auth.example.com") && p.mode_env() == ["SBX_CRED_SVC_MODE=none"]);
+        // Signed in, but the keyring is locked: said, rather than taken for not signed in, and the endpoint is still watched
+        let p = of(None, Arc::new(Locked)).unwrap();
+        assert!(p.sign_in_files().is_empty() && p.intercepts("auth.example.com") && p.mode_env() == ["SBX_CRED_SVC_MODE=none"]);
+        assert!(p.unreadable().len() == 1 && p.unreadable()[0].contains("keyring is locked"), "{:?}", p.unreadable());
+        // An API key doesn't need the sign-in
+        assert!(of(Some("key"), Arc::new(Locked)).unwrap().unreadable().is_empty());
+        // Keys that can't be read are said too, and the sign-in still goes through the proxy
+        let locked = |_: &str| -> Result<Option<String>> { bail!("no keyring") };
+        let p = CredProxy::reading(&kit, grants.clone(), locked, Arc::new(Locked)).unwrap().unwrap();
+        assert!(p.intercepts("auth.example.com") && p.unreadable().len() == 2 && p.unreadable()[0].contains("no keyring"), "{:?}", p.unreadable());
         // A grant from before the kit had a sign-in covers only the key's host
         grants.grant("svc", &all[..1]).unwrap();
         assert!(of(None, holding(3_600_000)).is_none());
+        assert!(CredProxy::reading(&kit, grants, locked, Arc::new(Locked)).is_err(), "with no sign-in there is nothing to keep it on for");
     }
 
     #[test]

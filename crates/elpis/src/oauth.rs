@@ -56,7 +56,9 @@ impl std::fmt::Debug for Tokens {
 
 /// Where tokens are kept. Files in the product; a map in tests.
 pub trait TokenStore: Send + Sync {
-    fn load(&self, service: &str) -> Option<Tokens>;
+    /// None if no sign-in is kept, or what is kept is no use any more; an error if that can't be told now, as when the
+    /// keyring is locked. The two mustn't be confused: an agent told its sign-in is gone throws its own copy away.
+    fn load(&self, service: &str) -> Result<Option<Tokens>>;
     fn save(&self, service: &str, tokens: &Tokens) -> Result<()>;
     /// Held from a token request until its answer is kept, across processes: two boxes refreshing at once would
     /// both spend the same single-use refresh token, and the provider may then end the sign-in.
@@ -104,22 +106,29 @@ impl FileStore {
     /// The sign-in for `service` in words, for display.
     pub fn describe(&self, service: &str) -> String {
         match self.load(service) {
-            None => "sign-in can't be read; sign in again".into(),
-            Some(t) if t.expires_at > now_ms() => format!("signed in (token valid for {} min, then refreshed)", (t.expires_at - now_ms()) / 60_000),
-            Some(_) => "signed in (token expired; refreshed on next use)".into(),
+            Err(e) => format!("{e:#}"),
+            Ok(None) => "sign-in can't be read; sign in again".into(),
+            Ok(Some(t)) if t.expires_at > now_ms() => format!("signed in (token valid for {} min, then refreshed)", (t.expires_at - now_ms()) / 60_000),
+            Ok(Some(_)) => "signed in (token expired; refreshed on next use)".into(),
         }
     }
 }
 
 impl TokenStore for FileStore {
-    fn load(&self, service: &str) -> Option<Tokens> {
-        let file = std::fs::read(self.path(service)?).ok()?;
-        serde_json::from_slice(&sealed(&file, service, false).ok()?).ok()
+    fn load(&self, service: &str) -> Result<Option<Tokens>> {
+        let Some(path) = self.path(service) else { return Ok(None) };
+        let opened = match std::fs::read(&path) {
+            Ok(file) => crate::sys::unseal(&file, &seal_context(service)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => Err(e.into()),
+        };
+        let tokens = opened.with_context(|| format!("the {service} sign-in kept on this computer can't be read now"))?;
+        Ok(tokens.and_then(|t| serde_json::from_slice(&t).ok()))
     }
 
     fn save(&self, service: &str, tokens: &Tokens) -> Result<()> {
         let path = self.path(service).with_context(|| format!("{service:?} isn't a service boxes can sign in to"))?;
-        let sealed = sealed(&serde_json::to_vec(tokens)?, service, true).context("encrypting the sign-in")?;
+        let sealed = crate::sys::seal(&serde_json::to_vec(tokens)?, &seal_context(service)).context("encrypting the sign-in")?;
         crate::sys::create_private_dir(&self.dir)?;
         // Replaced whole: other boxes read it at any time
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -146,10 +155,9 @@ impl TokenStore for FileStore {
     }
 }
 
-/// Encrypts (`seal`) or decrypts `data` for this user. Tied to `service`, so one service's file
-/// can't stand in for another's.
-fn sealed(data: &[u8], service: &str, seal: bool) -> Result<Vec<u8>> {
-    crate::sys::seal(data, &format!("elpis sign-in {}", service.to_ascii_lowercase()), seal)
+/// What a service's file is sealed for, so that it can't stand in for another's.
+fn seal_context(service: &str) -> String {
+    format!("elpis sign-in {}", service.to_ascii_lowercase())
 }
 
 pub fn now_ms() -> u64 {
@@ -480,8 +488,8 @@ pub enum Captured {
 /// Keeps the tokens in a token-endpoint answer and returns what the box gets: the answer with the sentinels in
 /// their place, the provider's error, or an error of ours. `refresh`: it answers a refresh of the sign-in we hold.
 pub fn token_response(spec: &OAuthSpec, service: &str, store: &dyn TokenStore, refresh: bool, raw: &[u8]) -> (Vec<u8>, Captured) {
-    let held = store.load(service);
-    match keep(spec, service, store, refresh, held.as_ref(), raw) {
+    // Without what we hold, we can't tell whose account this is or whether an error quotes our tokens
+    match store.load(service).and_then(|held| keep(spec, service, store, refresh, held.as_ref(), raw)) {
         Ok(out) => out,
         Err(e) => {
             let why = format!("{e:#}");
@@ -588,12 +596,23 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub struct MapStore(pub Mutex<HashMap<String, Tokens>>);
     impl TokenStore for MapStore {
-        fn load(&self, service: &str) -> Option<Tokens> {
-            self.0.lock().unwrap().get(service).cloned()
+        fn load(&self, service: &str) -> Result<Option<Tokens>> {
+            Ok(self.0.lock().unwrap().get(service).cloned())
         }
         fn save(&self, service: &str, tokens: &Tokens) -> Result<()> {
             self.0.lock().unwrap().insert(service.into(), tokens.clone());
             Ok(())
+        }
+    }
+
+    /// Holds a sign-in, but its key can't be had: the keyring is locked.
+    pub struct Locked;
+    impl TokenStore for Locked {
+        fn load(&self, service: &str) -> Result<Option<Tokens>> {
+            bail!("the {service} sign-in can't be read: the keyring is locked")
+        }
+        fn save(&self, _: &str, _: &Tokens) -> Result<()> {
+            bail!("the keyring is locked")
         }
     }
 
@@ -690,7 +709,7 @@ pub(crate) mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains("real-") && text.contains("AT-SENTINEL") && text.contains("RT-SENTINEL"), "{text}");
         assert!(text.contains(&claims) && text.contains("\"name\":\"me\"") && !text.to_ascii_lowercase().contains("transfer-encoding"), "{text}");
-        let kept = store.load("svc").unwrap();
+        let kept = store.load("svc").unwrap().unwrap();
         assert_eq!((kept.access.as_str(), kept.refresh.as_str(), kept.scopes.len(), kept.account.as_deref()), ("real-at", "real-rt", 2, Some("user-1")));
         assert!(kept.expires_at > now_ms() + 3_500_000);
     }
@@ -701,7 +720,7 @@ pub(crate) mod tests {
         let (out, what) = token_response(&spec(""), "svc", &store, true, &ok(r#"{"access_token":"new-at","expires_in":60}"#));
         assert_eq!(what, Captured::Kept);
         assert!(!String::from_utf8(out).unwrap().contains("refresh_token"));
-        let kept = store.load("svc").unwrap();
+        let kept = store.load("svc").unwrap().unwrap();
         assert_eq!((kept.access.as_str(), kept.refresh.as_str(), kept.scopes.len(), kept.account.as_deref()), ("new-at", "real-rt", 2, Some("me")));
     }
 
@@ -712,12 +731,12 @@ pub(crate) mod tests {
             let store = holding(Tokens { account: held, ..tokens(0) });
             let (out, what) = token_response(&spec(""), "svc", &store, false, &answer("theirs"));
             assert!(matches!(what, Captured::Withheld(_)) && !String::from_utf8(out).unwrap().contains("new-"));
-            assert_eq!(store.load("svc").unwrap().access, "real-at");
+            assert_eq!(store.load("svc").unwrap().unwrap().access, "real-at");
         }
         // Signing in again to the same account is how an ended sign-in is renewed
         let store = holding(Tokens { account: Some("mine".into()), ..tokens(0) });
         assert_eq!(token_response(&spec(""), "svc", &store, false, &answer("mine")).1, Captured::Kept);
-        assert_eq!(store.load("svc").unwrap().access, "new-at");
+        assert_eq!(store.load("svc").unwrap().unwrap().access, "new-at");
         assert!(matches!(token_response(&spec(""), "svc", &store, true, &answer("theirs")).1, Captured::Withheld(_)), "nor by a refresh");
     }
 
@@ -730,7 +749,7 @@ pub(crate) mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(what, Captured::Refused(400));
         assert!(text.starts_with("HTTP/1.1 400") && text.contains("X-Request: 7") && text.contains("RT-SENTINEL is unknown") && !text.contains("real-rt"), "{text}");
-        assert_eq!(store.load("svc").unwrap().refresh, "real-rt", "a refusal doesn't lose the sign-in");
+        assert_eq!(store.load("svc").unwrap().unwrap().refresh, "real-rt", "a refusal doesn't lose the sign-in");
     }
 
     #[test]
@@ -748,7 +767,16 @@ pub(crate) mod tests {
             let text = String::from_utf8(out).unwrap();
             assert!(matches!(what, Captured::Withheld(_)) && text.starts_with("HTTP/1.1 502") && !text.contains("real-at"), "{text}");
         }
-        assert!(store.load("svc").is_none());
+        assert!(store.load("svc").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_answer_that_comes_while_the_store_is_locked_is_withheld() {
+        for raw in [&b"HTTP/1.1 200 OK\r\nContent-Length: 26\r\n\r\n{\"access_token\":\"real-at\"}"[..], b"HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\nreal-rt"] {
+            let (out, what) = token_response(&spec(""), "svc", &Locked, true, raw);
+            let text = String::from_utf8(out).unwrap();
+            assert!(matches!(what, Captured::Withheld(_)) && text.contains("keyring is locked") && !text.contains("real-"), "{text}");
+        }
     }
 
     #[test]
@@ -757,19 +785,19 @@ pub(crate) mod tests {
         let store = FileStore { dir: dir.clone() };
         let big = Tokens { access: "real-at".repeat(1000), ..tokens(60_000) };
         store.save("Svc", &big).unwrap();
-        assert_eq!(store.load("svc"), Some(big.clone()));
+        assert_eq!(store.load("svc").unwrap(), Some(big.clone()));
         assert_eq!(store.list(), ["svc"]);
         let sealed = std::fs::read(dir.join("svc.sign-in.dat")).unwrap();
         assert!(find(&sealed, b"real-at").is_none(), "the file holds the token in the clear");
         // Another service's file, a damaged one, and names that aren't a service's
         std::fs::copy(dir.join("svc.sign-in.dat"), dir.join("other.sign-in.dat")).unwrap();
-        assert!(store.load("other").is_none());
+        assert!(store.load("other").unwrap().is_none());
         std::fs::write(dir.join("other.sign-in.dat"), &sealed[..sealed.len() / 2]).unwrap();
-        assert!(store.load("other").is_none());
+        assert!(store.load("other").unwrap().is_none());
         for name in ["registry.ghcr.io", "capsule-key.me", "../svc", "a/b", ""] {
-            assert!(store.save(name, &big).is_err() && store.load(name).is_none(), "{name:?}");
+            assert!(store.save(name, &big).is_err() && store.load(name).unwrap().is_none(), "{name:?}");
         }
-        assert!(store.forget("svc").unwrap() && !store.forget("svc").unwrap() && store.load("svc").is_none());
+        assert!(store.forget("svc").unwrap() && !store.forget("svc").unwrap() && store.load("svc").unwrap().is_none());
     }
 
     #[test]

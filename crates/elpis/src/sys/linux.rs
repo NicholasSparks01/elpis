@@ -171,10 +171,17 @@ fn launch(cmd: &mut Command) -> io::Result<()> {
 
 const SEALED: u8 = 1; // the format: this byte, a nonce, then the encrypted data and its tag
 
-/// Encrypts (`seal`) or decrypts `data` with a key only this user's keyring has. Tied to `context`, so what was sealed for
+/// Encrypts `data` with a key only this user's keyring has. Tied to `context`, so what was sealed for
 /// one can't stand in for another.
-pub fn seal(data: &[u8], context: &str, seal: bool) -> anyhow::Result<Vec<u8>> {
-    seal_with(&secrets::sign_in_key(seal)?, data, context, seal)
+pub fn seal(data: &[u8], context: &str) -> anyhow::Result<Vec<u8>> {
+    let key = secrets::sign_in_key(true)?.ok_or_else(|| anyhow::anyhow!("no key to encrypt it with"))?;
+    seal_with(&key, data, context, true)
+}
+
+/// What [`seal`] sealed; None if it's damaged or its key is gone, an error if the key can't be had now, as when the
+/// keyring is locked.
+pub fn unseal(data: &[u8], context: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    Ok(secrets::sign_in_key(false)?.and_then(|key| seal_with(&key, data, context, false).ok()))
 }
 
 fn seal_with(key: &[u8; 32], data: &[u8], context: &str, seal: bool) -> anyhow::Result<Vec<u8>> {

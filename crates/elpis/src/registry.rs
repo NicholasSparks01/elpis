@@ -110,6 +110,8 @@ pub struct Registry {
     token: Mutex<Option<String>>,
     /// user, password: sent only to this registry (and to the token service it names, over HTTPS)
     creds: Option<(String, String)>,
+    /// Why it isn't known whether there is a login, as when the keyring is locked
+    unread: Option<String>,
     /// The registry asked for HTTP Basic, so send it on every request
     basic: AtomicBool,
 }
@@ -117,15 +119,18 @@ pub struct Registry {
 impl Registry {
     /// A client for `reference`, logged in if a login is stored for its registry (see [`login_service`]).
     pub fn new(reference: Reference) -> Registry {
-        // Without a store to look in there's no login, which public images don't need
-        let stored = crate::secrets::get(&login_service(&reference.registry)).ok().flatten();
+        // Public images don't need one, so a store that can't be read matters only once the registry asks
+        let (stored, unread) = match crate::secrets::get(&login_service(&reference.registry)) {
+            Ok(stored) => (stored, None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
         let creds = stored.and_then(|s| s.split_once(':').map(|(u, p)| (u.to_owned(), p.to_owned())));
-        Registry::with_login(reference, creds)
+        Registry { unread, ..Registry::with_login(reference, creds) }
     }
 
     pub fn with_login(reference: Reference, creds: Option<(String, String)>) -> Registry {
         let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(60)).build();
-        Registry { reference, agent, token: Mutex::new(None), creds, basic: AtomicBool::new(false) }
+        Registry { reference, agent, token: Mutex::new(None), creds, unread: None, basic: AtomicBool::new(false) }
     }
 
     /// A client for registry-level calls (the catalog) on `registry`, logged in if a login is stored for it.
@@ -136,7 +141,15 @@ impl Registry {
     /// A client for another repository on the same registry, with the same login.
     pub fn sibling(&self, repository: &str, tag: &str) -> Registry {
         let reference = Reference { registry: self.reference.registry.clone(), repository: repository.to_owned(), tag: tag.to_owned() };
-        Registry::with_login(reference, self.creds.clone())
+        Registry { unread: self.unread.clone(), ..Registry::with_login(reference, self.creds.clone()) }
+    }
+
+    /// What to do about a registry that wants a login.
+    fn login_advice(&self) -> String {
+        match &self.unread {
+            Some(why) => format!("use the login stored for it, if there is one; it can't be read now: {why}"),
+            None => format!("store a login with `elpis secret set {}`, value user:password", login_service(&self.reference.registry)),
+        }
     }
 
     /// The repositories the registry lists (`GET /v2/_catalog`), at most `limit`. Many registries don't offer it
@@ -219,10 +232,7 @@ impl Registry {
                     let text = response.into_string().unwrap_or_default();
                     let mut message = format!("{method} {url}: HTTP {code} {}", text.chars().take(200).collect::<String>());
                     if code == 401 || code == 403 {
-                        message.push_str(&format!(
-                            " (not authorized: for a private registry or to push, store a login with `elpis secret set {}`, value user:password)",
-                            login_service(&self.reference.registry)
-                        ));
+                        message.push_str(&format!(" (not authorized: for a private registry or to push, {})", self.login_advice()));
                     }
                     return Err(HttpStatus { code, message }.into());
                 }
@@ -239,11 +249,7 @@ impl Registry {
             *self.token.lock().unwrap() = Some(self.fetch_token(challenge)?);
         } else if challenge.to_ascii_lowercase().starts_with("basic") {
             if self.creds.is_none() {
-                bail!(
-                    "{} asks for a login; store one with `elpis secret set {}` (value user:password)",
-                    self.reference.registry,
-                    login_service(&self.reference.registry)
-                );
+                bail!("{} asks for a login; {}", self.reference.registry, self.login_advice());
             }
             self.basic.store(true, Ordering::SeqCst);
         } else {
