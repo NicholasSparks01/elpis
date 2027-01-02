@@ -50,7 +50,7 @@ Elpis exists to let coding agents run with broad freedom inside a box while limi
 
 ## How the boundaries are tested
 
-Besides the unit tests, a separate suite plays the attacker against each boundary: corrupted policy files, hostile DNS answers, payload archives with traversal and links, forged signatures, a guest that never reads, a VM killed mid-write. Each security fix adds a test that fails without it. The tests that need no VM run in CI on every pull request. The ones that boot real VMs (a folder that wasn't shared, a read-only share, the host's loopback, memory under a stalled connection) run on Linux for every pull request that could change how a box runs; on Windows they need a machine with Windows Hypervisor Platform and are run by hand before a release. The suite is `crates/elpis-security-tests` in the source tree; its README maps each property above to its test.
+Besides the unit tests, a separate suite plays the attacker against each boundary: corrupted policy files, hostile DNS answers, payload archives with traversal and links, forged signatures, a guest that never reads, a VM killed mid-write. Each security fix adds a test that fails without it. The tests that need no VM run in CI on every pull request. The ones that boot real VMs (a folder that wasn't shared, a read-only share, the host's loopback, memory under a stalled connection) run on Windows and Linux for every pull request that could change how a box runs. The suite is `crates/elpis-security-tests` in the source tree; its README maps each property above to its test.
 
 ## Not in scope
 
