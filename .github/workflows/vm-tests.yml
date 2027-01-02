@@ -1,12 +1,47 @@
 name: VM tests
 
-# Boots real VMs. Run it by hand from the Actions tab before a release, and after changes to the shim, the guest or the
-# network stack. GitHub's own Linux runners have KVM. For Windows it takes a machine with Windows Hypervisor Platform,
-# which GitHub's don't have: register a self-hosted runner with the labels below, with Docker for the guest build.
+# Boots real VMs. On Linux, whose runners at GitHub have KVM: on pull requests that could change how a box runs, on main,
+# and by hand from the Actions tab. On Windows only by hand, as it takes a machine with Windows Hypervisor Platform, which
+# GitHub's don't have: register a self-hosted runner with the labels below, with Docker for the guest build.
+#
+# Don't make this a required check: a pull request that it skips would wait for it forever.
 
 on:
+  pull_request:
+    # All of the engine and the tests but what boots no VM, so that a new file counts until someone says otherwise. The last
+    # pattern that matches a file decides
+    paths:
+      - 'crates/elpis/**'
+      - '!crates/elpis/tests/**'
+      - '!crates/elpis/src/capsule*.rs'
+      - '!crates/elpis/src/credgrants.rs'
+      - '!crates/elpis/src/credproxy.rs'
+      - '!crates/elpis/src/oauth.rs'
+      - '!crates/elpis/src/secrets.rs'
+      - '!crates/elpis/src/sys/*/secrets.rs'
+      - 'crates/elpis-shim/**'
+      - 'crates/elpis-security-tests/**'
+      - '!crates/elpis-security-tests/tests/capsules/**'
+      - '!crates/elpis-security-tests/tests/credentials/**'
+      - 'guest/**'
+      - 'patches/libkrun/**'
+      - 'scripts/build-guest.sh'
+      - 'scripts/fetch-libkrun.sh'
+      - 'scripts/security-tests.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/vm-tests.yml'
+      - '!**/*.md'
+  # Also keeps a built guest where pull requests find it: they can use main's caches, but not each other's
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**', 'assets/**']
   workflow_dispatch:
     inputs:
+      windows:
+        description: Also on Windows (needs a self-hosted runner; without one, the job waits for it until it's cancelled)
+        type: boolean
+        default: false
       build_guest:
         description: Windows - rebuild the guest kernel and rootfs first (slow; needed only when guest/ changed)
         type: boolean
@@ -15,6 +50,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request makes the run for the older one pointless. Other runs are each in a group of their own
+concurrency:
+  group: vm-tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -22,7 +62,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # CI's Linux job has the same cache, and builds more into it
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       # The runner's user isn't in the group that may use it
       - name: Allow KVM
         run: |
@@ -46,7 +89,9 @@ jobs:
       - name: VM security tests
         run: ./scripts/security-tests.sh --vm
 
+  # Never for a pull request: it would run a stranger's code on the machine of whoever registered the runner
   windows:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows }}
     runs-on: [self-hosted, windows, whp]
     timeout-minutes: 120
     steps:

@@ -9,9 +9,10 @@ and checks that a boundary holds. They run apart from the unit tests so a failur
 ./scripts/security-tests.sh --vm     # boots real VMs; needs WHP or KVM, the guest built, `cargo build --release` done
 ```
 
-The VM tests are `#[ignore]`d, so they show up as ignored (never as silently passing) in a normal run. CI doesn't
-run them on every pull request: `.github/workflows/vm-tests.yml`, started by hand, does on Linux, and on Windows with a
-self-hosted runner (GitHub's have no Windows Hypervisor Platform). They make their boxes in their own data folder (`ELPIS_TEST_HOME`, else a temp
+The VM tests are `#[ignore]`d, so they show up as ignored (never as silently passing) in a normal run.
+`.github/workflows/vm-tests.yml` runs them on Linux for pull requests that could change how a box runs, and on `main`. On
+Windows it does only when started by hand with a self-hosted runner (GitHub's have no Windows Hypervisor Platform), so
+run them yourself there. They make their boxes in their own data folder (`ELPIS_TEST_HOME`, else a temp
 folder), never in yours, and remove them again. Keep that
 folder's path short: on Windows a box's sockets live in it, and it limits a socket path to 107 characters.
 
