@@ -1,5 +1,7 @@
 //! Linux: libkrun runs the VM on KVM.
 
+mod sockets;
+
 use crate::Logger;
 use crate::confine::{Access, Allowed, Confinement};
 use anyhow::{Context, Result, bail};
@@ -74,14 +76,17 @@ pub fn end_with_owner() {
 }
 
 /// Gives up this process's rights to everything on the host but what `allowed` lists and the hypervisor, for good: files,
-/// programs, TCP, and other processes. Returns a warning where the kernel can't do that. Sockets that have a path are
-/// not covered: no kernel we know of restricts connecting to them.
+/// programs, the network, and other processes and their sockets. Returns a warning where the kernel can't do that, and returns
+/// in a child of this process: this one goes on as its helper ([`sockets`]).
 pub fn confine(allowed: impl FnOnce() -> Allowed) -> Result<Option<String>> {
     let allowed = allowed();
     if std::fs::read_dir("/proc/self/task")?.count() != 1 {
         bail!("a thread was started before this process was confined"); // it would keep all rights, and share our memory
     }
-    landlock::restrict(&allowed)
+    match landlock::restrict(&allowed)? {
+        Some(warning) => Ok(Some(warning)),
+        None => sockets::restrict(&allowed, landlock::version() >= landlock::SOCKETS_BY_PATH),
+    }
 }
 
 /// Landlock, by its system calls (linux/landlock.h).
@@ -94,10 +99,13 @@ mod landlock {
     /// Write; remove folders and files; make character devices (only whiteouts: others take root), folders, files, sockets,
     /// pipes and links; move between folders; truncate. Not: run programs, make block devices, control devices.
     const WRITE: u64 = READ | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 12 | 1 << 13 | 1 << 14;
-    const SOCKETS: u64 = 1 << 5 | 1 << 9;
+    const SOCKETS: u64 = 1 << 5 | 1 << 9 | CONNECT;
+    const CONNECT: u64 = 1 << 16;
     const DEVICE: u64 = READ_FILE | 1 << 1 | 1 << 15;
     /// The rights a rule for a file can give; the others are for folders
-    const OF_FILES: u64 = 1 | 1 << 1 | READ_FILE | 1 << 14 | 1 << 15;
+    const OF_FILES: u64 = 1 | 1 << 1 | READ_FILE | 1 << 14 | 1 << 15 | CONNECT;
+    /// The version that has CONNECT (Linux 7.1)
+    pub const SOCKETS_BY_PATH: i64 = 9;
 
     #[repr(C)]
     struct Ruleset {
@@ -112,9 +120,14 @@ mod landlock {
         fd: RawFd,
     }
 
-    pub fn restrict(allowed: &Allowed) -> Result<Option<String>> {
+    /// What this kernel has of it; -1 for nothing.
+    pub fn version() -> i64 {
         // SAFETY: asks for the version, which takes no structure
-        let version = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<Ruleset>(), 0, 1) };
+        unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<Ruleset>(), 0, 1) }
+    }
+
+    pub fn restrict(allowed: &Allowed) -> Result<Option<String>> {
+        let version = version();
         // The first version refuses every move between folders, which breaks package managers in a workspace
         if version < 2 {
             return Ok(Some("the VM's process isn't confined and has all of your rights: that takes Linux 5.19 or newer with Landlock turned on".into()));
@@ -122,7 +135,7 @@ mod landlock {
         let since = |v: i64, bits: u64| if version >= v { bits } else { 0 };
         // All rights are refused but those a rule gives; TCP (bind, connect) and the scopes (abstract sockets, signals to
         // other processes) have no rules
-        let handled = ((1 << 14) - 1) | since(3, 1 << 14) | since(5, 1 << 15);
+        let handled = ((1 << 14) - 1) | since(3, 1 << 14) | since(5, 1 << 15) | since(SOCKETS_BY_PATH, CONNECT);
         let ruleset = Ruleset { fs: handled, net: since(4, 0b11), scoped: since(6, 0b11) };
         // SAFETY: a valid structure and its size; it returns a new descriptor or -1
         let fd = check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &ruleset, size_of::<Ruleset>(), 0) }).context("making a Landlock ruleset")?;
@@ -132,12 +145,13 @@ mod landlock {
             Access::Read => READ,
             Access::Write => WRITE,
             Access::Sockets => SOCKETS,
-            Access::Connect => 0,
+            Access::Connect => CONNECT,
         };
         let devices = [("/dev/kvm", DEVICE), ("/dev/urandom", READ_FILE)].map(|(path, access)| (Path::new(path), access));
-        // Connecting needs no rule, and there is none for it
-        let paths = allowed.iter().filter(|(_, a)| *a != Access::Connect).map(|(p, a)| (p.as_path(), rights(*a)));
-        for (path, access) in paths.chain(devices) {
+        for (path, access) in allowed.iter().map(|(p, a)| (p.as_path(), rights(*a))).chain(devices) {
+            if access & handled == 0 {
+                continue; // no rule can be empty
+            }
             let file = match OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue, // whatever needs it will say so

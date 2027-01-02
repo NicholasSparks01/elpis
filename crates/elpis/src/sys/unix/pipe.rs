@@ -1,7 +1,8 @@
-//! Unix sockets standing in for named pipes, in a folder only this user can open. Their file names are hashes,
-//! because container and exec ids can be longer than a socket's path may be.
+//! Unix sockets standing in for named pipes, in a folder only this user can open. Each box has its own in there: its VM's
+//! process may connect to what is in it, and to no other box's. Their names are hashes, because container and exec ids can
+//! be longer than a socket's path may be.
 
-use super::{runtime_dir, short_name};
+use super::{create_private_dir, runtime_dir, short_name};
 use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
@@ -14,8 +15,13 @@ pub type ClientStream = UnixStream;
 /// A client that blocks, for plain threads.
 pub type BlockingStream = std::os::unix::net::UnixStream;
 
-pub fn address(name: &str) -> io::Result<String> {
-    Ok(runtime_dir()?.join(format!("{}.pipe", short_name(name.as_bytes()))).to_string_lossy().into_owned())
+/// Where the pipes of the box confined in `container` are, which may not exist.
+pub fn folder(container: &str) -> io::Result<PathBuf> {
+    Ok(runtime_dir()?.join(format!("{}.pipes", short_name(container.as_bytes()))))
+}
+
+pub fn address(name: &str, container: &str) -> io::Result<String> {
+    Ok(folder(container)?.join(format!("{}.pipe", short_name(name.as_bytes()))).to_string_lossy().into_owned())
 }
 
 pub struct Listener {
@@ -29,9 +35,10 @@ pub struct Bound {
     path: PathBuf,
 }
 
-/// Fails if there already is a pipe called `name`.
-pub fn bind(name: &str) -> io::Result<Bound> {
-    let path = PathBuf::from(address(name)?);
+/// Fails if the box already has a pipe called `name`.
+pub fn bind(name: &str, container: &str) -> io::Result<Bound> {
+    create_private_dir(&folder(container)?)?;
+    let path = PathBuf::from(address(name, container)?);
     // The file of a listener that died stays. Asked with the wrong kind of socket, a live one refuses for that reason;
     // a real connection would take the place of the client it waits for
     if UnixDatagram::unbound()?.connect(&path).is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused) {
@@ -52,10 +59,9 @@ impl Bound {
     }
 }
 
-/// A pipe that exists from now on; fails if there already is one called `name`. Every process of this user can open it,
-/// the box's own too.
-pub fn listen(name: &str, _container: &str) -> io::Result<Listener> {
-    bind(name)?.listen()
+/// A pipe that exists from now on; fails if the box already has one called `name`.
+pub fn listen(name: &str, container: &str) -> io::Result<Listener> {
+    bind(name, container)?.listen()
 }
 
 impl Listener {
@@ -116,12 +122,15 @@ mod tests {
     #[tokio::test]
     async fn a_dead_listeners_name_can_be_used_again_but_not_a_live_ones() {
         let name = format!("elpis-test-dead-{}", std::process::id());
-        let path = address(&name).unwrap();
+        let path = address(&name, &name).unwrap();
+        create_private_dir(&folder(&name).unwrap()).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap()); // leaves its file, as a killed process does
         assert!(std::fs::exists(&path).unwrap());
-        let live = listen(&name, "").unwrap();
-        assert_eq!(listen(&name, "").err().unwrap().kind(), io::ErrorKind::AddrInUse);
+        let live = listen(&name, &name).unwrap();
+        assert_eq!(listen(&name, &name).err().unwrap().kind(), io::ErrorKind::AddrInUse);
         drop(live);
         assert!(!std::fs::exists(&path).unwrap());
+        super::super::forget_container(&name);
+        assert!(!std::fs::exists(folder(&name).unwrap()).unwrap());
     }
 }

@@ -131,14 +131,14 @@ fn start(args: &Args) -> Result<()> {
 /// Diagnostics: in the current folder (a box's `bundle`), prepare and boot exactly as Create would, using
 /// `..\rootfs.json`, and report whether vminitd connects. Run from a terminal: `elpis-shim -id x boot-test`.
 /// `BOOT_TEST_NODISKS`, `BOOT_TEST_RO`, `BOOT_TEST_DISKS=0,2`, `BOOT_TEST_NOFS` and `BOOT_TEST_BLOCKING` narrow
-/// the VM down when bisecting a boot problem. `BOOT_TEST_OPEN` (a list like `PATH`) says which files this process can
-/// open once the VM is up.
+/// the VM down when bisecting a boot problem. `BOOT_TEST_OPEN` and `BOOT_TEST_CONNECT` (lists like `PATH`) say which files
+/// this process can open, and which sockets it can connect to, once the VM is up.
 fn boot_test() -> Result<()> {
     let bundle = std::env::current_dir()?;
     let rootfs = rootfs_mounts(&bundle)?;
     let (state, sockets) = (bundle.join("vm"), vm::Sockets::of(&bundle)?);
     std::fs::create_dir_all(&state)?;
-    if let Some(warning) = host::confine(|| confine::for_box(&bundle, &sockets))? {
+    if let Some(warning) = host::confine(|| confine::for_box(&bundle, &sockets, ""))? {
         eprintln!("boot-test: {warning}");
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -179,6 +179,10 @@ fn boot_test() -> Result<()> {
         for path in std::env::var_os("BOOT_TEST_OPEN").iter().flat_map(std::env::split_paths) {
             let result = std::fs::File::open(&path).map_or_else(|e| format!("{:?}", e.kind()), |_| "opened".into());
             eprintln!("boot-test: opening {}: {result}", path.display());
+        }
+        for path in std::env::var_os("BOOT_TEST_CONNECT").iter().flat_map(std::env::split_paths) {
+            let result = elpis::unixsock::connect(&path).map_or_else(|e| format!("{e:#}"), |_| "connected".into());
+            eprintln!("boot-test: connecting to {}: {result}", path.display());
         }
         std::process::exit(0)
     })
@@ -273,13 +277,14 @@ fn serve(args: Args) -> Result<()> {
     let bundle = std::env::current_dir()?;
     let (state, sockets) = (bundle.join("vm"), vm::Sockets::of(&bundle)?);
     std::fs::create_dir_all(&state)?;
-    // Our pipes are in a folder every box's are in, so they are made before we lose the right to
-    let log_pipe = elpis::pipe::bind(&format!("containerd-shim-{}-{}-log", args.namespace, args.id)).ok();
+    // Made before we lose the right to make any
+    let container = elpis::session::container(&args.namespace, &args.id);
+    let log_pipe = elpis::pipe::bind(&format!("containerd-shim-{}-{}-log", args.namespace, args.id), &container).ok();
     let name = format!("elpis-shim-{}-{}", args.namespace, args.id);
-    let server = elpis::pipe::bind(&name).with_context(|| format!("creating the pipe {name}"))?;
+    let server = elpis::pipe::bind(&name, &container).with_context(|| format!("creating the pipe {name}"))?;
     let (address, log_address) = (server.address(), log_pipe.as_ref().map(elpis::pipe::Bound::address));
     // Before there is any other thread: only this one and those it starts are confined
-    let unconfined = host::confine(|| confine::for_box(&bundle, &sockets))?;
+    let unconfined = host::confine(|| confine::for_box(&bundle, &sockets, &container))?;
     host::end_with_owner();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {

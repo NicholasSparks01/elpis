@@ -352,7 +352,7 @@ impl ShareOpener {
     /// For a shim that is yet to be started, in `container`. The pipe is there from now on, but answers only once
     /// [`Self::serve`] says to whom.
     pub fn new(name: &str, shares: &[Share], container: &str) -> io::Result<ShareOpener> {
-        let (address, security) = (super::pipe::address(name)?, PipeSecurity::of(container)?);
+        let (address, security) = (super::pipe::address(name, container)?, PipeSecurity::of(container)?);
         let first = instance(&address, FILE_FLAG_FIRST_PIPE_INSTANCE, &security)?;
         let open = |s: &Share| Ok((s.tag.clone(), Guard::new(s).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", s.path.display())))?));
         let shares = shares.iter().map(open).collect::<io::Result<_>>()?;

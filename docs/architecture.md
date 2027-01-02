@@ -67,11 +67,11 @@ What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` fo
 |---|---|---|
 | Hypervisor | WHP | KVM; you need read and write access to `/dev/kvm` |
 | Data folder (without `ELPIS_HOME`) | `%USERPROFILE%\elpis` | `$XDG_DATA_HOME/elpis`, else `~/.local/share/elpis`, made for the user alone |
-| Pipes to the shim | Named pipes | Unix sockets in `$XDG_RUNTIME_DIR/elpis`, else `/tmp/elpis-UID`, which must be the user's own with mode 0700 |
+| Pipes to the shim | Named pipes | Unix sockets in `$XDG_RUNTIME_DIR/elpis`, else `/tmp/elpis-UID`, which must be the user's own with mode 0700; each box has its own folder there |
 | Files in shared folders | Opened by the engine, which hands them to the shim | Opened by the shim, confined to them |
 | A box's sockets | In the box's folder (the shim's in `bundle\vm`) | In a folder there named after a hash of the box's path, which can be too long for a socket |
 | The shim ends with its owner | A kill-on-close job object | A pipe: the engine holds the writing end, and the shim exits when it closes |
-| What the shim may touch | Its own box's files: the process with the VM is started in an AppContainer ([`appcontainer.rs`](../crates/elpis/src/sys/windows/appcontainer.rs)) | Its own box's files: it gives up the rest before it starts the VM ([`confine.rs`](../crates/elpis-shim/src/confine.rs), Landlock) |
+| What the shim may touch | Its own box's files: the process with the VM is started in an AppContainer ([`appcontainer.rs`](../crates/elpis/src/sys/windows/appcontainer.rs)) | Its own box's files and sockets: it gives up the rest before it starts the VM ([`confine.rs`](../crates/elpis-shim/src/confine.rs), Landlock and seccomp), and a helper process makes its connections |
 | One VM per disk | The disk is opened without sharing | A file lock the shim holds on every disk the box can write to |
 | A workspace's path in the box | `C:\code\app` → `/c/code/app` | The same path. `/`, `/home`, `/usr` and the like, and anything in `/dev`, `/etc`, `/proc`, `/run` or `/sys`, can't be shared, since that would hide the box's own |
 | Stored keys | Credential Manager | The desktop's keyring, over D-Bus (Secret Service); with `ELPIS_SECRETS=file`, a file only you can read |

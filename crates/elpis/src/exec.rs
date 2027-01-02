@@ -149,8 +149,8 @@ impl Execs {
         let clock = Instant::now();
         let request = self
             .ids(exec_id)
-            .str(5, &pipe::address(&stdout_name)?)
-            .str(6, &pipe::address(&stderr_name)?)
+            .str(5, &pipe::address(&stdout_name, &self.container())?)
+            .str(6, &pipe::address(&stderr_name, &self.container())?)
             .msg(7, Self::spec(&process));
         self.call("Exec", request, SHORT).await?;
         let started = self.call("Start", self.ids(exec_id), SHORT).await?;
@@ -217,8 +217,8 @@ impl Execs {
         let request = self
             .ids(exec_id)
             .bool(3, true)
-            .str(4, &pipe::address(&stdin_name)?)
-            .str(5, &pipe::address(&stdout_name)?)
+            .str(4, &pipe::address(&stdin_name, &self.container())?)
+            .str(5, &pipe::address(&stdout_name, &self.container())?)
             .msg(7, Self::spec(&process));
         self.call("Exec", request, SHORT).await?;
         self.call("Start", self.ids(exec_id), SHORT).await?;
