@@ -80,6 +80,11 @@ impl Execs {
         format!("elpis-io-{}-{}-{exec_id}-{what}", self.client.namespace(), self.id)
     }
 
+    /// What the VM's process, which opens these pipes, is confined in.
+    fn container(&self) -> String {
+        crate::session::container(self.client.namespace(), &self.id)
+    }
+
     fn next_id(&self, kind: &str) -> String {
         format!("{}{kind}-{}", self.prefix, self.count.fetch_add(1, Ordering::SeqCst) + 1)
     }
@@ -137,8 +142,8 @@ impl Execs {
 
     async fn try_run(&self, process: Value, label: &str, exec_id: &str) -> Result<u64> {
         let (stdout_name, stderr_name) = (self.pipe_name(exec_id, "stdout"), self.pipe_name(exec_id, "stderr"));
-        let stdout_done = stdio::serve(&stdout_name, exec_id.to_owned(), Color::White, &self.log)?;
-        let stderr_done = stdio::serve(&stderr_name, exec_id.to_owned(), Color::DarkYellow, &self.log)?;
+        let stdout_done = stdio::serve(&stdout_name, &self.container(), exec_id.to_owned(), Color::White, &self.log)?;
+        let stderr_done = stdio::serve(&stderr_name, &self.container(), exec_id.to_owned(), Color::DarkYellow, &self.log)?;
 
         self.log.line(exec_id, Color::Gray, &format!("$ {label}"));
         let clock = Instant::now();
@@ -199,7 +204,7 @@ impl Execs {
 
         // With a TTY there's no separate stderr; input and output each get a two-way pipe
         let (stdin_name, stdout_name) = (self.pipe_name(exec_id, "stdin"), self.pipe_name(exec_id, "stdout"));
-        let (stdin, stdout) = (pipe::listen(&stdin_name)?, pipe::listen(&stdout_name)?);
+        let (stdin, stdout) = (pipe::listen(&stdin_name, &self.container())?, pipe::listen(&stdout_name, &self.container())?);
 
         self.log.line(
             exec_id,

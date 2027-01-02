@@ -1,33 +1,63 @@
-//! What a VM's process may touch on the host, once it is confined ([`crate::host::confine`]): the files of its own box
-//! and nothing else of yours. libkrun handles everything the guest sends, so a flaw there is a flaw in this process.
+//! What a VM's process may touch on the host, once it is confined: the files of its own box and nothing else of yours.
+//! libkrun handles everything the guest sends, so a flaw there is a flaw in this process. On Linux the process gives the
+//! rest up itself ([`crate::host::confine`]); on Windows it is started without it ([`crate::host::start`]).
 
 use crate::vm::{self, Disk, Sockets};
 use crate::{rootfs_mounts, setup};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Access {
-    /// Read a file, or a folder and all in it
-    Read,
-    /// Read and change a file, or a folder and all in it
-    Write,
-    /// Make and remove sockets in a folder
-    Sockets,
-}
+pub use elpis::sys::Access;
 
 pub type Allowed = Vec<(PathBuf, Access)>;
 
-/// For the box with this bundle. The engine has written what the VM is made of before it starts us, so it is known
-/// before the Create request comes. Where it can't be read, less is allowed, and Create says what is wrong.
+/// How a VM's process is to be started, on an OS where that is when it's confined.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // on Linux nobody asks what is in it
+pub enum Confinement {
+    /// In the container of this name
+    In(String),
+    /// With all of this user's rights, and why
+    None(String),
+}
+
+impl Confinement {
+    /// As whoever started this shim asked.
+    pub fn asked() -> Confinement {
+        let none = |_| Confinement::None("it wasn't started by elpis, or for diagnosis".into());
+        std::env::var(elpis::session::CONTAINER_VAR).map_or_else(none, Confinement::In)
+    }
+
+    /// After a process started like this ended with `status`: what is left to try, if that is why.
+    pub fn instead(&self, status: std::process::ExitStatus) -> Option<Confinement> {
+        let why = "this version of Windows runs no VMs for a process that is";
+        (matches!(self, Confinement::In(_)) && status.code() == Some(NO_VMS_HERE)).then(|| Confinement::None(why.into()))
+    }
+}
+
+/// How a confined process that may not run VMs ends, before there is anything of a guest in it.
+pub const NO_VMS_HERE: i32 = 117;
+
+/// For the box with this bundle, where it opens the files of its shares itself: [`own_files`], and those.
 pub fn for_box(bundle: &Path, sockets: &Sockets) -> Allowed {
+    let mut allowed = own_files(bundle, sockets);
+    if let Ok(p) = setup::prepare(bundle, "", &rootfs_mounts(bundle).unwrap_or_default()) {
+        allowed.extend(p.shares.into_iter().map(|s| (s.path, if s.read_only { Access::Read } else { Access::Write })));
+    }
+    allowed
+}
+
+/// The files that the box with this bundle is made of, and the engine's sockets for it. The engine has written what the VM is made of before it starts us, so it is known
+/// before the Create request comes. Where it can't be read, less is allowed, and Create says what is wrong.
+pub fn own_files(bundle: &Path, sockets: &Sockets) -> Allowed {
     let mut allowed = vec![(bundle.to_path_buf(), Access::Read), (bundle.join("vm"), Access::Write)];
     allowed.extend([&sockets.rpc, &sockets.stream].iter().filter_map(|s| s.parent()).map(|dir| (dir.to_path_buf(), Access::Sockets)));
     let rootfs = rootfs_mounts(bundle).unwrap_or_default();
     // More than a few layers are one disk that names their files
     allowed.extend(rootfs.iter().filter(|m| m.kind == "erofs").map(|m| (PathBuf::from(&m.source), Access::Read)));
     if let Ok(p) = setup::prepare(bundle, "", &rootfs) {
-        allowed.extend(p.shares.into_iter().map(|s| (s.path, if s.read_only { Access::Read } else { Access::Write })));
         allowed.extend(for_disks(&p.disks));
+        let sockets = p.nics.into_iter().map(|n| n.socket).chain(p.socket_forwards.into_iter().map(|f| f.host_path));
+        allowed.extend(sockets.chain(std::env::var_os("TTRPC_ADDRESS").map(PathBuf::from)).map(|s| (s, Access::Connect)));
     }
     allowed.extend(guest());
     allowed
@@ -83,7 +113,10 @@ mod tests {
         assert_eq!((of("rwlayer.img"), of("docker.img")), (vec![Access::Write], vec![Access::Write]));
         assert!((0..9).all(|n| of(&format!("layer{n}")) == [Access::Read]), "the layers in the one disk: {allowed:?}");
         assert_eq!((of("bundle"), of("bundle/vm"), of("s")), (vec![Access::Read], vec![Access::Write], vec![Access::Sockets; 2]));
+        assert_eq!(of("tcp-1.sock"), [Access::Connect]);
         assert!(!allowed.iter().any(|(p, _)| work.starts_with(p)), "nothing above the box's own: {allowed:?}");
+        let own = own_files(&bundle, &sockets);
+        assert!(own.iter().all(|(p, _)| *p != ws && *p != ro) && own.len() == allowed.len() - 2, "not the shares: {own:?}");
 
         // A spec that can't be used is Create's to report
         std::fs::write(bundle.join("config.json"), "{").unwrap();

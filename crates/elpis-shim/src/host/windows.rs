@@ -1,12 +1,15 @@
 //! Windows: libkrun runs the VM on Windows Hypervisor Platform.
 
 use crate::Logger;
-use crate::confine::Allowed;
+use crate::confine::{Allowed, Confinement, NO_VMS_HERE};
 use anyhow::{Context, Result};
+use elpis::sys::Process;
 use krun::api::FsDevice;
 use std::fs::File;
+use std::io::{ErrorKind, PipeWriter};
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Nothing to set up.
 pub fn prepare_process() {}
@@ -51,8 +54,52 @@ pub fn keep_handles_to_ourselves() -> Result<()> {
 /// The engine's job object does that.
 pub fn end_with_owner() {}
 
-/// Not done here yet: the process keeps this user's rights (docs/security.md says so).
+/// Why a VM's process that isn't confined isn't.
+const WHY_VAR: &str = "ELPIS_UNCONFINED";
+
+/// Empties the folder a VM's process could write, before anything is done in it: what it left there could lead elsewhere.
+pub fn renew_folder(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => std::fs::remove_dir(path)?,
+        Ok(_) => std::fs::remove_dir_all(path)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::create_dir_all(path)
+}
+
+/// Starts this program again, as the process for a VM: confined as `how` says, to what is `allowed`, where that can be done.
+pub fn start(args: &[String], stdout: Option<PipeWriter>, how: &Confinement, allowed: impl Fn() -> Allowed) -> Result<Process> {
+    let exe = std::env::current_exe()?;
+    let why = match how {
+        Confinement::None(why) => why.clone(),
+        Confinement::In(container) => match elpis::sys::start_contained(container, &exe, args, stdout.as_ref(), &allowed()) {
+            Err(e) if e.kind() == ErrorKind::Unsupported => e.to_string(),
+            started => return started.context("confining the VM's process"),
+        },
+    };
+    let mut command = Command::new(exe);
+    command.args(args).env(WHY_VAR, why).stdin(Stdio::null()).stdout(stdout.map_or_else(Stdio::null, Stdio::from)).stderr(Stdio::null());
+    elpis::sys::no_window(&mut command);
+    Ok(command.spawn()?.into())
+}
+
+/// Whoever started this process confined it or not ([`start`]); this says which. Ends the process if it is but can't run
+/// VMs like that, for it to be started without.
 pub fn confine(_allowed: impl FnOnce() -> Allowed) -> Result<Option<String>> {
+    if !elpis::sys::contained() {
+        let why = std::env::var(WHY_VAR).unwrap_or_else(|_| "it was started by hand".into());
+        return Ok(Some(format!("the VM's process isn't confined and has all of your rights: {why}")));
+    }
+    use windows_sys::Win32::System::Hypervisor::{WHvCreatePartition, WHvDeletePartition};
+    let mut partition = 0;
+    // SAFETY: a valid out pointer; the partition is deleted
+    unsafe {
+        if WHvCreatePartition(&mut partition) < 0 {
+            std::process::exit(NO_VMS_HERE);
+        }
+        WHvDeletePartition(partition);
+    }
     Ok(None)
 }
 
@@ -115,4 +162,28 @@ pub fn resume_notifications(log: &Logger) -> tokio::sync::mpsc::UnboundedReceive
         log.warn("couldn't register for resume notifications", &[("error", err.to_string())]);
     }
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_last_vm_left_is_removed_and_not_followed() {
+        let dir = elpis_testdir::temp_dir("renew");
+        let (private, vm) = (dir.join("private"), dir.join("vm"));
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("f"), "x").unwrap();
+        let link = |at: &Path| assert!(Command::new("cmd").args(["/C", "mklink", "/J"]).args([at, &private]).stdout(Stdio::null()).status().unwrap().success());
+        renew_folder(&vm).unwrap();
+        for at in [vm.clone(), vm.join("inside")] {
+            if at == vm {
+                std::fs::remove_dir(&vm).unwrap();
+            }
+            link(&at);
+            renew_folder(&vm).unwrap();
+            assert!(!std::fs::symlink_metadata(&vm).unwrap().is_symlink() && std::fs::read_dir(&vm).unwrap().next().is_none());
+            assert!(private.join("f").exists(), "what the link led to is gone");
+        }
+    }
 }

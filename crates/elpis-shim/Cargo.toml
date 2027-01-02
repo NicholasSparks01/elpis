@@ -17,7 +17,7 @@ tokio.workspace = true
 krun = { package = "libkrun", path = "../../third_party/libkrun/src/libkrun", features = ["net", "blk"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_Hypervisor", "Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

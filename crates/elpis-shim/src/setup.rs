@@ -142,9 +142,9 @@ pub fn prepare(bundle: &Path, id: &str, request_rootfs: &[Mount]) -> Result<Prep
     // Host folders → virtiofs shares, mounted by vminitd at /run/mnt/<tag>. Before anything below adds binds of the
     // guest's own paths: those look like host paths on a Unix host
     for m in mounts.iter_mut() {
-        let Some((share, file)) = Share::of(m)? else { continue };
+        let Some(share) = Share::of(m)? else { continue };
         let vm_target = format!("/run/mnt/{}", share.tag);
-        m["source"] = file.map_or_else(|| vm_target.clone(), |name| format!("{vm_target}/{name}")).into();
+        m["source"] = share.file.as_ref().map_or_else(|| vm_target.clone(), |name| format!("{vm_target}/{name}")).into();
         p.vm_mounts.push(Mount { kind: "virtiofs".into(), source: share.tag.clone(), target: vm_target, options: vec![] });
         p.shares.push(share);
     }

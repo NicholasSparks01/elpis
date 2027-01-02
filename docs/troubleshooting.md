@@ -17,6 +17,10 @@
 
 **On Linux, "the VM's process isn't confined".** The kernel is older than 5.19 or doesn't have Landlock turned on (`landlock` is missing from `/sys/kernel/security/lsm`; add it with the `lsm=` boot parameter). Boxes run anyway, with [less protection](security.md#things-to-know).
 
+**On Windows, "the VM's process isn't confined".** The line in `shim.log` ends with the reason. *"this version of Windows runs no VMs for a process that is"*: update Windows. *"it is on a drive without access lists, or on the network"*: move the [data folder](configuration.md#the-data-folder) to an NTFS drive in this PC. *"it isn't yours to let it use"*: the file named belongs to another account or an administrator; put Elpis and its data in folders of your own. *"it wasn't started by elpis"*: sbx or you started the shim. Boxes run anyway, with [less protection](security.md#things-to-know).
+
+**On Windows, "confining the VM's process" failed.** The message names the file. Check that it's there and that you may change its permissions (Properties → Security). If it says "it is a link; remove it", something has put a link where the box's own folder was: remove the link, not what it leads to.
+
 **The shim exits at once with a hypervisor error.** On Windows, enable *Windows Hypervisor Platform* in Windows features and reboot. Check that virtualization is enabled in firmware (Task Manager → Performance → CPU → *Virtualization: Enabled*).
 
 **The guest isn't found, or Elpis uses sbx.** The guest isn't beside `elpis-shim.exe`. Run `./scripts/build-guest.sh --install` after `cargo build --release`, or point `ELPIS_KERNEL` and `ELPIS_ROOTFS` at the files. A fresh `cargo clean` removes them too.

@@ -1,10 +1,12 @@
 //! Windows: Win32 calls for processes, files, credentials and the console.
 
+mod appcontainer;
 pub mod console;
 pub mod pipe;
 pub mod secrets;
 mod share_files;
 
+pub use appcontainer::{Process, contained, forget_container, start_contained};
 pub use share_files::{ShareOpener, ask_for_share};
 
 use super::ProcessSample;
@@ -217,10 +219,17 @@ fn tie_to_this_process(pid: u32) -> std::io::Result<()> {
     use std::sync::OnceLock;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS, JobObjectBasicUIRestrictions,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
+    // An app container doesn't keep a process from the clipboard, where people have passwords; a job can
+    let keep_from_clipboard = |job: usize, keep: bool| {
+        let limits = JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: if keep { JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD } else { 0 } };
+        // SAFETY: a job that is never closed, and the structure this kind of limit has
+        unsafe { SetInformationJobObject(job as _, JobObjectBasicUIRestrictions, &limits as *const _ as _, size_of_val(&limits) as u32) };
+    };
     static JOB: OnceLock<usize> = OnceLock::new();
     let job = *JOB.get_or_init(|| {
         // SAFETY: plain Win32 calls; the handle is kept (never closed) for the life of the process
@@ -235,6 +244,7 @@ fn tie_to_this_process(pid: u32) -> std::io::Result<()> {
                     &info as *const _ as _,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
+                keep_from_clipboard(job as usize, true);
             }
             job as usize
         }
@@ -248,7 +258,12 @@ fn tie_to_this_process(pid: u32) -> std::io::Result<()> {
         if process.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        let ok = AssignProcessToJobObject(job as _, process);
+        let mut ok = AssignProcessToJobObject(job as _, process);
+        if ok == 0 {
+            // Some programs that start us put what we start in a job that allows none with such limits below it
+            keep_from_clipboard(job, false);
+            ok = AssignProcessToJobObject(job as _, process);
+        }
         let err = std::io::Error::last_os_error();
         CloseHandle(process);
         if ok == 0 { Err(err) } else { Ok(()) }

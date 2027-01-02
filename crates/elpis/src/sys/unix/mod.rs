@@ -122,7 +122,7 @@ impl Leash {
 pub struct ShareOpener;
 
 impl ShareOpener {
-    pub fn new(_name: &str, _shares: &[crate::shares::Share]) -> io::Result<ShareOpener> {
+    pub fn new(_name: &str, _shares: &[crate::shares::Share], _container: &str) -> io::Result<ShareOpener> {
         Ok(ShareOpener)
     }
 
@@ -134,6 +134,9 @@ impl ShareOpener {
         Ok(())
     }
 }
+
+/// Nothing to do: the VM's process confines itself, and that ends with it.
+pub fn forget_container(_container: &str) {}
 
 /// An absolute path. The guest's own look the same, so ask only about those that came from the engine.
 pub fn is_host_path(s: &str) -> bool {

@@ -11,15 +11,11 @@ use std::time::Duration;
 
 const SKIP: [&str; 8] = ["time", "level", "msg", "version", "trace_id", "namespace", "runtime", "component"];
 
-pub async fn follow(pipe_name: String, level: ShimLog, log: Log) {
-    let open = async {
-        let address = pipe::address(&pipe_name)?;
-        std::io::Result::Ok((pipe::connect(&address, Duration::from_secs(30)).await?, address))
-    };
-    let (stream, address) = match open.await {
-        Ok(open) => open,
+pub async fn follow(address: String, level: ShimLog, log: Log) {
+    let stream = match pipe::connect(&address, Duration::from_secs(30)).await {
+        Ok(stream) => stream,
         Err(e) => {
-            log.line("shim", Color::Yellow, &format!("could not open log pipe {pipe_name}: {e}"));
+            log.line("shim", Color::Yellow, &format!("could not open log pipe {address}: {e}"));
             return;
         }
     };

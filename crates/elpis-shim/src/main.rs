@@ -98,18 +98,32 @@ fn start(args: &Args) -> Result<()> {
     host::keep_handles_to_ourselves()?;
     let mut serve_args: Vec<String> = args.raw.iter().filter(|a| *a != "start").cloned().collect();
     serve_args.push("serve".into());
-    let mut server = std::process::Command::new(std::env::current_exe()?);
-    server.args(&serve_args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    elpis::sys::no_window(&mut server);
-    let mut child = server.spawn().context("starting the shim server")?;
-    let mut line = String::new();
-    std::io::BufReader::new(child.stdout.take().context("no stdout")?).read_line(&mut line)?;
-    let Some(address) = line.trim().strip_prefix("READY ") else {
+    let bundle = std::env::current_dir()?;
+    let sockets = vm::Sockets::of(&bundle)?;
+    host::renew_folder(&bundle.join("vm")).context("emptying the bundle's vm folder")?;
+    let mut how = confine::Confinement::asked();
+    let (mut reply, pid) = loop {
+        let (said, stdout) = std::io::pipe()?;
+        let mut child = host::start(&serve_args, Some(stdout), &how, || confine::own_files(&bundle, &sockets)).context("starting the shim server")?;
+        let mut line = String::new();
+        std::io::BufReader::new(said).read_line(&mut line)?;
+        if let Some(reply) = line.strip_prefix("READY ") {
+            break (serde_json::from_str::<serde_json::Value>(reply)?, child.id());
+        }
+        // It ends when it has closed its stdout, unless it said something else
+        if line.is_empty()
+            && let Some(other) = how.instead(child.wait()?)
+        {
+            how = other;
+            continue;
+        }
         let _ = child.kill();
         bail!("the shim server didn't start (said {:?}); see shim.log in the bundle's vm folder", line.trim());
     };
-    // The pid is our addition: once we have exited, the engine can't tell on every OS which process we started
-    print!("{}", serde_json::json!({ "version": 3, "address": address, "protocol": "ttrpc", "pid": child.id() }));
+    // Our additions: the pid, since once we have exited the engine can't tell on every OS which process we started, and
+    // where the log is, which isn't the usual place when the server is confined
+    (reply["version"], reply["protocol"], reply["pid"]) = (3.into(), "ttrpc".into(), pid.into());
+    print!("{reply}");
     std::io::stdout().flush()?;
     Ok(())
 }
@@ -260,16 +274,16 @@ fn serve(args: Args) -> Result<()> {
     let (state, sockets) = (bundle.join("vm"), vm::Sockets::of(&bundle)?);
     std::fs::create_dir_all(&state)?;
     // Our pipes are in a folder every box's are in, so they are made before we lose the right to
-    let log_pipe = elpis::pipe::bind(&format!("containerd-shim-{}-{}-log", args.namespace, args.id));
+    let log_pipe = elpis::pipe::bind(&format!("containerd-shim-{}-{}-log", args.namespace, args.id)).ok();
     let name = format!("elpis-shim-{}-{}", args.namespace, args.id);
-    let address = elpis::pipe::address(&name)?;
-    let server = elpis::pipe::bind(&name).with_context(|| format!("creating {address}"))?;
+    let server = elpis::pipe::bind(&name).with_context(|| format!("creating the pipe {name}"))?;
+    let (address, log_address) = (server.address(), log_pipe.as_ref().map(elpis::pipe::Bound::address));
     // Before there is any other thread: only this one and those it starts are confined
     let unconfined = host::confine(|| confine::for_box(&bundle, &sockets))?;
     host::end_with_owner();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
-        let log = logger(log_pipe.ok(), &state);
+        let log = logger(log_pipe, &state);
         if let Some(warning) = unconfined {
             log.warn(&warning, &[]);
         }
@@ -286,7 +300,7 @@ fn serve(args: Args) -> Result<()> {
             process: Mutex::new(serde_json::Value::Null),
         });
         let mut server = server.listen().with_context(|| format!("creating {address}"))?;
-        println!("READY {address}");
+        println!("READY {}", serde_json::json!({ "address": address, "log": log_address }));
         std::io::stdout().flush()?;
         shim.log.info("shim serving", &[("address", address.clone()), ("pid", std::process::id().to_string())]);
         loop {
