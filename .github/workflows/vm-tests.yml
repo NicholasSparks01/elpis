@@ -1,8 +1,8 @@
 name: VM tests
 
 # Boots real VMs. On Linux, whose runners at GitHub have KVM: on pull requests that could change how a box runs, on main,
-# and by hand from the Actions tab. On Windows only by hand, as it takes a machine with Windows Hypervisor Platform, which
-# GitHub's don't have: register a self-hosted runner with the labels below, with Docker for the guest build.
+# and by hand from the Actions tab. On Windows only by hand, on a self-hosted runner with the labels below, and with Docker for
+# the guest build. GitHub's Windows runners can run boxes too (release.yml does), but would need the guest from the Linux job.
 #
 # Don't make this a required check: a pull request that it skips would wait for it forever.
 

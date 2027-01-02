@@ -46,7 +46,7 @@ Changes that affect booting, networking, disks or the guest can't be covered by 
 `.github/workflows/release.yml` builds the downloads. To make a release:
 
 1. Set the version in `Cargo.toml` (`[workspace.package]`), build so that `Cargo.lock` follows, and merge that.
-2. Run the **Release** workflow from the Actions tab on `main`. It builds and tests the packages without releasing anything. Run a box from its Windows package on a real PC: GitHub's Windows runners can't.
+2. Run the **Release** workflow from the Actions tab on `main`. It builds and tests the packages without releasing anything. It also runs a box from each. Run one from its Windows package on a PC of your own too: GitHub's runners have Windows Server.
 3. Push the tag `vX.Y.Z`. The workflow builds again and makes a **draft** release with the packages, the guest's sources, `SHA256SUMS` and a build attestation.
 4. Try the draft's packages, then publish it. Never publish one without its `guest-sources` file: the licences of the guest's programs require it.
 
