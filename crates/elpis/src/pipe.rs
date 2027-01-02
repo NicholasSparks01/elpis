@@ -22,8 +22,8 @@ mod tests {
             got
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let listener = listen(&name).unwrap();
-        assert!(listen(&name).is_err(), "the name is taken");
+        let listener = listen(&name, &name).unwrap();
+        assert!(listen(&name, &name).is_err(), "the name is taken");
         let mut server = listener.accept_one().await.unwrap();
         let mut got = [0u8; 5];
         server.read_exact(&mut got).await.unwrap();
@@ -33,7 +33,7 @@ mod tests {
         drop(server);
         // On Windows the runtime lets go of it a moment later
         let start = std::time::Instant::now();
-        while let Err(e) = listen(&name) {
+        while let Err(e) = listen(&name, &name) {
             assert!(start.elapsed() < Duration::from_secs(5), "the name isn't free again: {e}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -44,7 +44,7 @@ mod tests {
     async fn a_listener_can_serve_several_clients_at_once() {
         use std::io::{Read, Write};
         let name = format!("elpis-test-many-{}", std::process::id());
-        let mut listener = listen(&name).unwrap();
+        let mut listener = listen(&name, &name).unwrap();
         let clients: Vec<_> = (0..3u8)
             .map(|n| {
                 let at = address(&name).unwrap();

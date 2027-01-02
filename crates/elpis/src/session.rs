@@ -5,7 +5,7 @@ use crate::exec::Execs;
 use crate::lifecycle::{BoxState, Lifecycle};
 use crate::log::{Color, Log};
 use crate::pb::{self, Fields, Pb};
-use crate::shares::{PIPE_VAR, Share};
+use crate::shares::{FILES_VAR, PIPE_VAR, Share};
 use crate::ttrpc::Client;
 use crate::unixsock::Listener;
 use crate::{TASK_SERVICE, events, hostports, pipe, shimlog, stdio, sys};
@@ -99,17 +99,32 @@ impl Config {
         Ok(format!("elpis-shares-{}-{}-{:016x}", self.namespace, self.id, u64::from_ne_bytes(random)))
     }
 
+    /// What the VM's process is confined in.
+    fn container(&self) -> String {
+        container(&self.namespace, &self.id)
+    }
+
     /// Where containerd's shims serve their log.
     fn log_pipe(&self) -> String {
         format!("containerd-shim-{}-{}-log", self.namespace, self.id)
     }
 }
 
+/// Names the container that elpis-shim starts a box's VM in, on an OS that has such a thing. Without it, as when sbx
+/// starts the shim, the VM's process isn't confined there: it couldn't open pipes that weren't made for it.
+pub const CONTAINER_VAR: &str = "ELPIS_CONTAINER";
+
+/// The container of a box: one for each, for they must not reach each other.
+pub(crate) fn container(namespace: &str, id: &str) -> String {
+    format!("{namespace}-{id}")
+}
+
 /// The shim's own sockets: the one vminitd connects to, and the one for stdio streams.
 pub const SHIM_SOCKETS: [&str; 2] = ["run_vminitd.sock", "streaming.sock"];
 
-/// Removes what a run that has ended may have left of its pipes and sockets.
-fn remove_leftovers(work: &Path, pipes: &[String]) {
+/// Removes what a run that has ended may have left of its pipes, sockets and container.
+fn remove_leftovers(work: &Path, pipes: &[String], container: &str) {
+    sys::forget_container(container);
     for address in pipes.iter().filter_map(|name| pipe::address(name).ok()) {
         pipe::remove(&address);
     }
@@ -122,7 +137,8 @@ fn remove_leftovers(work: &Path, pipes: &[String]) {
 pub(crate) fn remove_traces(work: &Path) {
     let _ = crate::lifecycle::recover(work);
     let name = work.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    remove_leftovers(work, &Config::new(work, name.clone(), name).in_own_namespace().pipes());
+    let config = Config::new(work, name.clone(), name).in_own_namespace();
+    remove_leftovers(work, &config.pipes(), &config.container());
 }
 
 /// Removes the sockets of a shim that has ended: libkrun ends its process without cleaning up.
@@ -226,7 +242,7 @@ impl Session {
         // The shim starts in the bundle, where a path relative to here would name something else
         let shim = std::path::absolute(&config.shim).unwrap_or_default();
         let config = Config { work: work.clone(), shim, ..config }.in_own_namespace();
-        let pipes = config.pipes();
+        let (pipes, container) = (config.pipes(), config.container());
         let (spec, rootfs) = (config.spec(), config.work.join("rootfs.json"));
         if !spec.exists() || !rootfs.exists() {
             bail!("missing {} or {}; make the box with `elpis create` or `run`", spec.display(), rootfs.display());
@@ -245,7 +261,7 @@ impl Session {
                 Ok(session)
             }
             Err(e) => {
-                remove_leftovers(&work, &pipes);
+                remove_leftovers(&work, &pipes, &container);
                 lifecycle.fail(&format!("{e:#}"));
                 Err(e)
             }
@@ -316,10 +332,16 @@ impl Session {
 
         // The files of the shared folders, which the engine opens where the VM's process can do without that right
         let shares = if krun { Share::of_spec(&serde_json::from_slice(&std::fs::read(&spec)?)?)? } else { Vec::new() };
-        let mut shares = sys::ShareOpener::new(&config.share_pipe()?, &shares).context("opening the shared folders")?;
+        let one_file: Vec<&str> = shares.iter().filter(|s| s.file.is_some()).map(|s| &*s.tag).collect();
+        let mut told = vec![(FILES_VAR, one_file.join(","))];
+        if krun {
+            told.push((CONTAINER_VAR, config.container()));
+        }
+        let mut shares = sys::ShareOpener::new(&config.share_pipe()?, &shares, &config.container()).context("opening the shared folders")?;
+        told.extend(shares.address().map(|address| (PIPE_VAR, address.to_owned())));
 
         let events_path = events_path.to_string_lossy().into_owned();
-        let (address, shim_pid, leash) = launch_shim(&config, &events_path, shares.address(), &log).await?;
+        let (Shim { address, log: log_pipe, pid: shim_pid }, leash) = launch_shim(&config, &events_path, told, &log).await?;
         shares.serve(shim_pid).context("answering the shim about shared folders")?;
         // Lets `elpis exec BOX` find the running box (removed again on stop)
         let _ = std::fs::write(
@@ -328,7 +350,8 @@ impl Session {
         );
 
         // Read even when off (the lines are dropped): an unread log pipe stalls the shim
-        tokio::spawn(shimlog::follow(config.log_pipe(), config.shim_log, log.clone()));
+        let log_pipe = log_pipe.map_or_else(|| pipe::address(&config.log_pipe()), Ok)?;
+        tokio::spawn(shimlog::follow(log_pipe, config.shim_log, log.clone()));
 
         let client = Client::connect(&address, &config.namespace).await?;
         let execs = Execs::new(client.clone(), &config.id, &spec, "", &log)?;
@@ -395,8 +418,8 @@ impl Session {
         }
         if config.stdio {
             let [stdout_pipe, stderr_pipe] = config.stdio_pipes();
-            stdio::serve(&stdout_pipe, "ctr".into(), Color::Cyan, &self.log)?;
-            stdio::serve(&stderr_pipe, "ctr".into(), Color::DarkCyan, &self.log)?;
+            stdio::serve(&stdout_pipe, &config.container(), "ctr".into(), Color::Cyan, &self.log)?;
+            stdio::serve(&stderr_pipe, &config.container(), "ctr".into(), Color::DarkCyan, &self.log)?;
             create = create.str(6, &pipe::address(&stdout_pipe)?).str(7, &pipe::address(&stderr_pipe)?);
         }
 
@@ -528,9 +551,9 @@ impl Session {
         }
         self.teardown().await;
         self.lifecycle.set(BoxState::Stopped, None);
-        let (work, pipes) = (self.config.work.clone(), self.config.pipes());
+        let (work, pipes, container) = (self.config.work.clone(), self.config.pipes(), self.config.container());
         drop(self); // closes our sockets
-        remove_leftovers(&work, &pipes);
+        remove_leftovers(&work, &pipes, &container);
     }
 
     /// Clean up the way containerd does: Delete, Shutdown, then make sure the shim process is gone.
@@ -579,7 +602,16 @@ pub fn running(work: &Path) -> Option<(String, String, String)> {
     Some((v["address"].as_str()?.to_owned(), v["id"].as_str()?.to_owned(), v["namespace"].as_str()?.to_owned()))
 }
 
-async fn launch_shim(config: &Config, events_path: &str, share_pipe: Option<&str>, log: &Log) -> Result<(String, Option<u32>, sys::Leash)> {
+/// A shim that was started.
+struct Shim {
+    address: String,
+    /// Where it serves its log, if it says: not where containerd expects it, when its process is confined
+    log: Option<String>,
+    pid: Option<u32>,
+}
+
+/// Starts the shim, with the variables `told` besides containerd's.
+async fn launch_shim(config: &Config, events_path: &str, told: Vec<(&str, String)>, log: &Log) -> Result<(Shim, sys::Leash)> {
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let state = config.work.join("state").to_string_lossy().into_owned();
     let mut args: Vec<&str> = Vec::new();
@@ -612,7 +644,8 @@ async fn launch_shim(config: &Config, events_path: &str, share_pipe: Option<&str
         .current_dir(config.bundle())
         .env_remove("GOMAXPROCS")
         .env_remove(PIPE_VAR)
-        .envs(share_pipe.map(|address| (PIPE_VAR, address)))
+        .env_remove(CONTAINER_VAR)
+        .envs(told)
         .env("TTRPC_ADDRESS", events_path)
         .env("GRPC_ADDRESS", GRPC_ADDRESS)
         .env("NAMESPACE", &config.namespace)
@@ -635,38 +668,40 @@ async fn launch_shim(config: &Config, events_path: &str, share_pipe: Option<&str
     if !output.status.success() {
         bail!("shim start failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr));
     }
-    let (address, protocol, told_pid) = parse_bootstrap(&output.stdout)?;
+    let (mut shim, protocol) = parse_bootstrap(&output.stdout)?;
     log.line(
         "run",
         Color::White,
-        &format!("launcher pid {launcher_pid} exited in {} ms; shim serving {protocol} on {address}", clock.elapsed().as_millis()),
+        &format!("launcher pid {launcher_pid} exited in {} ms; shim serving {protocol} on {}", clock.elapsed().as_millis(), shim.address),
     );
-    let shim_pid = told_pid.or_else(|| sys::find_child(launcher_pid, &shim_name));
+    shim.pid = shim.pid.or_else(|| sys::find_child(launcher_pid, &shim_name));
     // The shim (and the VM inside it) must not outlive us if we're killed or our window is closed
-    let who = shim_pid.map_or_else(|| "the shim".to_owned(), |pid| format!("shim pid {pid}"));
-    match leash.hold(shim_pid) {
+    let who = shim.pid.map_or_else(|| "the shim".to_owned(), |pid| format!("shim pid {pid}"));
+    match leash.hold(shim.pid) {
         Ok(()) => log.line("run", Color::Gray, &format!("{who} will end with this process")),
         Err(e) => log.line("run", Color::Yellow, &format!("couldn't tie {who} to this process ({e}); it may outlive us")),
     }
-    Ok((address, shim_pid, leash))
+    Ok((shim, leash))
 }
 
-/// The shim's reply to "start": protobuf (version, address, protocol), or JSON in older shims and ours, which adds its pid.
-fn parse_bootstrap(data: &[u8]) -> Result<(String, String, Option<u32>)> {
+/// The shim's reply to "start": protobuf (version, address, protocol), or JSON in older shims and ours, which adds its pid
+/// and where its log is. Returns the protocol too.
+fn parse_bootstrap(data: &[u8]) -> Result<(Shim, String)> {
     let text = String::from_utf8_lossy(data);
     let text = text.trim();
     if text.starts_with('{') {
         let j: serde_json::Value = serde_json::from_str(text)?;
         let address = j["address"].as_str().context("bootstrap has no address")?;
         let pid = j["pid"].as_u64().and_then(|p| p.try_into().ok());
-        return Ok((address.to_owned(), j["protocol"].as_str().unwrap_or("ttrpc").to_owned(), pid));
+        let shim = Shim { address: address.to_owned(), log: j["log"].as_str().map(str::to_owned), pid };
+        return Ok((shim, j["protocol"].as_str().unwrap_or("ttrpc").to_owned()));
     }
     let fields = pb::parse(data)?;
     let address = fields.str(2);
     if address.is_empty() {
         bail!("shim start printed no address: {text}");
     }
-    Ok((address, fields.str(3), None))
+    Ok((Shim { address, log: None, pid: None }, fields.str(3)))
 }
 
 async fn wait_for_exit(pid: u32, limit: Duration) -> bool {
@@ -698,7 +733,7 @@ mod tests {
         let (ours, theirs) = (pipe::address(&pipes(&a)[0]).unwrap(), pipe::address(&pipes(&b)[0]).unwrap());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let _running = pipe::listen(&pipes(&b)[0]).unwrap();
+            let _running = pipe::listen(&pipes(&b)[0], "b").unwrap();
             assert_ne!(ours, theirs);
             remove_traces(&a);
             pipe::connect(&theirs, Duration::ZERO).await.expect("the other box's pipe is gone");

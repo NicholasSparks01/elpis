@@ -4,6 +4,7 @@
 //!   elpis-shim mkfs erofs LAYER.tar OUT.erofs     an OCI layer tar → an erofs image (whiteouts as overlayfs)
 //!   elpis-shim mkfs ext4 DISK.img LABEL           format an existing (sparse) disk file as journaled ext4
 
+use crate::confine::{Allowed, Confinement};
 use crate::vm::{self, Disk};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -58,23 +59,19 @@ fn sparse_file(path: &Path, len: u64) -> Result<()> {
 /// Boots the tools VM in a child process (`mkfs-vm`) and checks the result line it prints on the console.
 fn in_vm(args: &[String], disks: &[Disk], near: &Path) -> Result<()> {
     let console = PathBuf::from(format!("{}.mkfs-console.log", near.display()));
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.arg("mkfs-vm").arg(&console).arg(disks.len().to_string());
+    let text_of = |path: &Path| path.to_str().map(str::to_owned).with_context(|| format!("{} isn't Unicode", path.display()));
+    let mut command = vec!["mkfs-vm".into(), text_of(&console)?, disks.len().to_string()];
     for d in disks {
-        cmd.arg(if d.read_only { "ro" } else { "rw" }).arg(&d.path);
+        command.extend([if d.read_only { "ro" } else { "rw" }.into(), text_of(&d.path)?]);
     }
-    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-    elpis::sys::no_window(&mut cmd);
+    command.extend_from_slice(args);
     crate::host::keep_handles_to_ourselves()?;
-    let mut child = cmd.spawn().context("starting the tools VM")?;
-    let clock = std::time::Instant::now();
-    while child.try_wait()?.is_none() {
-        if clock.elapsed() > Duration::from_secs(30 * 60) {
-            let _ = child.kill();
-            bail!("the tools VM didn't finish in 30 minutes");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // There before the process is, which may be let in to this file but not make it
+    std::fs::File::create(&console).with_context(|| format!("creating {}", console.display()))?;
+    let container = format!("mkfs {}", near.display());
+    let ran = run_confined(&command, Confinement::In(container.clone()), || crate::confine::for_tool(disks, &console));
+    elpis::sys::forget_container(&container);
+    ran?;
     let text = std::fs::read_to_string(&console).unwrap_or_default();
     let _ = std::fs::remove_file(&console);
     match text.lines().rev().find_map(|l| l.split_once("ELPIS-MKFS: ").map(|(_, rest)| rest.trim())) {
@@ -85,6 +82,23 @@ fn in_vm(args: &[String], disks: &[Disk], near: &Path) -> Result<()> {
             bail!("the tools VM gave no result (console ends: {tail:?})")
         }
     }
+}
+
+/// Runs the tools VM's process to its end.
+fn run_confined(command: &[String], how: Confinement, allowed: impl Fn() -> Allowed) -> Result<()> {
+    let mut child = crate::host::start(command, None, &how, &allowed).context("starting the tools VM")?;
+    let clock = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if clock.elapsed() > Duration::from_secs(30 * 60) {
+            let _ = child.kill();
+            bail!("the tools VM didn't finish in 30 minutes");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    how.instead(status).map_or(Ok(()), |other| run_confined(command, other, allowed))
 }
 
 /// `elpis-shim mkfs-vm CONSOLE N ro|rw DISK… ARGS…` (internal): runs the tools VM in this process.

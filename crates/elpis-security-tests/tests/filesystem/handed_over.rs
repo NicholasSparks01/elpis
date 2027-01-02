@@ -46,14 +46,14 @@ fn in_root(name: &str) -> NameIn<'_> {
 fn opener(shares: &[Share], process: u32) -> ShareOpener {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let name = format!("elpis-test-shares-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    let mut opener = ShareOpener::new(&name, shares).unwrap();
+    let mut opener = ShareOpener::new(&name, shares, &name).unwrap();
     opener.serve(Some(process)).unwrap();
     opener
 }
 
 /// A share of `dir`, and the files in it as its box's process gets them.
 fn share(dir: &Path, read_only: bool) -> (ShareOpener, Arc<dyn ShareFiles>) {
-    let opener = opener(&[Share { tag: "s".into(), path: dir.into(), read_only }], std::process::id());
+    let opener = opener(&[Share { tag: "s".into(), path: dir.into(), read_only, file: None }], std::process::id());
     let files = ask_for_share(opener.address().unwrap(), "s").unwrap();
     (opener, files)
 }
@@ -252,7 +252,7 @@ fn rights_that_no_box_needs_are_refused() {
 #[test]
 fn only_the_boxs_own_process_is_answered() {
     let dir = temp_dir("another");
-    let shares = [Share { tag: "s".into(), path: dir.to_path_buf(), read_only: false }];
+    let shares = [Share { tag: "s".into(), path: dir.to_path_buf(), read_only: false, file: None }];
     // Waits for input that never comes
     let mut child = std::process::Command::new("cmd").args(["/C", "pause"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
     let opener = opener(&shares, child.id());
@@ -267,7 +267,7 @@ fn only_the_boxs_own_process_is_answered() {
 fn a_share_is_known_by_its_tag_and_given_once() {
     let (a, b) = (temp_dir("tag-a"), temp_dir("tag-b"));
     std::fs::write(b.join("only-b"), "").unwrap();
-    let shares = [("a", &a), ("b", &b)].map(|(tag, dir)| Share { tag: tag.into(), path: dir.to_path_buf(), read_only: false });
+    let shares = [("a", &a), ("b", &b)].map(|(tag, dir)| Share { tag: tag.into(), path: dir.to_path_buf(), read_only: false, file: None });
     let opener = opener(&shares, std::process::id());
     let address = opener.address().unwrap();
     assert!(ask_for_share(address, "c").is_err() && ask_for_share(address, "").is_err(), "a share that isn't there");
@@ -287,7 +287,7 @@ fn a_share_is_known_by_its_tag_and_given_once() {
 #[test]
 fn nonsense_ends_the_connection_and_nothing_else() {
     let dir = temp_dir("nonsense");
-    let shares = ["a", "b", "c", "d", "e"].map(|tag| Share { tag: tag.into(), path: dir.to_path_buf(), read_only: false });
+    let shares = ["a", "b", "c", "d", "e"].map(|tag| Share { tag: tag.into(), path: dir.to_path_buf(), read_only: false, file: None });
     let opener = opener(&shares, std::process::id());
     let message = |bytes: &[u8]| [&(bytes.len() as u32).to_le_bytes()[..], bytes].concat();
     let huge = u32::MAX.to_le_bytes().to_vec();

@@ -32,6 +32,7 @@ cargo clippy --release --locked
 | `crates/elpis/src/policy.rs` | Egress policy; host (172.17.0.0) access is opt-in |
 | `crates/elpis/src/credproxy.rs`, `oauth.rs`, `credgrants.rs`, `secrets.rs` | TLS-intercepting proxy for API keys and subscription sign-ins; sign-in tokens (kept under `proxy\sign-ins`, swapped for placeholders); which boxes may use which (`credential-grants.json`); stored keys (`elpis/SERVICE` in Credential Manager or the Linux keyring, `sys/linux/secrets.rs`) |
 | `crates/elpis/src/workdir.rs`, `boxfile.rs`, `kits.rs`, `registry.rs`, `mkfs.rs` | Boxes, templates, kit setup, image pulls, erofs/ext4 creation |
+| `crates/elpis/src/sys/windows/appcontainer.rs` | Starts the VM's process on Windows without your rights: its container, and the files it is let in to (`docs/vmm.md`) |
 | `crates/elpis/src/shares.rs`, `sys/windows/share_files.rs` | The folders a box shares, as its spec has them; on Windows, opening their files for the shim and checking what it asks (`docs/vmm.md`) |
 | `crates/elpis/src/ttrpc.rs`, `pb.rs`, `events.rs`, `exec.rs`, `stdio.rs` | ttrpc client, protobuf, event socket, exec/TTY, stdio, and the pipes they use (`pipe.rs`) |
 | `crates/elpis/src/sys/` | Everything that depends on the host's OS: `windows/`, `unix/` (shared by every Unix), `linux.rs`. No other file in `elpis`, `elpis-cli` or the shim (outside its `host/`) may have an OS `cfg` or call an OS API (a test checks) |
@@ -52,7 +53,7 @@ cargo clippy --release --locked
 - **Names.** "nerdbox" means upstream containerd/nerdbox only: `io.containerd.nerdbox.*` annotations, `nerdbox.services.*`, `containerd-shim-nerdbox-v1`, sbx's `nerdbox-kernel`/`nerdbox-rootfs` files. Everything of ours is `elpis` / `ELPIS_*`.
 - **Attribution.** Code ported from containerd/nerdbox or libkrun says so in a comment and is covered in `NOTICE`.
 - **libkrun changes** are new or updated patches in `patches/libkrun/` with a description of the problem; keep them small and upstreamable.
-- **Security-sensitive areas:** `netstack.rs`, `policy.rs`, `credproxy.rs`, `oauth.rs`, `credgrants.rs`, `secrets.rs`, `sys/windows/share_files.rs`, the shim's device setup, the libkrun patches. Prefer secure defaults, add tests, and update `docs/security.md` when behaviour changes.
+- **Security-sensitive areas:** `netstack.rs`, `policy.rs`, `credproxy.rs`, `oauth.rs`, `credgrants.rs`, `secrets.rs`, `sys/windows/share_files.rs`, `sys/windows/appcontainer.rs`, the shim's device setup, the libkrun patches. Prefer secure defaults, add tests, and update `docs/security.md` when behaviour changes.
 - **Docs move with code.** A changed command, option, default, file or env var updates `README.md` / `docs/` in the same change.
 - **The docs are checked.** `python scripts/make-wiki.py --check` (in CI) fails when a doc isn't in `PAGES` there, or a link between docs doesn't resolve to a real heading. A new `elpis` command must appear in `docs/cli.md` (a test in `elpis-cli`).
 - No personal data (names, e-mails, user paths, box names) in code, docs or tests. Use `C:\Users\me\...`, `mybox`.
@@ -70,7 +71,8 @@ cargo clippy --release --locked
 - In the guest build, glibc tools need `libgcc_s` copied in.
 - Never boot two VMs on the same box folder. On Linux the shim's file locks on the disks are what prevents it.
 - On a Unix host every absolute path looks like a host path: in `setup.rs`, turn host binds into shares before adding binds of the guest's own paths.
-- On Linux the shim can open only what `confine.rs` lists, and only threads started after `host::confine` are confined: start none before it. A "permission denied" from the shim alone usually means a path is missing there.
+- The shim can open only what `confine.rs` lists (on Windows, without the shares). On Linux only threads started after `host::confine` are confined: start none before it. A "permission denied" from the shim alone usually means a path is missing there.
+- On Windows a pipe that the VM's process opens must be made for its container (`pipe::listen(name, container)`), and one that it makes isn't at `\\.\pipe\NAME` for others: use `Bound::address`.
 - libkrun clears the shim's umask when a share is mounted, and ends the process without cleaning up (`_exit`).
 
 ## Verifying VM-level changes

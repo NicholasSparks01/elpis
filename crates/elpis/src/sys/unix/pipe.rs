@@ -41,14 +41,20 @@ pub fn bind(name: &str) -> io::Result<Bound> {
 }
 
 impl Bound {
+    /// Where others find it.
+    pub fn address(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
     pub fn listen(self) -> io::Result<Listener> {
         self.socket.set_nonblocking(true)?;
         Ok(Listener { socket: UnixListener::from_std(self.socket)?, path: self.path })
     }
 }
 
-/// A pipe that exists from now on; fails if there already is one called `name`.
-pub fn listen(name: &str) -> io::Result<Listener> {
+/// A pipe that exists from now on; fails if there already is one called `name`. Every process of this user can open it,
+/// the box's own too.
+pub fn listen(name: &str, _container: &str) -> io::Result<Listener> {
     bind(name)?.listen()
 }
 
@@ -113,8 +119,8 @@ mod tests {
         let path = address(&name).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap()); // leaves its file, as a killed process does
         assert!(std::fs::exists(&path).unwrap());
-        let live = listen(&name).unwrap();
-        assert_eq!(listen(&name).err().unwrap().kind(), io::ErrorKind::AddrInUse);
+        let live = listen(&name, "").unwrap();
+        assert_eq!(listen(&name, "").err().unwrap().kind(), io::ErrorKind::AddrInUse);
         drop(live);
         assert!(!std::fs::exists(&path).unwrap());
     }

@@ -5,6 +5,7 @@
 //! The shim connects to a pipe once per share and asks as libkrun's [`ShareFiles`]; the engine answers with libkrun's
 //! own [`LocalFiles`], after [`Guard`] has checked the request. An open file is duplicated into the shim's process.
 
+use super::appcontainer::PipeSecurity;
 use crate::shares::Share;
 use krun_devices::virtio::fs::share_files::{KnownFile, LocalFiles, NameIn, OpenFlags, RenameMode, ShareFiles};
 use std::collections::HashSet;
@@ -340,6 +341,7 @@ fn answer(result: io::Result<(u64, bool)>) -> [u8; ANSWER] {
 /// Opens the files of a box's shares for its shim, until it is dropped or the shim ends.
 pub struct ShareOpener {
     address: String,
+    security: Arc<PipeSecurity>,
     /// What the shim's first connection gets
     first: Option<OwnedHandle>,
     shares: Option<Vec<(String, Guard)>>,
@@ -347,13 +349,14 @@ pub struct ShareOpener {
 }
 
 impl ShareOpener {
-    /// For a shim that is yet to be started. The pipe is there from now on, but answers only once [`Self::serve`] says to whom.
-    pub fn new(name: &str, shares: &[Share]) -> io::Result<ShareOpener> {
-        let address = super::pipe::address(name)?;
-        let first = instance(&address, FILE_FLAG_FIRST_PIPE_INSTANCE)?;
+    /// For a shim that is yet to be started, in `container`. The pipe is there from now on, but answers only once
+    /// [`Self::serve`] says to whom.
+    pub fn new(name: &str, shares: &[Share], container: &str) -> io::Result<ShareOpener> {
+        let (address, security) = (super::pipe::address(name)?, PipeSecurity::of(container)?);
+        let first = instance(&address, FILE_FLAG_FIRST_PIPE_INSTANCE, &security)?;
         let open = |s: &Share| Ok((s.tag.clone(), Guard::new(s).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", s.path.display())))?));
         let shares = shares.iter().map(open).collect::<io::Result<_>>()?;
-        Ok(ShareOpener { address, first: Some(first), shares: Some(shares), stopped: Arc::default() })
+        Ok(ShareOpener { address, security: Arc::new(security), first: Some(first), shares: Some(shares), stopped: Arc::default() })
     }
 
     /// Where the shim finds us, if there is anything to ask for.
@@ -377,7 +380,7 @@ impl ShareOpener {
         let (Some(mut pipe), Some(shares)) = (self.first.take(), self.shares.take()) else { return Ok(()) };
         // Each goes to the connection that asks for it, and there is one of those per share
         let shares = Arc::new(Mutex::new(shares));
-        let (address, stopped) = (self.address.clone(), self.stopped.clone());
+        let (address, security, stopped) = (self.address.clone(), self.security.clone(), self.stopped.clone());
         std::thread::Builder::new().name("shares".into()).spawn(move || {
             loop {
                 let connected = accept(&pipe);
@@ -385,7 +388,7 @@ impl ShareOpener {
                     return;
                 }
                 // One more instance before this one is used, so the name never goes away
-                let Ok(next) = instance(&address, 0) else { return };
+                let Ok(next) = instance(&address, 0, &security) else { return };
                 let pipe = std::mem::replace(&mut pipe, next);
                 if connected.is_ok() && client(&pipe) == Some(pid) {
                     let (shim, shares) = (shim.clone(), shares.clone());
@@ -406,11 +409,11 @@ impl Drop for ShareOpener {
     }
 }
 
-fn instance(address: &str, first: u32) -> io::Result<OwnedHandle> {
+fn instance(address: &str, first: u32, security: &PipeSecurity) -> io::Result<OwnedHandle> {
     let name: Vec<u16> = OsStr::new(address).encode_wide().chain([0]).collect();
     let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-    // SAFETY: a terminated name, and default security
-    let pipe = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | first, mode, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, std::ptr::null()) };
+    // SAFETY: a terminated name, and security that lives through the call
+    let pipe = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | first, mode, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, security.as_ptr()) };
     if pipe == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -600,7 +603,7 @@ mod tests {
     #[test]
     fn what_was_opened_is_forgotten_before_it_fills_the_memory() {
         let dir = elpis_testdir::temp_dir("known");
-        let mut guard = Guard::new(&Share { tag: "t".into(), path: dir.to_path_buf(), read_only: false }).unwrap();
+        let mut guard = Guard::new(&Share { tag: "t".into(), path: dir.to_path_buf(), read_only: false, file: None }).unwrap();
         guard.known = (0..MAX_KNOWN as u64).collect();
         let look = OpenFlags { desired_access: FILE_READ_ATTRIBUTES, create_disposition: FILE_OPEN, create_options: FILE_SYNCHRONOUS_IO_NONALERT };
         guard.open(&look, |files, flags| files.open_path(Path::new(""), flags, true)).unwrap();

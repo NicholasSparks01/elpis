@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// sbx's annotation for folders shared from the host: a list of source, target and readOnly.
@@ -12,6 +13,9 @@ pub const POLICYBINDS: &str = "io.containerd.nerdbox.policybinds";
 /// Tells the shim where the engine opens the shares' files for it. Without it, the shim opens them itself.
 pub const PIPE_VAR: &str = "ELPIS_SHARE_PIPE";
 
+/// Tells a shim that may not look at the shares itself which of them are of a single file: their tags, with commas.
+pub const FILES_VAR: &str = "ELPIS_SHARED_FILES";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Share {
     /// The virtio-fs device's name
@@ -19,34 +23,39 @@ pub struct Share {
     /// A folder on the host
     pub path: PathBuf,
     pub read_only: bool,
+    /// The name in that folder, where only one file of it is meant
+    pub file: Option<String>,
 }
 
 impl Share {
-    /// What a mount in the spec shares, and for a single file, its name in that folder. None for a mount that isn't of
-    /// something on the host.
-    pub fn of(mount: &Value) -> Result<Option<(Share, Option<String>)>> {
+    /// What a mount in the spec shares. None for a mount that isn't of something on the host.
+    pub fn of(mount: &Value) -> Result<Option<Share>> {
         let source = mount["source"].as_str().unwrap_or_default();
         if mount["type"] != "bind" || !crate::sys::is_host_path(source) {
             return Ok(None);
         }
-        let meta = std::fs::metadata(source).with_context(|| format!("bind mount source {source}"))?;
         let hash = Sha256::digest(mount["destination"].as_str().unwrap_or_default().as_bytes());
         let tag = hash[..8].iter().fold(String::from("bind-"), |tag, b| tag + &format!("{b:02x}"));
         let read_only = mount["options"].as_array().is_some_and(|o| o.iter().any(|o| o == "ro"));
+        let is_folder = match (std::fs::metadata(source), std::env::var(FILES_VAR)) {
+            (Ok(meta), _) => meta.is_dir(),
+            (Err(e), Ok(files)) if e.kind() == ErrorKind::PermissionDenied => !files.split(',').any(|f| f == tag),
+            (Err(e), _) => return Err(e).with_context(|| format!("bind mount source {source}")),
+        };
         let source = Path::new(source);
-        let (path, file) = if meta.is_dir() {
+        let (path, file) = if is_folder {
             (source.to_path_buf(), None)
         } else {
             (source.parent().map(Path::to_path_buf).unwrap_or_default(), Some(source.file_name().unwrap_or_default().to_string_lossy().into_owned()))
         };
-        Ok(Some((Share { tag, path, read_only }, file)))
+        Ok(Some(Share { tag, path, read_only, file }))
     }
 
     /// Every share of a box.
     pub fn of_spec(spec: &Value) -> Result<Vec<Share>> {
         let binds = spec["annotations"][POLICYBINDS].as_str().map(policy_mounts).transpose()?.unwrap_or_default();
         let mounts = spec["mounts"].as_array().into_iter().flatten().chain(&binds);
-        mounts.filter_map(|m| Share::of(m).transpose()).map(|share| Ok(share?.0)).collect()
+        mounts.filter_map(|m| Share::of(m).transpose()).collect()
     }
 }
 
@@ -90,7 +99,7 @@ mod tests {
         let got: Vec<_> = shares.iter().map(|s| (s.path.as_path(), s.read_only)).collect();
         assert_eq!(got, [(file.parent().unwrap(), false), (ws.as_path(), true)]);
         assert!(shares.iter().all(|s| s.tag.len() == 21) && shares[0].tag != shares[1].tag, "{shares:?}");
-        assert_eq!(Share::of(&spec["mounts"][4]).unwrap().unwrap().1.as_deref(), Some("f.txt"));
+        assert_eq!(shares.iter().map(|s| s.file.as_deref()).collect::<Vec<_>>(), [Some("f.txt"), None]);
         assert_eq!(Share::of_spec(&json!({})).unwrap(), []);
         let gone = json!({ "mounts": [{ "type": "bind", "source": dir.join("gone"), "destination": "/x" }] });
         assert!(Share::of_spec(&gone).unwrap_err().to_string().contains("gone"));

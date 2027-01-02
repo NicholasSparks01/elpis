@@ -1,13 +1,14 @@
 //! Linux: libkrun runs the VM on KVM.
 
 use crate::Logger;
-use crate::confine::{Access, Allowed};
+use crate::confine::{Access, Allowed, Confinement};
 use anyhow::{Context, Result, bail};
 use krun::api::FsDevice;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, PipeWriter, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Allows as many open files as this user may have: libkrun keeps one open for every file the box has looked at in a
@@ -39,6 +40,18 @@ pub fn keep_handles_to_ourselves() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Makes sure the folder for what the last run left is there.
+pub fn renew_folder(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+/// Starts this program again, as the process for a VM. It confines itself ([`confine`]), so this does nothing about that.
+pub fn start(args: &[String], stdout: Option<PipeWriter>, _how: &Confinement, _allowed: impl Fn() -> Allowed) -> Result<Child> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(args).stdin(Stdio::null()).stdout(stdout.map_or_else(Stdio::null, Stdio::from)).stderr(Stdio::null());
+    Ok(command.spawn()?)
 }
 
 /// The descriptor of the pipe that says our owner is gone, if we were given one.
@@ -119,9 +132,12 @@ mod landlock {
             Access::Read => READ,
             Access::Write => WRITE,
             Access::Sockets => SOCKETS,
+            Access::Connect => 0,
         };
         let devices = [("/dev/kvm", DEVICE), ("/dev/urandom", READ_FILE)].map(|(path, access)| (Path::new(path), access));
-        for (path, access) in allowed.iter().map(|(p, a)| (p.as_path(), rights(*a))).chain(devices) {
+        // Connecting needs no rule, and there is none for it
+        let paths = allowed.iter().filter(|(_, a)| *a != Access::Connect).map(|(p, a)| (p.as_path(), rights(*a)));
+        for (path, access) in paths.chain(devices) {
             let file = match OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue, // whatever needs it will say so

@@ -68,7 +68,7 @@ elpis-shim implements the same contract in Rust, on libkrun 2.0's builder API:
 
 ### Shared folders on Windows
 
-The VM's process handles everything a guest sends, so it should need as few rights as possible. On Windows, the right to open files can't be limited to a shared folder without changing the permissions of your files. So the shim doesn't open them: the engine does, and duplicates the open handles into the shim's process. Reading, writing, listing and deleting then go straight to the file as before; only opening, creating, renaming and linking ask the engine, which adds about 0.02 ms to each. A box makes a few such requests for every file it opens, so work on many small files is the part that gets slower.
+The VM's process handles everything a guest sends, so it has as few rights as possible ([below](#confinement-on-windows)). On Windows, letting it open the files of a shared folder would take changing the permissions of your files. So the shim doesn't open them: the engine does, and duplicates the open handles into the shim's process. Reading, writing, listing and deleting then go straight to the file as before; only opening, creating, renaming and linking ask the engine, which adds about 0.02 ms to each. A box makes a few such requests for every file it opens, so work on many small files is the part that gets slower.
 
 - libkrun calls a trait, `ShareFiles`, for everything that takes a name or a file ID (patch 0014). The shim gives it one that asks over a named pipe, a connection for each share (`sys/windows/share_files.rs`).
 - The engine answers with libkrun's own code for it, after checking each request as if a hostile guest had sent it: plain names inside the share only, only file IDs that this share gave out, nothing that changes a read-only share, and no folder with the right to change it, since that would be enough to turn it into a junction to anywhere.
@@ -76,6 +76,17 @@ The VM's process handles everything a guest sends, so it should need as few righ
 - A shim that wasn't told of a pipe (`ELPIS_SHARE_PIPE`), because sbx or you started it, opens the files itself.
 
 On Linux the shim opens them itself: it is confined to the box's files.
+
+### Confinement on Windows
+
+A process can't give up its rights on Windows as it can on Linux, so the VM's process is started without them, in an AppContainer (`sys/windows/appcontainer.rs`). `elpis-shim start` does that for a box and `elpis-shim mkfs` for the tools VM; both keep your rights, and deal with no guest but for reading the line in which the tools VM says how it went.
+
+- The engine names the container (`ELPIS_CONTAINER`), one for each box. It is registered with Windows when the box starts and forgotten when it stops; while it is, `%LOCALAPPDATA%\Packages` has a folder `elpis.…` for it. A shim that isn't told of one, because sbx or you started it, runs unconfined and says so in `shim.log`.
+- `confine.rs` lists the files it needs. Each gets an entry in its permissions, for a *capability* made from its path and the kind of access, and the process is started with those capabilities. So an image's layer has one entry, not one for each box that uses it, and another box's process, without the capability, can't open it. The permissions of your shared folders aren't changed.
+- It is given one capability of Windows' own, `hypervisorPlatform`, without which Windows refuses it a VM. The shim tries that first; if it is refused, `start` starts it again unconfined.
+- It can't start programs, make code at run time or load libraries from folders it can write, and the engine's job object keeps it from the clipboard.
+- `bundle\vm` is the one folder it can write, so that is removed and made anew before each start. A process that had been taken over could have left a junction there, for the next start to follow.
+- It can make named pipes only in a folder of its own. The shim's reply to `start` therefore says where its log is, as `log`, next to the address. The pipes the engine makes for it let in the container as well as you.
 
 ### Transport
 virtio-mmio is the default; virtio-pci (legacy INTx) works with this project's libkrun patch 0003.
@@ -123,6 +134,6 @@ Also learned:
 - the guest needs ACPI even on MMIO (seen on WHP; used on KVM too)
 - virtio-fs needs absolute host paths
 - on Windows, an open folder can be made a junction with no more than the right to write its attributes
-- on Linux, the shim confines itself to its box's files before it starts any thread ([security](security.md#things-to-know)); a new file or device it needs goes in `confine.rs`
+- on Linux, the shim confines itself to its box's files before it starts any thread, and on Windows it is [started confined](#confinement-on-windows) ([security](security.md#things-to-know)); a new file or device it needs goes in `confine.rs`
 - on Linux, a share keeps a file open for every file the guest has looked up, so the shim raises its limit on open files
 - with no terminal attached, `hvc0` output reaches the host through libkrun's log

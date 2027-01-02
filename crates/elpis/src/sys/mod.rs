@@ -43,6 +43,19 @@ pub fn cpu_percent(before: &ProcessSample, after: &ProcessSample) -> f64 {
     (used / wall / cpus * 100.0).clamp(0.0, 100.0)
 }
 
+/// What a VM's process may do with a file of the host, once it is confined.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Access {
+    /// Read a file, or a folder and all in it
+    Read,
+    /// Read and change a file, or a folder and all in it
+    Write,
+    /// Make and remove sockets in a folder
+    Sockets,
+    /// Connect to a socket
+    Connect,
+}
+
 /// `name` as an executable's file name on this OS.
 pub fn exe_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)

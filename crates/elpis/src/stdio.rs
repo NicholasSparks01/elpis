@@ -63,10 +63,10 @@ impl<R: AsyncRead + Unpin> Lines<R> {
     }
 }
 
-/// Logs each line written to the pipe, which exists on return, so the shim can be told about it; the task ends when
-/// the writer closes it.
-pub fn serve(name: &str, tag: String, color: Color, log: &Log) -> io::Result<JoinHandle<()>> {
-    let listener = pipe::listen(name)?;
+/// Logs each line that the VM's process, in `container`, writes to the pipe. The pipe exists on return, so the shim can be
+/// told about it; the task ends when the writer closes it.
+pub fn serve(name: &str, container: &str, tag: String, color: Color, log: &Log) -> io::Result<JoinHandle<()>> {
+    let listener = pipe::listen(name, container)?;
     let log = log.clone();
     Ok(tokio::spawn(async move {
         let Ok(stream) = listener.accept_one().await else { return };
