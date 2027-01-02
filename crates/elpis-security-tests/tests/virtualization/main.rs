@@ -3,4 +3,5 @@
 mod confinement;
 #[cfg(windows)]
 mod contained;
+mod doctor;
 mod lifecycle;

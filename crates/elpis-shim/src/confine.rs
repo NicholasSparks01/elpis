@@ -29,11 +29,12 @@ impl Confinement {
 
     /// After a process started like this ended with `status`: what is left to try, if that is why.
     pub fn instead(&self, status: std::process::ExitStatus) -> Option<Confinement> {
-        let why = "this version of Windows runs no VMs for a process that is";
-        (matches!(self, Confinement::In(_)) && status.code() == Some(NO_VMS_HERE)).then(|| Confinement::None(why.into()))
+        (matches!(self, Confinement::In(_)) && status.code() == Some(NO_VMS_HERE)).then(|| Confinement::None(WINDOWS_TOO_OLD.into()))
     }
 }
 
+/// Why a VM's process isn't confined where a confined one may not run VMs
+pub const WINDOWS_TOO_OLD: &str = "this version of Windows runs no VMs for a process that is";
 /// How a confined process that may not run VMs ends, before there is anything of a guest in it.
 pub const NO_VMS_HERE: i32 = 117;
 
@@ -70,6 +71,13 @@ pub fn own_files(bundle: &Path, sockets: &Sockets) -> Allowed {
 pub fn for_tool(disks: &[Disk], console: &Path) -> Allowed {
     let mut allowed = for_disks(disks);
     allowed.push((console.to_path_buf(), Access::Write));
+    allowed.extend(guest());
+    allowed
+}
+
+/// For `elpis-shim check`, which does with `folder` what a VM's process does with its box's: makes files and sockets in it.
+pub fn for_check(folder: &Path) -> Allowed {
+    let mut allowed = vec![(folder.to_path_buf(), Access::Write), (folder.to_path_buf(), Access::Sockets)];
     allowed.extend(guest());
     allowed
 }

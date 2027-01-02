@@ -41,6 +41,19 @@ Changes that affect booting, networking, disks or the guest can't be covered by 
 - **Docs move with code.** Update the README or `docs/` when you change a command, option, file or default.
 - Keep commits focused, with a message that explains why.
 
+## Releases
+
+`.github/workflows/release.yml` builds the downloads. To make a release:
+
+1. Set the version in `Cargo.toml` (`[workspace.package]`), build so that `Cargo.lock` follows, and merge that.
+2. Run the **Release** workflow from the Actions tab on `main`. It builds and tests the packages without releasing anything. Run a box from its Windows package on a real PC: GitHub's Windows runners can't.
+3. Push the tag `vX.Y.Z`. The workflow builds again and makes a **draft** release with the packages, the guest's sources, `SHA256SUMS` and a build attestation.
+4. Try the draft's packages, then publish it. Never publish one without its `guest-sources` file: the licences of the guest's programs require it.
+
+`scripts/package.py` makes the same packages from a local build. It stops at a crate whose licence it doesn't know how to meet; think about that licence before adding it to the list there.
+
+The programs aren't signed. Signing them for Windows goes between the build and the package in `release.yml`.
+
 ## Documentation and the wiki
 
 `docs/*.md` is the only source for the documentation. The [GitHub Wiki](https://github.com/NicholasSparks01/elpis/wiki) is generated from it by `scripts/make-wiki.py`, which `.github/workflows/wiki.yml` runs when a change to `docs/` reaches `main`. Make edits in `docs/`: changes made to those pages in the wiki are overwritten.

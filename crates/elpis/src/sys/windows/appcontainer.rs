@@ -54,6 +54,10 @@ const PROCESS_CREATION_CHILD_PROCESS_RESTRICTED: u32 = 1;
 /// from folders that a confined process can write, or from elsewhere when Windows has one of that name.
 const MITIGATIONS: u64 = 1 << 32 | 1 << 36 | 1 << 52 | 1 << 56 | 1 << 60;
 
+/// Why a file can't be opened to a contained process
+pub const NOT_YOURS: &str = "it isn't yours to let it use";
+pub const NO_ACCESS_LISTS: &str = "it is on a drive without access lists, or on the network";
+
 /// A security identifier of Windows' app containers (S-1-15-…), laid out as Windows has it.
 #[derive(Clone, Debug, PartialEq)]
 struct Sid(Vec<u32>);
@@ -298,10 +302,10 @@ fn allow(path: &Path, access: Access) -> io::Result<Option<Sid>> {
             return Ok(Some(sid));
         }
         if !ours {
-            return Err(cannot("it isn't yours to let it use"));
+            return Err(cannot(NOT_YOURS));
         }
         if !keeps_access_lists(&file) {
-            return Err(cannot("it is on a drive without access lists, or on the network"));
+            return Err(cannot(NO_ACCESS_LISTS));
         }
         add(&file, list, &sid, &wanted)?;
         Ok(Some(sid))

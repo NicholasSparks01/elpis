@@ -175,6 +175,22 @@ mod landlock {
     }
 }
 
+/// What to do about a warning of [`confine`]: which one it is can be seen here too.
+pub fn confinement_advice(_warning: &str) -> &'static str {
+    let ptrace = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").ok().and_then(|n| n.trim().parse::<u32>().ok());
+    advice(landlock::version(), std::io::Error::last_os_error().raw_os_error(), ptrace.unwrap_or(0))
+}
+
+fn advice(landlock: i64, error: Option<i32>, ptrace_scope: u32) -> &'static str {
+    match (landlock, ptrace_scope) {
+        (..0, _) if error == Some(libc::EOPNOTSUPP) => "turn Landlock on: add `landlock` to the list in the kernel's `lsm=` boot parameter (/sys/kernel/security/lsm has the present one), and restart",
+        (..2, _) => "use Linux 5.19 or newer, with Landlock; in a container, one whose own filter allows it",
+        (_, 3..) => "set kernel.yama.ptrace_scope to 1 in /etc/sysctl.d and restart: from 3 it can't be changed before that",
+        (_, 2) => "run `sudo sysctl kernel.yama.ptrace_scope=1`, and set it in /etc/sysctl.d to keep it",
+        _ => "run Elpis outside a container: this one's own filter for system calls is in the way; or use Linux 7.1 or newer",
+    }
+}
+
 /// Whether this user can run a VM here; if not, what to do about it.
 pub fn check_hypervisor() -> Result<()> {
     const KVM_CREATE_VM: libc::Ioctl = 0xAE01;
@@ -313,6 +329,14 @@ mod tests {
         .unwrap();
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
+    }
+
+    #[test]
+    fn the_advice_fits_what_is_missing() {
+        assert!(advice(-1, Some(libc::EOPNOTSUPP), 1).contains("lsm="));
+        assert!(advice(-1, Some(libc::ENOSYS), 1).contains("5.19") && advice(1, None, 2).contains("5.19"));
+        assert!(advice(6, None, 2).contains("sudo sysctl") && advice(6, None, 3).contains("restart"));
+        assert!(advice(6, None, 1).contains("container") && advice(6, None, 0).contains("container"));
     }
 
     #[test]

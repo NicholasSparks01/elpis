@@ -8,6 +8,7 @@
 //!
 //! What depends on the host's OS is in [`host`], or in the engine's `sys` where both need it.
 
+mod check;
 mod confine;
 mod gpt;
 mod host;
@@ -71,8 +72,17 @@ fn main() {
     host::prepare_process();
     // Tool actions take plain positional arguments, not containerd's flags
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(action) = argv.first().filter(|a| *a == "mkfs" || *a == "mkfs-vm") {
-        let result = if action == "mkfs" { mkfs::main(&argv[1..]) } else { mkfs::vm_main(&argv[1..]) };
+    let tool = |action: &str| {
+        let args = &argv[1..];
+        Some(match action {
+            "mkfs" => mkfs::main(args),
+            "mkfs-vm" => mkfs::vm_main(args),
+            "check" => check::main(args),
+            "check-vm" => check::vm_main(args),
+            _ => return None,
+        })
+    };
+    if let Some((action, result)) = argv.first().and_then(|action| Some((action, tool(action)?))) {
         if let Err(e) = result {
             eprintln!("elpis-shim {action}: {e:#}");
             std::process::exit(1);

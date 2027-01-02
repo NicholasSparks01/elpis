@@ -5,7 +5,8 @@ elpis's own VM guest, built with Docker from [`Dockerfile`](Dockerfile):
 | Output | What it is |
 |---|---|
 | `elpis-kernel-x86_64` | Linux 6.12.44 as an ELF `vmlinux`, with containerd/nerdbox's config and patches (vsock datagrams, TSI). The config has what Docker-in-box needs: bridge, veth, overlayfs, netfilter/nftables, IPVS, cgroups, user namespaces. |
-| `elpis-rootfs-x86_64.erofs` | The VM root: upstream `vminitd`, built with elpis's own plugins ([`vminitd/`](vminitd)); `crun` 1.24; and the tools VM's `init` with `mkfs.erofs` and `mke2fs` (from Debian trixie) |
+| `elpis-rootfs-x86_64.erofs` | The VM root: upstream `vminitd`, built with elpis's own plugins ([`vminitd/`](vminitd)); `crun` 1.24, built from source; and the tools VM's `init` with `mkfs.erofs` and `mke2fs` (from Debian trixie) |
+| `licenses/` | The licences of everything in both |
 
 Both come from containerd/nerdbox at a pinned commit (`NERDBOX_REV`), cloned inside the build, so no Windows checkout is involved.
 
@@ -19,6 +20,18 @@ That writes `guest/out/` and copies both files beside `elpis-shim.exe` in `targe
 - Disks and image layers are made in tools VMs instead of with sbx's `mkfs.*.exe`.
 
 The kernel takes about a minute on 32 cores; later builds reuse the cached kernel.
+
+## Giving it to others
+
+The kernel, `crun`, `mkfs.erofs`, `mke2fs` and some of the libraries they use are under the GPL or LGPL: whoever gets the built guest must be able to get their source code too. This collects it, from the same build, in `guest/out/sources` (about 300 MB):
+
+```bash
+./scripts/build-guest.sh --sources
+```
+
+It has the kernel and crun as released, the Debian source packages of the exact versions in the rootfs, nerdbox with its kernel patches, and this folder. That is why `crun` is built here and not downloaded: a static binary from elsewhere has libraries in it whose exact sources we couldn't give. [`release.yml`](../.github/workflows/release.yml) puts all of it beside each release's downloads.
+
+The downloads of the kernel and of crun are checked against the hashes in the `Dockerfile`; change those with the versions.
 
 ## Pieces
 

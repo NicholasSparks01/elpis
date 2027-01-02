@@ -1,3 +1,7 @@
 [env]
 # libkrun embeds its own guest init at build time; elpis boots vminitd instead, so any file will do.
 KRUN_INIT_BINARY_PATH = { value = "third_party/krun-init-stub", relative = true }
+
+# The C runtime goes into the programs: a Windows without Visual C++'s redistributable lacks VCRUNTIME140.dll
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -15,6 +15,7 @@ use elpis::{Color, Config, Log, ShimLog, console};
 use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
+mod doctor;
 mod tui;
 
 /// Run coding agents in microVM sandboxes on Windows, with no daemon and no containerd.
@@ -29,6 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check whether boxes can run on this computer: hypervisor, shim, guest, data folder, confinement. Exits with 1 if they can't
+    Doctor,
     /// Join a VM that's already running (e.g. started by the dashboard) over the shim's ttrpc pipe
     Attach(AttachArgs),
     /// Boot a box's folder in the foreground, with control over the shim, its log and the container's streams (for debugging)
@@ -495,6 +498,10 @@ struct AttachArgs {
 
 fn main() {
     let command = Cli::parse().command;
+    // Before the data folder is made, which is one of the things it checks
+    if matches!(command, Some(Command::Doctor)) {
+        std::process::exit(doctor::run());
+    }
     if let Err(e) = elpis::session::prepare_data_folder() {
         eprintln!("elpis: {e:#}");
         std::process::exit(1);
@@ -505,6 +512,7 @@ fn main() {
     console::enable_vt_output();
     let code = runtime.block_on(async {
         let result = match command {
+            Command::Doctor => unreachable!("run above"),
             Command::Attach(args) => attach(args, &log).await,
             Command::Boot(args) => boot(args, &log).await,
             Command::Policy(args) => policy(args),

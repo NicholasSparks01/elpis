@@ -1,5 +1,13 @@
 # Troubleshooting
 
+## Start here
+
+```bash
+elpis doctor
+```
+
+checks the hypervisor, the shim, the guest, the data folder and the confinement of a VM's process, and says what to do about each problem ([what it looks at](cli.md#doctor)). If it says that boxes can run and yours doesn't, read on.
+
 ## Where to look
 
 | Log | Where |
@@ -23,9 +31,11 @@
 
 **On Windows, "confining the VM's process" failed.** The message names the file. Check that it's there and that you may change its permissions (Properties → Security). If it says "it is a link; remove it", something has put a link where the box's own folder was: remove the link, not what it leads to.
 
+**On Windows, "WinHvPlatform.dll was not found".** Windows Hypervisor Platform is turned off: see the next paragraph.
+
 **The shim exits at once with a hypervisor error.** On Windows, enable *Windows Hypervisor Platform* in Windows features and reboot. Check that virtualization is enabled in firmware (Task Manager → Performance → CPU → *Virtualization: Enabled*).
 
-**The guest isn't found, or Elpis uses sbx.** The guest isn't beside `elpis-shim.exe`. Run `./scripts/build-guest.sh --install` after `cargo build --release`, or point `ELPIS_KERNEL` and `ELPIS_ROOTFS` at the files. A fresh `cargo clean` removes them too.
+**The guest isn't found, or Elpis uses sbx.** The guest isn't beside `elpis-shim.exe`. If you downloaded Elpis, unpack the download again and keep its files together. If you built it, run `./scripts/build-guest.sh --install` after `cargo build --release`, or point `ELPIS_KERNEL` and `ELPIS_ROOTFS` at the files. A fresh `cargo clean` removes them too.
 
 **The build fails in libkrun.** Run `./scripts/fetch-libkrun.sh` again; a patch must apply to the pinned commit. If you changed the pin, the patches may need rebasing.
 

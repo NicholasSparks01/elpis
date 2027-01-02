@@ -39,12 +39,13 @@ cargo clippy --release --locked
 | `crates/elpis/src/capsule*.rs`, `b64.rs` | Capsules: manifest and validation (`capsule.rs`), local store, fork (`capsulestore.rs`), Ed25519 signing, trust and `verify` (`capsulesign.rs`), push/pull/search over OCI (`capsuleremote.rs`), making a box from one (`capsulerun.rs`); design in `docs/capsule-manifest.md` |
 | `crates/elpis-security-tests` | Adversarial and security-regression tests (network, filesystem, credentials, Capsules, virtualization, resource exhaustion), run apart from the unit tests; VM ones are `#[ignore]`d. Every security fix adds a test here; see its README |
 | `crates/elpis-testdir` | `temp_dir(tag)` for every test: removed when the test program ends, kept after a failure until the next test run. Use it, not `std::env::temp_dir()` |
-| `crates/elpis-cli` | The `elpis` program: CLI (clap, `main.rs`), and the ratatui dashboard (`tui.rs`) it opens with no command; the dashboard opens terminals with `elpis attach` |
-| `crates/elpis-shim/src` | containerd shim v2 with libkrun linked in: `setup.rs` (bundle → devices), `vm.rs`, `streams.rs`, `gpt.rs`, `mkfs.rs` (tools VM), `confine.rs` (what the VM's process may touch on the host); `host/` is what only a VM's process needs from the OS (hypervisor check, disk locks, applying the confinement) |
+| `crates/elpis-cli` | The `elpis` program: CLI (clap, `main.rs`), `elpis doctor` (`doctor.rs`, which asks `elpis-shim check`), and the ratatui dashboard (`tui.rs`) it opens with no command; the dashboard opens terminals with `elpis attach` |
+| `crates/elpis-shim/src` | containerd shim v2 with libkrun linked in: `setup.rs` (bundle → devices), `vm.rs`, `streams.rs`, `gpt.rs`, `mkfs.rs` (tools VM), `check.rs` (for `elpis doctor`), `confine.rs` (what the VM's process may touch on the host); `host/` is what only a VM's process needs from the OS (hypervisor check, disk locks, applying the confinement) |
 | `guest/` | Dockerfile for kernel + erofs rootfs (vminitd, crun, `elpis-mkfs`); `vminitd/clock` plugin |
 | `patches/libkrun/` | Numbered patches on the pinned libkrun commit |
 | `assets/` | The icon (`assets/elpis-icon.png`) |
 | `docs/` | User and reference docs; keep them in step with code |
+| `scripts/package.py`, `.github/workflows/release.yml` | The downloads: programs, guest, licences, and the guest's sources. A pushed tag `vX.Y.Z` makes a draft release; push none unless asked |
 | `scripts/make-wiki.py`, `.github/workflows/wiki.yml` | Generate the GitHub Wiki from `docs/` and publish it from `main`; never edit the wiki itself |
 
 ## Rules

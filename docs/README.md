@@ -2,7 +2,7 @@
 
 | Guide | Read it when you want to |
 |---|---|
-| [Getting started](getting-started.md) | Build Elpis, build the guest, and run your first agent |
+| [Getting started](getting-started.md) | Install Elpis, or build it, and run your first agent |
 | [Usage](usage.md) | Day-to-day work: boxes, agents, exec, ports, templates, Docker inside |
 | [The terminal dashboard](tui.md) | Use the TUI: every key, tab and popup |
 | [Command-line reference](cli.md) | Look up any `elpis` command and its options |

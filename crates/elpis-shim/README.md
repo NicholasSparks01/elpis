@@ -98,6 +98,8 @@ Under `<box>\bundle\vm\`:
 
 **Tools VM:** `elpis-shim mkfs erofs LAYER.tar OUT.erofs` and `elpis-shim mkfs ext4 DISK.img LABEL` make filesystems in a short-lived VM booted into the guest's `elpis-mkfs`. The engine uses this instead of sbx's `mkfs.*.exe` when the guest is installed (`ELPIS_MKFS=vm|sbx` to choose). Each run takes about half a second plus the tool's own time.
 
+**Check:** `elpis-shim check FOLDER` prints, as JSON, its version, whether the hypervisor can be used, the guest files it found, and whether a process that it starts as it starts a VM's is confined. FOLDER is an empty one that stands for a box's. [`elpis doctor`](../../docs/cli.md#doctor) runs it.
+
 `elpis-shim -id x boot-test`, run in a box's `bundle` folder, prepares and boots exactly as Create would and reports whether vminitd connects. Switches for bisecting are documented on `boot_test`.
 
 ## Verified
