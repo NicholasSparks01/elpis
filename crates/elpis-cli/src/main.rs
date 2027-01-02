@@ -683,6 +683,10 @@ async fn prepare_kit(kit: String, with: Vec<String>) -> Result<(elpis::kits::Kit
 }
 
 async fn create(args: CreateArgs) -> Result<PathBuf> {
+    let workspace = args.workspace.map(std::path::absolute).transpose()?;
+    if let Some(folder) = &workspace {
+        workdir::check_new_share(folder)?; // before the image is pulled
+    }
     let source = if let Some(kit) = args.kit {
         let (kit, image) = prepare_kit(kit, args.with).await?;
         Source::Kit(Box::new(kit), image)
@@ -695,7 +699,6 @@ async fn create(args: CreateArgs) -> Result<PathBuf> {
     } else {
         anyhow::bail!("say what to make it from: --kit, --image, --template or --from");
     };
-    let workspace = args.workspace.map(std::path::absolute).transpose()?;
     let docker = match (args.docker, args.no_docker) {
         (true, _) => Some(true),
         (_, true) => Some(false),
