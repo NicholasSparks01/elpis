@@ -59,32 +59,41 @@ pub fn process_exists(pid: u32) -> bool {
     processes().iter().any(|(p, ..)| *p == pid)
 }
 
+/// When `pid` started, in a form only good for comparing: with its id it names one process, also after a restart or a
+/// change of the clock.
+pub fn process_started(pid: u32) -> Option<String> {
+    created(pid).map(|t| t.to_string())
+}
+
 /// Whether `pid` is a process that was already running at `at_ms` (Unix milliseconds). Windows reuses process ids,
 /// after a restart above all, so an id noted down earlier may now belong to an unrelated program. A process we may
-/// not query isn't one of ours, so it counts as unrelated.
+/// not query isn't one of ours, so it counts as unrelated. Goes by the clock, so it can be wrong after that was
+/// changed; [`process_started`] isn't.
 pub fn process_running_since(pid: u32, at_ms: u64) -> bool {
+    // FILETIME counts 100 ns units from 1601
+    created(pid).is_some_and(|t| t / 10_000 <= at_ms + 11_644_473_600_000)
+}
+
+/// When `pid` was created, as a FILETIME: noted down by Windows then, and not changed when the clock is. None if it has
+/// ended or we may not ask.
+fn created(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     if !process_exists(pid) {
-        return false; // exited, though someone may still hold a handle to it
+        return None; // exited, though someone may still hold a handle to it
     }
     // SAFETY: plain Win32 calls with valid out pointers; the handle is closed
-    let created = unsafe {
+    unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            return None;
         }
         let mut t: [FILETIME; 4] = std::mem::zeroed();
         let [created, exited, kernel, user] = &mut t;
         let ok = GetProcessTimes(handle, created, exited, kernel, user) != 0;
         CloseHandle(handle);
-        if !ok {
-            return false;
-        }
-        (u64::from(t[0].dwHighDateTime) << 32) | u64::from(t[0].dwLowDateTime)
-    };
-    // FILETIME counts 100 ns units from 1601
-    created / 10_000 <= at_ms + 11_644_473_600_000
+        ok.then(|| (u64::from(t[0].dwHighDateTime) << 32) | u64::from(t[0].dwLowDateTime))
+    }
 }
 
 /// Sailor's hardened DACL still allows limited-query access.

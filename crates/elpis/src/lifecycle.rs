@@ -88,6 +88,9 @@ pub struct Record {
     pub since_ms: u64,
     /// The process that owns the box while it is live
     pub owner_pid: u32,
+    /// When that process started, as [`crate::sys::process_started`] puts it; none in records from before this was kept
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_started: Option<String>,
     pub error: Option<String>,
 }
 
@@ -117,7 +120,11 @@ pub fn observe(work: &Path) -> Option<Observed> {
 
 /// Whether the process a record names is still the one that wrote it, not a later one that got the same id.
 fn owner_alive(facts: &Facts, pid: u32) -> bool {
-    facts.record.as_ref().is_some_and(|r| crate::sys::process_running_since(pid, r.since_ms))
+    facts.record.as_ref().is_some_and(|r| match &r.owner_started {
+        Some(started) => crate::sys::process_started(pid).as_ref() == Some(started),
+        // By the clock, which may have been changed since
+        None => crate::sys::process_running_since(pid, r.since_ms),
+    })
 }
 
 /// What the disk says about a box.
@@ -272,7 +279,7 @@ impl Lifecycle {
     }
 
     fn write(&self, from: BoxState, to: BoxState, reason: Option<String>) -> Result<()> {
-        let record = Record { state: to, since_ms: now_ms(), owner_pid: std::process::id(), error: reason.clone() };
+        let record = Record { state: to, since_ms: now_ms(), owner_pid: std::process::id(), owner_started: crate::sys::process_started(std::process::id()), error: reason.clone() };
         let path = record_path(&self.work);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -301,7 +308,7 @@ mod tests {
     }
 
     fn record(state: BoxState, pid: u32) -> Record {
-        Record { state, since_ms: 5, owner_pid: pid, error: None }
+        Record { state, since_ms: 5, owner_pid: pid, owner_started: None, error: None }
     }
 
     fn facts_with(record: Option<Record>, prepared: bool) -> Facts {
@@ -456,6 +463,22 @@ mod tests {
         assert!(format!("{err}").contains("still has its disk open"), "{err}");
         assert!(socket.exists() && std::fs::read_to_string(record_path(&work)).unwrap() == before, "nothing is cleaned up under a live VM");
         assert!(Lifecycle::begin_start_with(&work, bus, &|_| false, &|_| false).is_ok());
+    }
+
+    #[test]
+    fn changing_the_clock_does_not_make_a_running_box_look_interrupted() {
+        let work = temp("clock");
+        let l = Lifecycle::begin_start(&work, Arc::new(EventBus::new("mybox"))).unwrap();
+        assert!(l.set(BoxState::Running, None));
+        let noted: Record = serde_json::from_slice(&std::fs::read(record_path(&work)).unwrap()).unwrap();
+        // The clock was years behind when it was written, or is now
+        for since_ms in [5, now_ms() + 10 * 365 * 24 * 3600 * 1000] {
+            std::fs::write(record_path(&work), serde_json::to_string(&Record { since_ms, ..noted.clone() }).unwrap()).unwrap();
+            assert_eq!(observe(&work).unwrap().state, BoxState::Running, "since {since_ms}");
+        }
+        // Written just now, but by an earlier process that had this one's id
+        std::fs::write(record_path(&work), serde_json::to_string(&Record { owner_started: Some("another".into()), since_ms: now_ms(), ..noted }).unwrap()).unwrap();
+        assert_eq!(observe(&work).unwrap().state, BoxState::Recovery);
     }
 
     #[test]

@@ -78,7 +78,7 @@ What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` fo
 
 ## Box states
 
-A box's configuration is on disk; what is happening to it is recorded by whoever runs it in `state\lifecycle.json` (the state, when it began, the owning process and, for a failure, why). `elpis::lifecycle::observe` combines the two and checks whether the owner is still alive (the same process, not a later one that was given its id).
+A box's configuration is on disk; what is happening to it is recorded by whoever runs it in `state\lifecycle.json` (the state, when it began, the owning process and when that started and, for a failure, why). `elpis::lifecycle::observe` combines the two and checks whether the owner is still alive (the same process, not a later one that was given its id; changing the clock makes no difference).
 
 | State | Meaning |
 |---|---|
