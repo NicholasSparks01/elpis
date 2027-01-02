@@ -5,6 +5,7 @@
 
 use crate::host;
 use anyhow::{Context, Result, bail};
+use elpis::shares::Share;
 use krun::api::device_builders::{TsiFlags, VsockDevice};
 use krun::api::{
     BalloonDevice, BlockDevice, CachePolicy, ConsoleDevice, DiskFormat, FsDevice, KernelFormat, LogLevel, LogOptions, LogStyle,
@@ -24,13 +25,6 @@ pub struct Disk {
     pub path: PathBuf,
     pub read_only: bool,
     pub vmdk: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct Share {
-    pub tag: String,
-    pub path: PathBuf,
-    pub read_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +214,7 @@ fn build(
         // and edits made on the host show up in the box (no guest page cache for file data)
         fs.set_permission_semantics(PermissionSemantics::LinuxSimplified).map_err(|e| anyhow::anyhow!("share permissions: {e:?}"))?;
         fs.set_cache_policy(CachePolicy::Never).map_err(|e| anyhow::anyhow!("share cache policy: {e:?}"))?;
+        host::open_share_elsewhere(&mut fs, &s.tag).with_context(|| format!("shared folder {}", s.path.display()))?;
         devices.push(Box::new(move |m| m.add_fs(fs)));
     }
     for (i, n) in spec.nics.iter().enumerate() {

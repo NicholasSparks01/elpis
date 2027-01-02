@@ -66,6 +66,17 @@ elpis-shim implements the same contract in Rust, on libkrun 2.0's builder API:
 | virtio-console | `hvc0` |
 | virtio-rng, virtio-balloon (free page reporting), virtio-rtc | entropy, returning memory to the host, clock source |
 
+### Shared folders on Windows
+
+The VM's process handles everything a guest sends, so it should need as few rights as possible. On Windows, the right to open files can't be limited to a shared folder without changing the permissions of your files. So the shim doesn't open them: the engine does, and duplicates the open handles into the shim's process. Reading, writing, listing and deleting then go straight to the file as before; only opening, creating, renaming and linking ask the engine, which adds about 0.02 ms to each. A box makes a few such requests for every file it opens, so work on many small files is the part that gets slower.
+
+- libkrun calls a trait, `ShareFiles`, for everything that takes a name or a file ID (patch 0014). The shim gives it one that asks over a named pipe, a connection for each share (`sys/windows/share_files.rs`).
+- The engine answers with libkrun's own code for it, after checking each request as if a hostile guest had sent it: plain names inside the share only, only file IDs that this share gave out, nothing that changes a read-only share, and no folder with the right to change it, since that would be enough to turn it into a junction to anywhere.
+- It answers only the process it started, and reads which folders are shared from the box's spec itself, before the shim starts.
+- A shim that wasn't told of a pipe (`ELPIS_SHARE_PIPE`), because sbx or you started it, opens the files itself.
+
+On Linux the shim opens them itself: it is confined to the box's files.
+
 ### Transport
 virtio-mmio is the default; virtio-pci (legacy INTx) works with this project's libkrun patch 0003.
 
@@ -106,10 +117,12 @@ elpis-shim passes all ten on a real box on Windows. On Linux, 8 is untested. See
 | `0011-linux-virtiofs-simplified-permissions` | The `LinuxSimplified` permissions the shim uses were refused on Linux hosts, and the default ones need root: a box user whose uid isn't yours couldn't create files. On Linux, too, files now look owned by whoever asks, `chown` is ignored, and everything is created as the user running the VM. Setuid and setgid bits aren't stored and device nodes are refused, since those files are yours on the host. |
 | `0012-windows-virtiofs-symlinks` | The Windows virtio-fs passthrough opened paths as Windows does, following symlinks. A hostile guest kernel could open a symlink, or go through it, and reach any host file it named; an ordinary one could too, through a junction whose target passes through a symlink, or a folder that another box swapped for one. Windows is now told to refuse links in every path (`OBJ_DONT_REPARSE`), and the guest gets ELOOP. Junctions are still followed, but not through a symlink. The streams behind `LinuxComplete` ownership and xattrs, which the shim doesn't use, are still opened by path. |
 | `0013-windows-virtiofs-file-handles` | The Windows virtio-fs passthrough gave the guest the Win32 handle of an open file as its number, and used whatever number came back as a handle, without checking it. A hostile guest kernel could read, write, resize or close anything the VM's process had open, through a read-only share too (there without writing). Handles are now numbers from a counter, looked up with their inode in a table of the files the guest has open; anything else gets EBADF. |
+| `0014-windows-virtiofs-share-files` | The Windows virtio-fs passthrough opened every file itself, so the VM's process had to keep the right to open files by name. Everything that takes a name or a file ID is now behind a trait, `ShareFiles`, which by default does it with the process's own rights as before; the shim has the engine do it ([above](#shared-folders-on-windows)). |
 
 Also learned:
 - the guest needs ACPI even on MMIO (seen on WHP; used on KVM too)
 - virtio-fs needs absolute host paths
+- on Windows, an open folder can be made a junction with no more than the right to write its attributes
 - on Linux, the shim confines itself to its box's files before it starts any thread ([security](security.md#things-to-know)); a new file or device it needs goes in `confine.rs`
 - on Linux, a share keeps a file open for every file the guest has looked up, so the shim raises its limit on open files
 - with no terminal attached, `hvc0` output reaches the host through libkrun's log

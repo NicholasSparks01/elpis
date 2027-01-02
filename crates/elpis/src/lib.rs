@@ -38,6 +38,7 @@ pub mod policy;
 pub mod registry;
 pub mod secrets;
 pub mod session;
+pub mod shares;
 pub mod shimlog;
 pub mod stdio;
 pub mod sys;

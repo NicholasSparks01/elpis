@@ -3,6 +3,7 @@
 use crate::Logger;
 use crate::confine::{Access, Allowed};
 use anyhow::{Context, Result, bail};
+use krun::api::FsDevice;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -193,14 +194,14 @@ pub fn share_root(path: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(path)?)
 }
 
+/// This process opens them: confined, it can open nothing else.
+pub fn open_share_elsewhere(_share: &mut FsDevice, _tag: &str) -> Result<()> {
+    Ok(())
+}
+
 /// An open file the way libkrun takes it.
 pub fn borrowed(file: &'static File) -> BorrowedFd<'static> {
     file.as_fd()
-}
-
-/// An absolute path. The guest's own look the same, so ask only about those that came from the engine.
-pub fn is_host_path(s: &str) -> bool {
-    s.starts_with('/')
 }
 
 /// None are asked for: a sleep shows as a jump between the wall clock and `Instant`, which stands still meanwhile, and

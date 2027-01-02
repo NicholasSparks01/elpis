@@ -118,6 +118,28 @@ impl Leash {
     }
 }
 
+/// Nobody: the shim opens the files of a box's shares itself, confined to them.
+pub struct ShareOpener;
+
+impl ShareOpener {
+    pub fn new(_name: &str, _shares: &[crate::shares::Share]) -> io::Result<ShareOpener> {
+        Ok(ShareOpener)
+    }
+
+    pub fn address(&self) -> Option<&str> {
+        None
+    }
+
+    pub fn serve(&mut self, _shim: Option<u32>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An absolute path. The guest's own look the same, so ask only about those that came from the engine.
+pub fn is_host_path(s: &str) -> bool {
+    s.starts_with('/')
+}
+
 /// Programs don't open windows here.
 pub fn no_window(_cmd: &mut Command) {}
 

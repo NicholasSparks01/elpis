@@ -4,8 +4,9 @@
 //! Ported from containerd/nerdbox `internal/shim/task/{mount,networking,ctrnetworking,transformers}.go`
 //! (Apache-2.0), plus sbx's `policybinds` annotation (host folders shared into the container).
 
-use crate::vm::{Disk, Nic, Share};
+use crate::vm::{Disk, Nic};
 use anyhow::{Context, Result, bail};
+use elpis::shares::{self, POLICYBINDS, Share};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -57,7 +58,6 @@ const CTR_NETWORK: &str = "io.containerd.nerdbox.ctr.network.";
 const CTR_DNS: &str = "io.containerd.nerdbox.ctr.dns";
 const CPU: &str = "io.containerd.nerdbox.resources.cpu";
 const MEMORY: &str = "io.containerd.nerdbox.resources.memory";
-const POLICYBINDS: &str = "io.containerd.nerdbox.policybinds";
 /// More erofs layers than this go into one GPT disk instead of a disk each (as elpis does).
 const GPT_LAYER_THRESHOLD: usize = 8;
 
@@ -105,7 +105,7 @@ pub fn prepare(bundle: &Path, id: &str, request_rootfs: &[Mount]) -> Result<Prep
             dns = Some(v);
             true
         } else if key == POLICYBINDS {
-            policybinds = serde_json::from_str::<Vec<Value>>(&v).context("parsing policybinds")?;
+            policybinds = shares::policy_mounts(&v)?;
             true
         } else {
             false
@@ -123,14 +123,7 @@ pub fn prepare(bundle: &Path, id: &str, request_rootfs: &[Mount]) -> Result<Prep
 
     // sbx's policybinds become ordinary bind mounts (which then become virtiofs shares, below)
     let mounts = spec["mounts"].as_array_mut().context("spec has no mounts")?;
-    for b in &policybinds {
-        let (Some(source), Some(target)) = (b["source"].as_str(), b["target"].as_str()) else { continue };
-        let ro = b["readOnly"].as_bool().unwrap_or(false);
-        mounts.push(json!({
-            "destination": target, "type": "bind", "source": source,
-            "options": ["rbind", if ro { "ro" } else { "rw" }],
-        }));
-    }
+    mounts.extend(policybinds);
 
     // /etc/resolv.conf from the DNS annotation: sbx's form is the file itself ("nameserver 1.2.3.4\n"),
     // upstream's is CSV ("nameserver=1.2.3.4,search=lan")
@@ -149,28 +142,11 @@ pub fn prepare(bundle: &Path, id: &str, request_rootfs: &[Mount]) -> Result<Prep
     // Host folders → virtiofs shares, mounted by vminitd at /run/mnt/<tag>. Before anything below adds binds of the
     // guest's own paths: those look like host paths on a Unix host
     for m in mounts.iter_mut() {
-        if m["type"] != "bind" {
-            continue;
-        }
-        let source = m["source"].as_str().unwrap_or_default().to_owned();
-        if !crate::host::is_host_path(&source) {
-            continue;
-        }
-        let meta = std::fs::metadata(&source).with_context(|| format!("bind mount source {source}"))?;
-        let destination = m["destination"].as_str().unwrap_or_default();
-        let tag = format!("bind-{}", hex(&Sha256::digest(destination.as_bytes())[..8]));
-        let vm_target = format!("/run/mnt/{tag}");
-        let (host_dir, spec_source) = if meta.is_dir() {
-            (PathBuf::from(&source), vm_target.clone())
-        } else {
-            let file = Path::new(&source);
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            (file.parent().map(Path::to_path_buf).unwrap_or_default(), format!("{vm_target}/{name}"))
-        };
-        let ro = m["options"].as_array().is_some_and(|o| o.iter().any(|o| o == "ro"));
-        p.shares.push(Share { tag: tag.clone(), path: host_dir, read_only: ro });
-        p.vm_mounts.push(Mount { kind: "virtiofs".into(), source: tag, target: vm_target, options: vec![] });
-        m["source"] = spec_source.into();
+        let Some((share, file)) = Share::of(m)? else { continue };
+        let vm_target = format!("/run/mnt/{}", share.tag);
+        m["source"] = file.map_or_else(|| vm_target.clone(), |name| format!("{vm_target}/{name}")).into();
+        p.vm_mounts.push(Mount { kind: "virtiofs".into(), source: share.tag.clone(), target: vm_target, options: vec![] });
+        p.shares.push(share);
     }
 
     // `uds` mounts → socket forwards: vminitd listens at /run/socketfwd/<id>.sock, bind-mounted into the container

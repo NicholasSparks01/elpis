@@ -36,17 +36,18 @@ Elpis runs each sandbox ("box") as one OCI container inside its own microVM. It 
 
 1. **Prepare.** The engine loads the box folder: `bundle\config.json` (the OCI spec), `rootfs.json` (the mounts), `box.json` (kit, workspace, ports). It merges in the workspace share, Docker disk, credential-proxy environment and network annotations.
 2. **Event socket.** It serves containerd's event service on a Windows AF_UNIX socket and passes it to the shim as `TTRPC_ADDRESS`.
-3. **Launch.** It runs `elpis-shim start`, which re-executes itself as the long-lived shim and prints its named-pipe address. The engine connects with ttrpc and reads the shim's JSON log pipe.
-4. **Create.** On `Task.Create` the shim turns the request into VM devices:
+3. **Shared folders.** On Windows it opens a pipe where the shim asks for the files of the shared folders ([how](vmm.md#shared-folders-on-windows)).
+4. **Launch.** It runs `elpis-shim start`, which re-executes itself as the long-lived shim and prints its named-pipe address. The engine connects with ttrpc and reads the shim's JSON log pipe.
+5. **Create.** On `Task.Create` the shim turns the request into VM devices:
    - the ext4 writable layer and each erofs image layer become virtio-blk disks (many layers are combined into one GPT disk through a VMDK descriptor, without copying)
    - bind mounts become virtio-fs shares
    - the network annotations become a virtio-net NIC on the engine's `net.sock`
    - stdio pipes become vsock streams
    
    It boots the VM (direct ELF kernel boot, ACPI, virtio-mmio), waits for vminitd to dial vsock port 1025, sets up the guest bundle and mounts, and forwards `Create`.
-5. **Start and setup.** The engine calls `Start`, then runs the kit's setup through `Exec`: CA install, files, install steps (first boot), startup steps, and `dockerd` when the box has Docker.
-6. **Run.** Task calls are forwarded to vminitd. Exec stdio flows over vsock streams. Guest events (`TaskExit`, `TaskExecStarted`, …) are republished to the engine, which uses them to count terminals for auto-stop. The shim resyncs the guest clock at boot, on resume from sleep and on host clock jumps.
-7. **Stop.** `Kill`, `Delete`, `Shutdown`; the guest powers off and the shim process exits.
+6. **Start and setup.** The engine calls `Start`, then runs the kit's setup through `Exec`: CA install, files, install steps (first boot), startup steps, and `dockerd` when the box has Docker.
+7. **Run.** Task calls are forwarded to vminitd. Exec stdio flows over vsock streams. Guest events (`TaskExit`, `TaskExecStarted`, …) are republished to the engine, which uses them to count terminals for auto-stop. The shim resyncs the guest clock at boot, on resume from sleep and on host clock jumps.
+8. **Stop.** `Kill`, `Delete`, `Shutdown`; the guest powers off and the shim process exits.
 
 ## Runtime backends
 
@@ -67,6 +68,7 @@ What differs between hosts is in `crates/elpis/src/sys/`: `windows/`, `unix/` fo
 | Hypervisor | WHP | KVM; you need read and write access to `/dev/kvm` |
 | Data folder (without `ELPIS_HOME`) | `%USERPROFILE%\elpis` | `$XDG_DATA_HOME/elpis`, else `~/.local/share/elpis`, made for the user alone |
 | Pipes to the shim | Named pipes | Unix sockets in `$XDG_RUNTIME_DIR/elpis`, else `/tmp/elpis-UID`, which must be the user's own with mode 0700 |
+| Files in shared folders | Opened by the engine, which hands them to the shim | Opened by the shim, confined to them |
 | A box's sockets | In the box's folder (the shim's in `bundle\vm`) | In a folder there named after a hash of the box's path, which can be too long for a socket |
 | The shim ends with its owner | A kill-on-close job object | A pipe: the engine holds the writing end, and the shim exits when it closes |
 | What the shim may touch | Whatever you may | Its own box's files: it gives up the rest before it starts the VM ([`confine.rs`](../crates/elpis-shim/src/confine.rs), Landlock) |

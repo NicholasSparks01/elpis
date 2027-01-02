@@ -28,6 +28,8 @@ tokio.workspace = true
 # Only src/sys may use these
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+# libkrun's code that opens the files of a shared folder, which the engine does for the VM's process
+krun-devices = { path = "../../third_party/libkrun/src/devices" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

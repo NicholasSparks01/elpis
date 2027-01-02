@@ -20,12 +20,12 @@ use crate::kits::Kit;
 use crate::policy::{Action, NetProfile, Policy};
 use crate::registry::Image;
 use crate::session::debug_root;
+use crate::shares::POLICYBINDS;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-const POLICYBINDS: &str = "io.containerd.nerdbox.policybinds";
 const CPU: &str = "io.containerd.nerdbox.resources.cpu";
 const MEMORY: &str = "io.containerd.nerdbox.resources.memory";
 const BASE_SPEC: &str = include_str!("base-spec.json");
